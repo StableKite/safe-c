@@ -210,7 +210,13 @@ while (std::getline(in, line)) ++lines;
 
 **`std::filesystem`.** `path` (`/`, `string()`, `filename()`, `extension()`, `parent_path()`), `exists`,
 `is_directory`, `is_regular_file`, `file_size`, `create_directory`, `create_directories`, `remove`, `remove_all`,
-`rename`, `copy_file`, `temp_directory_path`, with or without a `std::error_code&`. A `directory_iterator` or
+`rename`, `copy_file`, `temp_directory_path`, with or without a `std::error_code&`. `path` also has its other parts
+(`root_path()`, `relative_path()` ...), the `has_` queries, `is_absolute()`, `is_relative()`, `lexically_normal()`,
+`lexically_relative()`, `lexically_proximate()`, the `generic_` and wide strings, and `compare` with a path, a string or
+a `std::string_view` (with a C string it is refused, since a null one is not checked). `is_block_file`,
+`is_character_file`, `is_fifo`, `is_socket`, `is_other` and `hard_link_count` take a path, or are asked of a
+`directory_entry`, which also has `last_write_time()`. `status_known`, `equivalent` and `space` are allowed;
+`current_path` only reads the working directory, and setting it is refused. A `directory_iterator` or
 `recursive_directory_iterator` is used only as a range-for range; anything else (`++it`, `*it`, a copy) is refused,
 since `++` overwrites the entry `*it` refers to and `*it` at the end is not checked. A view of an entry may not
 outlive its loop iteration.
