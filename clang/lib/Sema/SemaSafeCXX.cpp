@@ -4726,9 +4726,16 @@ public:
       refuse(S, VD->getLocation(), Rule::ContainerOfUnsafeDestructors,
              {"'" + nameOf(VD) + "'"});
     QualType Obj = T.getNonReferenceType();
-    if ((containsBorrow(T) && !isTrackedBorrow(T)) ||
-        (T->isReferenceType() && containsBorrow(Obj) &&
-         !isTrackedBorrow(Obj))) {
+    const Expr *Initializer = VD->getInit();
+    // The closed CPython proof establishes an owned claim here. The generic
+    // check would see the pointer kept by unique_ptr as an unmanaged borrow.
+    const bool HasProvenCPythonOwner =
+        Initializer &&
+        isa<CXXConstructExpr>(Initializer->IgnoreImplicit()) &&
+        ClosedCPythonReferenceOperations.contains(Initializer->IgnoreImplicit());
+    if (!HasProvenCPythonOwner &&
+        ((containsBorrow(T) && !isTrackedBorrow(T)) ||
+         (T->isReferenceType() && containsBorrow(Obj) && !isTrackedBorrow(Obj)))) {
       std::string Hint = insertResultHint(S, VD->getInit());
       refuse(S, VD->getLocation(), Rule::BorrowInsideClassVariable,
              {nameOf(VD), Hint});
