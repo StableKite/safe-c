@@ -1130,7 +1130,8 @@ proveModuleStateAdapter(const FunctionDecl &Fn, const CompoundStmt &Body,
   const QualType State = Pointer->getPointeeType();
   const auto *Record = State->getAsCXXRecordDecl();
   if (!Record || State.hasQualifiers() || !Record->getDefinition() ||
-      !Record->isTrivial() || !Record->isStandardLayout() ||
+      !Record->hasTrivialDefaultConstructor() || !Record->hasTrivialDestructor() ||
+      !Record->isStandardLayout() ||
       !Module->hasAttr<LifetimeBoundAttr>() ||
       Ctx.getTypeAlign(State) > Ctx.getTargetInfo().getNewAlign())
     return std::nullopt;
@@ -1242,40 +1243,43 @@ static const InitListExpr *initializedList(const VarDecl &Var) {
   return Init ? dyn_cast<InitListExpr>(Init->IgnoreParenImpCasts()) : nullptr;
 }
 
-static bool matchesModuleSlots(const InitListExpr &Table, const ModuleStateContract &Contract) {
+static std::optional<bool> matchModuleSlots(const InitListExpr &Table,
+                                           const ModuleStateContract &Contract) {
   const ASTContext &Ctx = Contract.Identity->getASTContext();
   const auto &SM = Ctx.getSourceManager();
   unsigned NumTokens = 0;
   unsigned NumSizes = 0;
+  bool UsesIdentity = false;
+  bool MatchingSize = false;
   for (const Expr *Entry : Table.inits()) {
     const auto *Slot = dyn_cast<InitListExpr>(Entry->IgnoreParenImpCasts());
     if (!Slot || Slot->getNumInits() != 4)
-      return false;
-    if (!exactSlotID(Slot->getInit(0), 102, SM) && !exactSlotID(Slot->getInit(0), 110, SM))
+      continue;
+    const bool SizeSlot = exactSlotID(Slot->getInit(0), 102, SM);
+    if (!SizeSlot && !exactSlotID(Slot->getInit(0), 110, SM))
       continue;
     const auto *Payload = dyn_cast<InitListExpr>(Slot->getInit(3)->IgnoreParenImpCasts());
-    if (!Payload || Payload->getNumInits() != 1 || !Payload->getInitializedFieldInUnion())
-      return false;
-    const Expr *Value = Payload->getInit(0)->IgnoreParenImpCasts();
-    if (exactSlotID(Slot->getInit(0), 102, SM)) {
-      if (Payload->getInitializedFieldInUnion()->getName() != "sl_size" ||
-          !exactSizeOf(Value, Contract.State, Ctx))
-        return false;
+    const auto *Field = Payload ? Payload->getInitializedFieldInUnion() : nullptr;
+    const Expr *Value = Field && Payload->getNumInits() == 1
+                            ? Payload->getInit(0)->IgnoreParenImpCasts() : nullptr;
+    if (SizeSlot) {
       ++NumSizes;
+      MatchingSize = Value && Field->getName() == "sl_size" &&
+                     exactSizeOf(Value, Contract.State, Ctx);
     } else {
-      if (const auto *Cast = dyn_cast<CStyleCastExpr>(Value))
-        Value = Cast->getSubExpr()->IgnoreParenImpCasts();
-      const auto *Address = addressExpression(Value);
-      const auto *Token = Address ? directVariable(Address->getSubExpr()) : nullptr;
-      if (Payload->getInitializedFieldInUnion()->getName() != "sl_ptr" ||
-          !Token || Token->getCanonicalDecl() != Contract.Identity)
-        return false;
       ++NumTokens;
+      if (const auto *Cast = dyn_cast_or_null<CStyleCastExpr>(Value))
+        Value = Cast->getSubExpr()->IgnoreParenImpCasts();
+      const auto *Address = Value ? addressExpression(Value) : nullptr;
+      const auto *Token = Address ? directVariable(Address->getSubExpr()) : nullptr;
+      UsesIdentity |= Token && Field->getName() == "sl_ptr" &&
+                      Token->getCanonicalDecl() == Contract.Identity;
     }
   }
-  return NumTokens == 1 && NumSizes == 1;
+  if (!UsesIdentity)
+    return std::nullopt;
+  return NumTokens == 1 && NumSizes == 1 && MatchingSize;
 }
-
 // These are late checks so forward declarations and slot tables that follow
 // their callback definitions cannot become unverified ABI assumptions.
 class CPythonRegistrationCheck : public RecursiveASTVisitor<CPythonRegistrationCheck> {
@@ -1344,6 +1348,7 @@ public:
       }
       // A token has meaning only together with the size in its export table.
       unsigned Matches = 0;
+      bool Inconsistent = false;
       for (const FunctionDecl *Export : ModuleExports) {
         const auto *ExportBody = dyn_cast<CompoundStmt>(Export->getBody());
         if (!ExportBody || ExportBody->body_empty())
@@ -1351,10 +1356,12 @@ public:
         const Expr *Result = returnedValue(ExportBody->body_back());
         const auto *Table = Result ? directVariable(Result) : nullptr;
         const auto *Init = Table && Table->isStaticLocal() ? initializedList(*Table) : nullptr;
-        if (Init && matchesModuleSlots(*Init, *Layout))
+        if (const auto Match = Init ? matchModuleSlots(*Init, *Layout) : std::nullopt) {
           ++Matches;
+          Inconsistent |= !*Match;
+        }
       }
-      if (Matches != 1)
+      if (Matches != 1 || Inconsistent)
         Invalid.push_back(Fn);
     }
   }
