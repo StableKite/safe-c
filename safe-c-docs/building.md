@@ -16,9 +16,9 @@ release. Without Homebrew, unpack a [release package](https://github.com/safe-c-
 Checking (`-fsyntax-only`) works on both platforms. Building Safe C++ needs libc++ (the macOS default; on Linux
 pass `-stdlib=libc++`), since its bounds checks are libc++'s.
 
-The Linux packages are built on Ubuntu 24.04 and need glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39). On
-an older system such as Debian 12 or Ubuntu 22.04 they fail to start with a `GLIBC_2.38 not found` error: build
-from source there, with the commands below and CMake 3.26 or newer.
+The Linux packages are built on Ubuntu 22.04 and need glibc 2.35 or newer (Ubuntu 22.04, Debian 12). Releases up to
+0.5.31 were built on Ubuntu 24.04 and need glibc 2.38. On an older system they fail to start with a
+`GLIBC_2.xx not found` error: build from source there, with the commands below and CMake 3.26 or newer.
 
 ## How it is built
 
