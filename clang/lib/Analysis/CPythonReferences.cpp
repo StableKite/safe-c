@@ -472,7 +472,6 @@ const FieldDecl *moduleReferenceField(const CXXRecordDecl &Record) {
       !Definition->hasAttr<FinalAttr>() || Definition->isUnion() ||
       Definition->getNumBases() || Definition->isDependentType() ||
       Definition->friend_begin() != Definition->friend_end() ||
-      !Definition->hasTrivialDefaultConstructor() || !Definition->hasTrivialDestructor() ||
       Definition->hasSimpleCopyConstructor() || Definition->hasSimpleMoveConstructor() ||
       Definition->hasSimpleCopyAssignment() || Definition->hasSimpleMoveAssignment())
     return nullptr;
@@ -1043,8 +1042,9 @@ static bool proveFinalizationAdapter(const FunctionDecl &Function,
       Guard->isConstexpr() || Guard->isConsteval())
     return false;
   const auto *Test = dyn_cast<UnaryOperator>(Guard->getCond()->IgnoreParenImpCasts());
+  const CallExpr *MissingSlot = directCall(Guard->getThen());
   if (!Test || Test->getOpcode() != UO_LNot || directVariable(Test->getSubExpr()) != Slot ||
-      !isTerminatingCall(directCall(Guard->getThen()), Ctx))
+      !isTerminatingCall(MissingSlot, Ctx))
     return false;
   const CallExpr *Free = directCall(Items[2]);
   if (!Free || Free->getDirectCallee() || Free->getNumArgs() != 1 ||
@@ -1056,6 +1056,7 @@ static bool proveFinalizationAdapter(const FunctionDecl &Function,
   // a finalization claim rather than a live borrowed or strong PyObject.
   Out.insert(DynamicType);
   Out.insert(Lookup);
+  Out.insert(MissingSlot);
   Out.insert(Free);
   return true;
 }
