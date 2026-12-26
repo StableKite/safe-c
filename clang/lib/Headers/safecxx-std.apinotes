@@ -1345,8 +1345,17 @@ Namespaces:
               - {Name: 'path', SafeCXXMember: allowed}
               - {Name: 'is_regular_file', SafeCXXMember: allowed}
               - {Name: 'is_directory', SafeCXXMember: allowed}
+              - {Name: 'is_symlink', SafeCXXMember: allowed}
+              - {Name: 'exists', SafeCXXMember: allowed}
+              - {Name: 'file_size', SafeCXXMember: allowed}
+              - {Name: 'status', SafeCXXMember: allowed}
+              - {Name: 'symlink_status', SafeCXXMember: allowed}
+          # Holds two enums; both members return one by value.
           - Name: file_status
             SafeCXXOwns: true
+            Methods:
+              - {Name: 'type', SafeCXXMember: allowed}
+              - {Name: 'permissions', SafeCXXMember: allowed}
           - Name: space_info
             SafeCXXOwns: true
           # Holds an error_code (see error_code).
