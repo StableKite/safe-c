@@ -50,7 +50,6 @@ add_clang_library(clangSema
   SemaSafeCBounds.cpp
   SemaSafeCCallback.cpp
   SemaSafeCXX.cpp
-  SemaSafeCXXCPython.cpp
   SemaSafeCXXMove.cpp
   SemaSafeCTags.cpp
   SemaBoundsSafety.cpp

@@ -1,5 +1,4 @@
-//===--- SemaSafeCXXCPython.cpp - CPython reference claims
-//------------------===//
+//===--- CPythonReferences.cpp - CPython reference claims ----------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -7,8 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "SemaSafeCXXCPython.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/CPythonReferences.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
@@ -61,8 +61,8 @@ enum class Operation {
 };
 
 Operation operation(const FunctionDecl *FD, const ASTContext &Ctx) {
-  if (!FD || !FD->getIdentifier() || !FD->isExternC() || FD->isVariadic() ||
-      FD->isInvalidDecl())
+  if (!FD || !FD->getIdentifier() || FD->isVariadic() || FD->isInvalidDecl() ||
+      (!FD->isExternC() && FD->getName() != "Py_XDECREF"))
     return Operation::Unknown;
   const SourceManager &SM = Ctx.getSourceManager();
   // A checked redeclaration/definition cannot introduce a modeled function.
@@ -94,7 +94,8 @@ Operation operation(const FunctionDecl *FD, const ASTContext &Ctx) {
     if (Name == "Py_XNewRef")
       return Operation::RetainNullable;
   }
-  if ((Name == "Py_DecRef" || Name == "Py_XDECREF") && Result->isVoidType())
+  if ((Name == "Py_DecRef" || Name == "Py_XDECREF") && Result->isVoidType() &&
+      FD->getDeclContext()->getRedeclContext()->isTranslationUnit())
     return Operation::Consume;
   return Operation::Unknown;
 }
@@ -154,7 +155,194 @@ systemStdType(QualType Type, StringRef Name, const SourceManager &SM) {
   return Spec;
 }
 
+bool hasMarker(const Decl &D, StringRef Key) {
+  for (const auto *Attr : D.specific_attrs<AnnotateAttr>())
+    if (Attr->getAnnotation() == Key && Attr->args_size() == 0)
+      return true;
+  return false;
+}
+
+enum class OwnerMethod { Invalid, Adopt, Drop, Get, Reset, Release, Deleted };
+
+OwnerMethod ownerMethod(const CXXMethodDecl &Method, QualType Pointer) {
+  if (Method.isImplicit() || Method.isVirtual() || Method.isStatic() ||
+      Method.isVariadic() || Method.getTrailingRequiresClause() ||
+      Method.getTemplatedKind() != FunctionDecl::TK_NonTemplate)
+    return OwnerMethod::Invalid;
+  const auto *Ctor = dyn_cast<CXXConstructorDecl>(&Method);
+  if (Method.isDeleted()) {
+    if ((Ctor && Ctor->isCopyOrMoveConstructor()) ||
+        Method.isCopyAssignmentOperator() || Method.isMoveAssignmentOperator())
+      return OwnerMethod::Deleted;
+    return OwnerMethod::Invalid;
+  }
+  if (Method.getAccess() != AS_public || Method.isDefaulted() ||
+      Method.getRefQualifier() != RQ_None || Method.isVolatile())
+    return OwnerMethod::Invalid;
+  ASTContext &Ctx = Method.getASTContext();
+  bool AcceptsPointer = Method.getNumParams() == 1 &&
+      Ctx.hasSameType(Method.getParamDecl(0)->getType(), Pointer);
+  if (Ctor)
+    return AcceptsPointer && Ctor->isExplicit() ? OwnerMethod::Adopt
+                                                : OwnerMethod::Invalid;
+  if (isa<CXXDestructorDecl>(Method))
+    return OwnerMethod::Drop;
+  if (!Method.getIdentifier())
+    return OwnerMethod::Invalid;
+  StringRef Name = Method.getName();
+  if (Name == "reset" && AcceptsPointer && Method.getReturnType()->isVoidType() &&
+      !Method.isConst() && (!Method.getParamDecl(0)->hasDefaultArg() ||
+                            isNullLiteral(Method.getParamDecl(0)->getDefaultArg())))
+    return OwnerMethod::Reset;
+  if (Method.getNumParams() != 0 || !Ctx.hasSameType(Method.getReturnType(), Pointer))
+    return OwnerMethod::Invalid;
+  if (Name == "get" && Method.isConst())
+    return OwnerMethod::Get;
+  if (Name == "release" && !Method.isConst())
+    return OwnerMethod::Release;
+  return OwnerMethod::Invalid;
+}
+
+const FieldDecl *ownerField(const CXXRecordDecl &Record) {
+  const CXXRecordDecl *Definition = Record.getDefinition();
+  if (!Definition || !hasMarker(*Definition, "safe_cxx.cpython.reference") ||
+      !Definition->hasAttr<FinalAttr>() || Definition->isUnion() ||
+      Definition->getNumBases() || Definition->isDependentType() ||
+      Definition->friend_begin() != Definition->friend_end())
+    return nullptr;
+  auto Field = Definition->field_begin();
+  const auto *Storage = Field == Definition->field_end() ? nullptr : *Field;
+  if (!Storage || ++Field != Definition->field_end() ||
+      Storage->getAccess() != AS_private || Storage->isMutable() ||
+      Storage->getType().hasQualifiers() ||
+      !isCPythonPointer(Storage->getType(), Record.getASTContext().getSourceManager(),
+                        "_object") || !Storage->hasInClassInitializer() ||
+      !isNullLiteral(Storage->getInClassInitializer()))
+    return nullptr;
+  bool Seen[static_cast<unsigned>(OwnerMethod::Deleted)] = {};
+  for (const Decl *D : Definition->decls()) {
+    if (D == Storage || D->isImplicit() || isa<AccessSpecDecl>(D))
+      continue;
+    const auto *Method = dyn_cast<CXXMethodDecl>(D);
+    if (!Method)
+      return nullptr;
+    auto Kind = ownerMethod(*Method, Storage->getType());
+    if (Kind == OwnerMethod::Invalid)
+      return nullptr;
+    if (Kind == OwnerMethod::Deleted)
+      continue;
+    unsigned Index = static_cast<unsigned>(Kind);
+    if (Seen[Index])
+      return nullptr;
+    Seen[Index] = true;
+  }
+  for (unsigned Index = static_cast<unsigned>(OwnerMethod::Adopt);
+       Index < static_cast<unsigned>(OwnerMethod::Deleted); ++Index)
+    if (!Seen[Index])
+      return nullptr;
+  if (Definition->hasSimpleCopyConstructor() || Definition->hasSimpleMoveConstructor() ||
+      Definition->hasSimpleCopyAssignment() || Definition->hasSimpleMoveAssignment())
+    return nullptr;
+  return Storage;
+}
+
+bool namesStorage(const Expr *Value, const FieldDecl &Storage) {
+  if (!Value)
+    return false;
+  const auto *Member = dyn_cast<MemberExpr>(Value->IgnoreParenImpCasts());
+  return Member && Member->getMemberDecl() == &Storage &&
+         isa<CXXThisExpr>(Member->getBase()->IgnoreParenImpCasts());
+}
+
+const Expr *assignedStorage(const Stmt *Item, const FieldDecl &Storage) {
+  const auto *Assign = dyn_cast<BinaryOperator>(Item);
+  if (!Assign || Assign->getOpcode() != BO_Assign ||
+      !namesStorage(Assign->getLHS(), Storage))
+    return nullptr;
+  return Assign->getRHS();
+}
+
+const Expr *returnedValue(const Stmt *Item) {
+  const auto *Return = dyn_cast<ReturnStmt>(Item);
+  return Return ? Return->getRetValue() : nullptr;
+}
+
+const VarDecl *saveStorage(const Stmt *Item, const FieldDecl &Storage) {
+  const auto *Declaration = dyn_cast<DeclStmt>(Item);
+  const auto *Local = Declaration && Declaration->isSingleDecl()
+                          ? dyn_cast<VarDecl>(Declaration->getSingleDecl())
+                          : nullptr;
+  if (!Local || Local->getStorageDuration() != SD_Automatic || Local->hasAttrs() ||
+      !Local->getASTContext().hasSameUnqualifiedType(Local->getType(), Storage.getType()) ||
+      Local->getType().isVolatileQualified() || !namesStorage(Local->getInit(), Storage))
+    return nullptr;
+  return Local;
+}
+
+bool proveOwnerMethod(const CXXMethodDecl &Method, const FieldDecl &Storage,
+                      const Expr *&Drop) {
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Method.getBody());
+  if (!Body)
+    return false;
+  OwnerMethod Kind = ownerMethod(Method, Storage.getType());
+  auto Items = Body->body_begin();
+  if (Kind == OwnerMethod::Adopt) {
+    const auto &Ctor = cast<CXXConstructorDecl>(Method);
+    if (!Body->body_empty() || Ctor.getNumCtorInitializers() != 1)
+      return false;
+    const CXXCtorInitializer *Init = *Ctor.init_begin();
+    const ParmVarDecl *Input = Ctor.getParamDecl(0);
+    return (!Input->hasDefaultArg() || isNullLiteral(Input->getDefaultArg())) &&
+           Init->getMember() == &Storage && directVariable(Init->getInit()) == Input;
+  }
+  if (Kind == OwnerMethod::Get)
+    return Body->size() == 1 && namesStorage(returnedValue(Items[0]), Storage);
+  if (Kind == OwnerMethod::Drop) {
+    if (Body->size() != 1)
+      return false;
+    const auto *Call = directCall(Items[0]);
+    if (!Call || operation(Call, Method.getASTContext()) != Operation::Consume ||
+        !namesStorage(Call->getArg(0), Storage))
+      return false;
+    Drop = Call;
+    return true;
+  }
+  if ((Kind != OwnerMethod::Release && Kind != OwnerMethod::Reset) || Body->size() != 3)
+    return false;
+  const VarDecl *Previous = saveStorage(Items[0], Storage);
+  const Expr *Value = assignedStorage(Items[1], Storage);
+  if (!Previous || !Value)
+    return false;
+  if (Kind == OwnerMethod::Release) {
+    const Expr *Result = returnedValue(Items[2]);
+    return Result && isNullLiteral(Value) && directVariable(Result) == Previous;
+  }
+  const auto *Call = directCall(Items[2]);
+  if (directVariable(Value) != Method.getParamDecl(0) || !Call ||
+      operation(Call, Method.getASTContext()) != Operation::Consume ||
+      directVariable(Call->getArg(0)) != Previous)
+    return false;
+  Drop = Call;
+  return true;
+}
+
+bool isProvenOwner(const CXXRecordDecl &Record) {
+  const FieldDecl *Storage = ownerField(Record);
+  if (!Storage)
+    return false;
+  for (const CXXMethodDecl *Method : Record.getDefinition()->methods()) {
+    if (Method->isImplicit() || Method->isDeleted())
+      continue;
+    const Expr *Drop = nullptr;
+    if (!proveOwnerMethod(*Method, *Storage, Drop))
+      return false;
+  }
+  return true;
+}
+
 bool isReferenceOwner(QualType Type, const ASTContext &Ctx) {
+  if (const auto *Record = Type->getAsCXXRecordDecl(); Record && isProvenOwner(*Record))
+    return true;
   const SourceManager &SM = Ctx.getSourceManager();
   const auto *Owner = systemStdType(Type, "unique_ptr", SM);
   if (!Owner)
@@ -192,6 +380,10 @@ bool isSystemMember(const CXXMethodDecl *Method, const ASTContext &Ctx) {
   return true;
 }
 
+bool isReferenceMethod(const CXXMethodDecl *Method, const ASTContext &Ctx) {
+  return isSystemMember(Method, Ctx) || (Method && isProvenOwner(*Method->getParent()));
+}
+
 using clang::safe_cxx::cpython::Error;
 using clang::safe_cxx::cpython::ReferenceState;
 
@@ -206,6 +398,9 @@ class ClosedSequence {
   ASTContext &Ctx;
   const unsigned Incoming;
   ReferenceState State;
+  const bool ReturnsOwned;
+  const ReturnStmt **OwnedReturn;
+  const ReturnStmt *LastTransfer = nullptr;
   llvm::DenseMap<const VarDecl *, Slot> Slots;
   llvm::SmallVector<const Expr *, 8> Verified;
 
@@ -249,7 +444,7 @@ class ClosedSequence {
   releasingOwner(const CXXMemberCallExpr *Call) const {
     const CXXMethodDecl *Method = Call->getMethodDecl();
     const Expr *Receiver = Call->getImplicitObjectArgument();
-    if (!isSystemMember(Method, Ctx) || !Method->getIdentifier() ||
+    if (!isReferenceMethod(Method, Ctx) || !Method->getIdentifier() ||
         Method->getName() != "release" ||
         Call->getNumArgs() != 0 || !Receiver ||
         !isReferenceOwner(Receiver->getType(), Ctx))
@@ -263,7 +458,7 @@ class ClosedSequence {
   bool borrowOwner(const CXXMemberCallExpr *Get, unsigned Destination) {
     const CXXMethodDecl *Method = Get->getMethodDecl();
     const Expr *Receiver = Get->getImplicitObjectArgument();
-    if (!isSystemMember(Method, Ctx) || !Method->getIdentifier() ||
+    if (!isReferenceMethod(Method, Ctx) || !Method->getIdentifier() ||
         Method->getName() != "get" ||
         Get->getNumArgs() != 0 || !Receiver ||
         !isReferenceOwner(Receiver->getType(), Ctx))
@@ -304,7 +499,10 @@ class ClosedSequence {
       Then = *Block->body_begin();
     }
     const auto *Return = dyn_cast<ReturnStmt>(Then);
-    if (!Return || Return->getRetValue())
+    if (!Return)
+      return false;
+    const Expr *Result = Return->getRetValue();
+    if (ReturnsOwned ? (!Result || !isNullLiteral(Result)) : Result != nullptr)
       return false;
     for (const auto &Entry : Slots)
       if (Entry.second.Kind == SlotKind::Manual &&
@@ -338,9 +536,13 @@ class ClosedSequence {
       const auto *Init =
           dyn_cast<CXXConstructExpr>(Local->getInit()->IgnoreImplicit());
       if (!Init || Init->getNumArgs() != 1 ||
-          !isSystemMember(Init->getConstructor(), Ctx) ||
-          Init->getConstructor()->isCopyOrMoveConstructor() ||
-          !acquire(Index, Init->getArg(0)))
+          !isReferenceMethod(Init->getConstructor(), Ctx) ||
+          Init->getConstructor()->isCopyOrMoveConstructor())
+        return false;
+      const Expr *Value = Init->getArg(0);
+      if (const auto *Default = dyn_cast<CXXDefaultArgExpr>(Value))
+        Value = Default->getExpr();
+      if (!isNullLiteral(Value) && !acquire(Index, Value))
         return false;
       Verified.push_back(Init);
     } else {
@@ -365,7 +567,7 @@ class ClosedSequence {
   bool reset(const CXXMemberCallExpr *Call) {
     const CXXMethodDecl *Method = Call->getMethodDecl();
     const Expr *Receiver = Call->getImplicitObjectArgument();
-    if (!isSystemMember(Method, Ctx) || !Method->getIdentifier() ||
+    if (!isReferenceMethod(Method, Ctx) || !Method->getIdentifier() ||
         Method->getName() != "reset" ||
         Call->getNumArgs() != 1 || !Receiver ||
         !isReferenceOwner(Receiver->getType(), Ctx))
@@ -405,8 +607,10 @@ class ClosedSequence {
   }
 
 public:
-  ClosedSequence(ASTContext &Ctx, unsigned Bound)
-      : Ctx(Ctx), Incoming(Bound), State(Bound + 1, Bound + 1) {}
+  ClosedSequence(ASTContext &Ctx, unsigned Bound, bool ReturnsOwned,
+                 const ReturnStmt **OwnedReturn)
+      : Ctx(Ctx), Incoming(Bound), State(Bound + 1, Bound + 1),
+        ReturnsOwned(ReturnsOwned), OwnedReturn(OwnedReturn) {}
 
   void verify(const CompoundStmt &Body,
               llvm::SmallPtrSetImpl<const Expr *> &Out) {
@@ -427,6 +631,17 @@ public:
           return;
         continue;
       }
+      if (const auto *Return = dyn_cast<ReturnStmt>(Item)) {
+        if (!ReturnsOwned || First + 1 != Body.body_end())
+          return;
+        const Expr *Result = Return->getRetValue();
+        if (!Result || (!isNullLiteral(Result) &&
+                        (!acquire(Incoming, Result) ||
+                         State.consume(Incoming) != Error::None)))
+          return;
+        LastTransfer = Return;
+        continue;
+      }
       const CallExpr *Call = directCall(Item);
       if (const auto *Member = dyn_cast_or_null<CXXMemberCallExpr>(Call)) {
         if (!reset(Member))
@@ -442,27 +657,93 @@ public:
       if (Entry.second.Kind == SlotKind::Scoped &&
           State.clear(Entry.second.Index) != Error::None)
         return;
-    if (!State.hasOutstandingClaims())
-      Out.insert(Verified.begin(), Verified.end());
+    if (State.hasOutstandingClaims() || (ReturnsOwned && !LastTransfer))
+      return;
+    Out.insert(Verified.begin(), Verified.end());
+    if (OwnedReturn)
+      *OwnedReturn = LastTransfer;
   }
 };
 
 } // namespace
 
-// Verify a complete straight-line CPython reference sequence before altering
-// how the existing checker sees any call. In particular, a new reference
-// cannot be discarded, copied as a raw pointer, returned, or passed as an
-// argument to unmapped code. The required thread-state check either returns
-// with an attached state or aborts. Nothing in the recognized sequence
-// detaches the state; possible CPython finalizers return to the same API call.
-// Branches, pointer escapes and transfer out to an ABI caller require an
-// interprocedural/CFG proof and are outside this model.
-void clang::safe_cxx::cpython::collectClosedReferenceOperations(
-    const FunctionDecl &Function, llvm::SmallPtrSetImpl<const Expr *> &Out) {
-  if (!Function.getReturnType()->isVoidType())
+namespace clang::safe_cxx::cpython {
+
+bool declaresReferenceOwner(const CXXRecordDecl &Record) {
+  const CXXRecordDecl *Definition = Record.getDefinition();
+  return hasMarker(Definition ? *Definition : Record, "safe_cxx.cpython.reference");
+}
+
+const FieldDecl *referenceStorage(const CXXRecordDecl &Record) {
+  return ownerField(Record);
+}
+
+bool isProvenReferenceMember(const CXXMethodDecl &Method) {
+  const FieldDecl *Storage = ownerField(*Method.getParent());
+  const Expr *Drop = nullptr;
+  return Storage && proveOwnerMethod(Method, *Storage, Drop);
+}
+
+bool declaresOwnedReturn(const FunctionDecl &Function) {
+  return hasMarker(Function, "safe_cxx.cpython.owned_return");
+}
+
+static bool isSupportedEntry(const FunctionDecl &Function) {
+  const SourceManager &SM = Function.getASTContext().getSourceManager();
+  if (!Function.isExternC() || Function.isVariadic() ||
+      !isCPythonPointer(Function.getReturnType(), SM, "_object"))
+    return false;
+  if (Function.getNumParams() == 0)
+    return true;
+  if (Function.getNumParams() != 2)
+    return false;
+  return isCPythonPointer(Function.getParamDecl(0)->getType(), SM, "_object") &&
+         isCPythonPointer(Function.getParamDecl(1)->getType(), SM, "_object");
+}
+
+// Validate the full sequence before publishing any ownership facts. The
+// attached-state check can fail only by aborting. Unmodeled calls and escapes
+// are outside the proof. A proved result leaves its claim to the C ABI caller.
+static void proveSequence(const FunctionDecl &Function,
+                          llvm::SmallPtrSetImpl<const Expr *> &Operations,
+                          const ReturnStmt **OwnedReturn = nullptr) {
+  bool ReturnsOwned = declaresOwnedReturn(Function);
+  if (ReturnsOwned ? !isSupportedEntry(Function) : !Function.getReturnType()->isVoidType())
     return;
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
-  if (!Body || Body->size() < 3)
+  if (!Body || Body->size() < 2)
     return;
-  ClosedSequence(Function.getASTContext(), Body->size()).verify(*Body, Out);
+  ClosedSequence(Function.getASTContext(), Body->size(), ReturnsOwned, OwnedReturn)
+      .verify(*Body, Operations);
 }
+
+bool hasProvenOwnedReturn(const FunctionDecl &Function) {
+  if (!declaresOwnedReturn(Function))
+    return false;
+  llvm::SmallPtrSet<const Expr *, 8> Operations;
+  const ReturnStmt *Proven = nullptr;
+  proveSequence(Function, Operations, &Proven);
+  return Proven != nullptr;
+}
+
+bool isProvenOwnedReturn(const FunctionDecl &Function, const ReturnStmt &Return) {
+  if (!declaresOwnedReturn(Function))
+    return false;
+  llvm::SmallPtrSet<const Expr *, 8> Operations;
+  const ReturnStmt *Proven = nullptr;
+  proveSequence(Function, Operations, &Proven);
+  return Proven == &Return;
+}
+
+void collectClosedReferenceOperations(
+    const FunctionDecl &Function, llvm::SmallPtrSetImpl<const Expr *> &Out) {
+  if (const auto *Method = dyn_cast<CXXMethodDecl>(&Function)) {
+    const FieldDecl *Storage = ownerField(*Method->getParent());
+    const Expr *Drop = nullptr;
+    if (Storage && proveOwnerMethod(*Method, *Storage, Drop) && Drop)
+      Out.insert(Drop);
+  }
+  proveSequence(Function, Out);
+}
+
+} // namespace clang::safe_cxx::cpython

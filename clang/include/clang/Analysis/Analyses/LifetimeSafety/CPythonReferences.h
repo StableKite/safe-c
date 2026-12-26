@@ -1,4 +1,4 @@
-//===--- SemaSafeCXXCPython.h - CPython reference claims -------*- C++ -*-===//
+//===--- CPythonReferences.h - CPython reference claims -------*- C++ -*-===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -6,8 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-#ifndef LLVM_CLANG_LIB_SEMA_SEMASAFECXXCPYTHON_H
-#define LLVM_CLANG_LIB_SEMA_SEMASAFECXXCPYTHON_H
+#ifndef LLVM_CLANG_ANALYSIS_LIFETIMESAFETY_CPYTHONREFERENCES_H
+#define LLVM_CLANG_ANALYSIS_LIFETIMESAFETY_CPYTHONREFERENCES_H
 
 #include <cassert>
 #include <vector>
@@ -17,11 +17,24 @@ template <typename PtrType> class SmallPtrSetImpl;
 }
 
 namespace clang {
+class CXXMethodDecl;
+class CXXRecordDecl;
 class Expr;
+class FieldDecl;
 class FunctionDecl;
+class ReturnStmt;
 } // namespace clang
 
 namespace clang::safe_cxx::cpython {
+
+// Only the specific pointer field with a checked owner declaration is storage.
+const FieldDecl *referenceStorage(const CXXRecordDecl &Record);
+bool declaresReferenceOwner(const CXXRecordDecl &Record);
+bool isProvenReferenceMember(const CXXMethodDecl &Method);
+bool declaresOwnedReturn(const FunctionDecl &Function);
+bool hasProvenOwnedReturn(const FunctionDecl &Function);
+// An owned return originates from an independent claim, not from local storage.
+bool isProvenOwnedReturn(const FunctionDecl &Function, const ReturnStmt &Return);
 
 void collectClosedReferenceOperations(const FunctionDecl &Function,
                                       llvm::SmallPtrSetImpl<const Expr *> &Out);

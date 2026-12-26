@@ -21,7 +21,6 @@
 
 #include "SafeCState.h"
 #include "SemaSafeCXX.h"
-#include "SemaSafeCXXCPython.h"
 #include "SemaSafeCBounds.h"
 #include "SemaSafeCAsm.h"
 #include "clang/AST/ASTContext.h"
@@ -32,6 +31,7 @@
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/StmtCXX.h"
 #include "clang/Analysis/Analyses/ExprMutationAnalyzer.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/CPythonReferences.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Analysis/Analyses/PostOrderCFGView.h"
 #include "clang/Analysis/AnalysisDeclContext.h"
@@ -7388,8 +7388,15 @@ public:
     SmallVector<const Expr *, 4> Args(CE->arguments());
     CurCall = CE;
     checkTrustedTargets(CE, FD, Args);
-    if (!ClosedCPythonReferenceOperations.contains(CE))
+    if (!ClosedCPythonReferenceOperations.contains(CE)) {
+      const auto *Method = dyn_cast<CXXMethodDecl>(FD);
+      if ((Method && safe_cxx::cpython::declaresReferenceOwner(*Method->getParent())) ||
+          safe_cxx::cpython::declaresOwnedReturn(*FD))
+        ban(S, Rule::NotOnLibraryList, CE->getBeginLoc(),
+            "a CPython reference call without a proven ownership transition",
+            "bind the claim in a checked sequence or transfer it at the CPython ABI");
       checkArgs(FD, Args, Shift, CE->getBeginLoc());
+    }
     if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(CE))
       checkViewContainerObject(FD, MCE->getImplicitObjectArgument());
     CurCall = nullptr;
@@ -7406,6 +7413,10 @@ public:
       return true;
     if (ClosedCPythonReferenceOperations.contains(CE))
       return true;
+    if (safe_cxx::cpython::declaresReferenceOwner(*Ctor->getParent()))
+      ban(S, Rule::NotOnLibraryList, CE->getBeginLoc(),
+          "construction of a CPython reference owner without a proven input claim",
+          "construct the owner from a verified strong reference or a null value");
     if (checkArgvRange(CE))
       return true;
     if (!Ctor->isCopyOrMoveConstructor())
@@ -10189,11 +10200,23 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
       MD->getTemplateSpecializationKind() == TSK_ExplicitSpecialization)
     refuse(S, MD->getLocation(), Rule::OwnerMemberExplicitSpecialization,
            {nameOf(MD), nameOf(MD->getParent())});
+  if (const auto *Member = dyn_cast<CXXMethodDecl>(D);
+      Member && safe_cxx::cpython::declaresReferenceOwner(*Member->getParent()) &&
+      !safe_cxx::cpython::isProvenReferenceMember(*Member))
+    ban(S, Rule::NotOnLibraryList, Member->getLocation(),
+        "an unproven CPython reference owner operation",
+        "a reference owner must initialize, borrow, transfer, replace or destroy exactly its owned claim");
   BanVisitor V(S);
   V.Fn = dyn_cast<FunctionDecl>(D);
-  if (V.Fn)
+  if (V.Fn) {
+    if (safe_cxx::cpython::declaresOwnedReturn(*V.Fn) &&
+        !safe_cxx::cpython::hasProvenOwnedReturn(*V.Fn))
+      ban(S, Rule::NotOnLibraryList, V.Fn->getLocation(),
+          "an unproven CPython owned return",
+          "return a verified strong claim or a null result without outstanding claims");
     safe_cxx::cpython::collectClosedReferenceOperations(
         *V.Fn, V.ClosedCPythonReferenceOperations);
+  }
   V.TraverseStmt(const_cast<Stmt *>(D->getBody()));
   if (const auto *C = dyn_cast_or_null<CoroutineBodyStmt>(D->getBody()))
     if (const auto *FD = dyn_cast<FunctionDecl>(D))
@@ -10546,6 +10569,7 @@ void clang::SafeCXXCheckRecord(Sema &S, const CXXRecordDecl *RD) {
     llvm::SmallPtrSet<const CXXRecordDecl *, 8> Seen;
     if ((containsBorrow(T) || holdsLifetimeParamsClass(T, Seen)) &&
         !lifetimes::isSafeCXXViewClass(RD) && !isOwnerStorageField(F) &&
+        safe_cxx::cpython::referenceStorage(*RD) != F &&
         !lifetimes::isSafeCXXPmrDefaultField(F))
       // A borrow stored in an object outlives anything the analysis can
       // follow. Owning types and indices can be stored.
