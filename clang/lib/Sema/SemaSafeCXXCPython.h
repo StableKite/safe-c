@@ -1,5 +1,4 @@
-//===--- SemaSafeCXXCPython.h - CPython reference claims ---------*- C++
-//-*-===//
+//===--- SemaSafeCXXCPython.h - CPython reference claims -------*- C++ -*-===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -18,14 +17,14 @@ template <typename PtrType> class SmallPtrSetImpl;
 }
 
 namespace clang {
-class CallExpr;
+class Expr;
 class FunctionDecl;
 } // namespace clang
 
 namespace clang::safe_cxx::cpython {
 
-void collectClosedReferenceCalls(const FunctionDecl &Function,
-                                 llvm::SmallPtrSetImpl<const CallExpr *> &Out);
+void collectClosedReferenceOperations(const FunctionDecl &Function,
+                                      llvm::SmallPtrSetImpl<const Expr *> &Out);
 
 // Each slot tracks one reference claim, not one Python object. Retaining an
 // object creates an independent claim even if CPython returns the same
@@ -97,6 +96,13 @@ public:
     invalidate(Owner);
     C = Claim::Empty;
     return Error::None;
+  }
+
+  // An RAII owner may already be empty when reset or destroyed.
+  Error clear(unsigned Owner) {
+    if (Claims.at(Owner) == Claim::Empty)
+      return Error::None;
+    return consume(Owner);
   }
 
   // Replacement switches which claim is owned before the displaced claim

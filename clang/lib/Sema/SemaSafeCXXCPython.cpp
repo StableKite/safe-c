@@ -10,7 +10,9 @@
 #include "SemaSafeCXXCPython.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
+#include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
 #include "clang/Basic/SourceManager.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -50,10 +52,9 @@ bool isCPythonPointer(QualType Type, const SourceManager &SM, StringRef Tag) {
 
 enum class Operation { Unknown, AttachCheck, Long, Retain, Consume };
 
-Operation operation(const CallExpr *Call, const ASTContext &Ctx) {
-  const FunctionDecl *FD = Call->getDirectCallee();
+Operation operation(const FunctionDecl *FD, const ASTContext &Ctx) {
   if (!FD || !FD->getIdentifier() || !FD->isExternC() || FD->isVariadic() ||
-      Call->getNumArgs() != FD->getNumParams())
+      FD->isInvalidDecl())
     return Operation::Unknown;
   const SourceManager &SM = Ctx.getSourceManager();
   // A checked redeclaration/definition cannot introduce a modeled function.
@@ -81,9 +82,15 @@ Operation operation(const CallExpr *Call, const ASTContext &Ctx) {
     return Operation::Unknown;
   if (Name == "Py_XNewRef" && isCPythonPointer(Result, SM, "_object"))
     return Operation::Retain;
-  if (Name == "Py_DecRef" && Result->isVoidType())
+  if ((Name == "Py_DecRef" || Name == "Py_XDECREF") && Result->isVoidType())
     return Operation::Consume;
   return Operation::Unknown;
+}
+
+Operation operation(const CallExpr *Call, const ASTContext &Ctx) {
+  const FunctionDecl *FD = Call->getDirectCallee();
+  return FD && Call->getNumArgs() == FD->getNumParams() ? operation(FD, Ctx)
+                                                        : Operation::Unknown;
 }
 
 const CallExpr *directCall(const Stmt *S) {
@@ -118,6 +125,202 @@ bool scalarInput(const Expr *E) {
          !Param->getType().isVolatileQualified();
 }
 
+const ClassTemplateSpecializationDecl *
+systemStdType(QualType Type, StringRef Name, const SourceManager &SM) {
+  const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
+      Type->getAsCXXRecordDecl());
+  if (!Spec || !Spec->getIdentifier() || Spec->getName() != Name ||
+      !Spec->isInStdNamespace() ||
+      Spec->getSpecializationKind() == TSK_ExplicitSpecialization ||
+      !SM.isInSystemHeader(SM.getSpellingLoc(Spec->getLocation())))
+    return nullptr;
+  return Spec;
+}
+
+bool isReferenceOwner(QualType Type, const ASTContext &Ctx) {
+  const SourceManager &SM = Ctx.getSourceManager();
+  const auto *Owner = systemStdType(Type, "unique_ptr", SM);
+  if (!Owner)
+    return false;
+  const TemplateArgumentList &Args = Owner->getTemplateArgs();
+  if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type ||
+      Args[1].getKind() != TemplateArgument::Type)
+    return false;
+  QualType Element = Args[0].getAsType();
+  if (Element.hasQualifiers() ||
+      !isCPythonPointer(Ctx.getPointerType(Element), SM, "_object"))
+    return false;
+  const auto *Deleter =
+      systemStdType(Args[1].getAsType(), "integral_constant", SM);
+  if (!Deleter)
+    return false;
+  const TemplateArgumentList &Policy = Deleter->getTemplateArgs();
+  if (Policy.size() != 2 || Policy[0].getKind() != TemplateArgument::Type ||
+      Policy[1].getKind() != TemplateArgument::Declaration)
+    return false;
+  const auto *Release = dyn_cast<FunctionDecl>(Policy[1].getAsDecl());
+  return operation(Release, Ctx) == Operation::Consume &&
+         Ctx.hasSameType(Policy[0].getAsType(),
+                         Ctx.getPointerType(Release->getType()));
+}
+
+using clang::safe_cxx::cpython::Error;
+using clang::safe_cxx::cpython::ReferenceState;
+
+class ClosedSequence {
+  struct Slot {
+    unsigned Index;
+    bool Scoped;
+  };
+
+  ASTContext &Ctx;
+  const unsigned Incoming;
+  ReferenceState State;
+  llvm::DenseMap<const VarDecl *, Slot> Slots;
+  llvm::SmallVector<const Expr *, 8> Verified;
+
+  bool acquire(unsigned Destination, const Expr *Initializer) {
+    const auto *Call = directCall(Initializer);
+    if (!Call)
+      return false;
+    switch (operation(Call, Ctx)) {
+    case Operation::Long:
+      if (!scalarInput(Call->getArg(0)) ||
+          State.acquire(Destination, /*MayBeNull=*/true) != Error::None)
+        return false;
+      break;
+    case Operation::Retain:
+      if (!retain(Destination, Call->getArg(0)))
+        return false;
+      break;
+    default:
+      return false;
+    }
+    Verified.push_back(Call);
+    return true;
+  }
+
+  bool retain(unsigned Destination, const Expr *Input) {
+    const auto *Get = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Input));
+    const Expr *Borrowed = Input;
+    if (Get) {
+      const CXXMethodDecl *Method = Get->getMethodDecl();
+      const Expr *Receiver = Get->getImplicitObjectArgument();
+      if (!Method || !Method->getIdentifier() || Method->getName() != "get" ||
+          Get->getNumArgs() != 0 || !Receiver ||
+          !isReferenceOwner(Receiver->getType(), Ctx))
+        return false;
+      Borrowed = Receiver;
+    }
+    auto Source = Slots.find(directVariable(Borrowed));
+    if (Source == Slots.end() || Source->second.Scoped != (Get != nullptr) ||
+        State.borrow(Source->second.Index, /*Borrow=*/0) != Error::None ||
+        State.retain(/*Borrow=*/0, Destination, /*NonNullRequired=*/false) !=
+            Error::None)
+      return false;
+    if (Get)
+      Verified.push_back(Get);
+    return true;
+  }
+
+  bool addLocal(const DeclStmt *Declaration) {
+    if (!Declaration->isSingleDecl())
+      return false;
+    const auto *Local = dyn_cast<VarDecl>(Declaration->getSingleDecl());
+    if (!Local || Local->getStorageDuration() != SD_Automatic ||
+        Local->hasAttrs() || Local->getType().isVolatileQualified())
+      return false;
+    QualType Type = Local->getType();
+    unsigned Index = Slots.size();
+    bool Scoped = isReferenceOwner(Type, Ctx);
+    if (Scoped) {
+      if (!Local->getInit())
+        return false;
+      const auto *Init =
+          dyn_cast<CXXConstructExpr>(Local->getInit()->IgnoreImplicit());
+      if (!Init || Init->getNumArgs() != 1 ||
+          Init->getConstructor()->isCopyOrMoveConstructor() ||
+          !acquire(Index, Init->getArg(0)))
+        return false;
+      Verified.push_back(Init);
+    } else if (!Type.isConstQualified() ||
+               !isCPythonPointer(Type, Ctx.getSourceManager(), "_object") ||
+               !acquire(Index, Local->getInit())) {
+      return false;
+    }
+    return Slots.try_emplace(Local, Slot{Index, Scoped}).second;
+  }
+
+  bool reset(const CXXMemberCallExpr *Call) {
+    const CXXMethodDecl *Method = Call->getMethodDecl();
+    const Expr *Receiver = Call->getImplicitObjectArgument();
+    if (!Method || !Method->getIdentifier() || Method->getName() != "reset" ||
+        Call->getNumArgs() != 1 || !Receiver ||
+        !isReferenceOwner(Receiver->getType(), Ctx))
+      return false;
+    auto Owner = Slots.find(directVariable(Receiver));
+    if (Owner == Slots.end() || !Owner->second.Scoped)
+      return false;
+    const Expr *Value = Call->getArg(0);
+    if (isa<CXXDefaultArgExpr>(Value) ||
+        Value->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull)) {
+      if (State.clear(Owner->second.Index) != Error::None)
+        return false;
+    } else if (!acquire(Incoming, Value) ||
+               State.transfer(Incoming, Owner->second.Index,
+                              /*Replace=*/true) != Error::None) {
+      return false;
+    }
+    Verified.push_back(Call);
+    return true;
+  }
+
+  bool consume(const CallExpr *Call) {
+    auto Owner = Slots.find(directVariable(Call->getArg(0)));
+    if (Owner == Slots.end() || Owner->second.Scoped ||
+        State.consume(Owner->second.Index) != Error::None)
+      return false;
+    Verified.push_back(Call);
+    return true;
+  }
+
+public:
+  ClosedSequence(ASTContext &Ctx, unsigned Bound)
+      : Ctx(Ctx), Incoming(Bound), State(Bound + 1, 1) {}
+
+  void verify(const CompoundStmt &Body,
+              llvm::SmallPtrSetImpl<const Expr *> &Out) {
+    auto First = Body.body_begin();
+    const CallExpr *Check = attachmentCheck(*First, Ctx);
+    if (!Check)
+      return;
+    Verified.push_back(Check);
+    for (++First; First != Body.body_end(); ++First) {
+      const Stmt *Item = *First;
+      if (const auto *Declaration = dyn_cast<DeclStmt>(Item)) {
+        if (!addLocal(Declaration))
+          return;
+        continue;
+      }
+      const CallExpr *Call = directCall(Item);
+      if (const auto *Member = dyn_cast_or_null<CXXMemberCallExpr>(Call)) {
+        if (!reset(Member))
+          return;
+      } else if (!Call || operation(Call, Ctx) != Operation::Consume ||
+                 !consume(Call)) {
+        return;
+      }
+    }
+    // The local C++ owners have a fixed, stateless deleter that consumes the
+    // remaining claims. A manual claim has no such scope-exit operation.
+    for (const auto &Entry : Slots)
+      if (Entry.second.Scoped && State.clear(Entry.second.Index) != Error::None)
+        return;
+    if (!State.hasOutstandingClaims())
+      Out.insert(Verified.begin(), Verified.end());
+  }
+};
+
 } // namespace
 
 // Verify a complete straight-line CPython reference sequence before altering
@@ -126,72 +329,14 @@ bool scalarInput(const Expr *E) {
 // argument to unmapped code. The required thread-state check either returns
 // with an attached state or aborts. Nothing in the recognized sequence
 // detaches the state; possible CPython finalizers return to the same API call.
-// Branches and RAII storage are deliberately left to a separate CFG model.
-void clang::safe_cxx::cpython::collectClosedReferenceCalls(
-    const FunctionDecl &Function,
-    llvm::SmallPtrSetImpl<const CallExpr *> &Out) {
+// Branches, pointer escapes and transfer out to an ABI caller require an
+// interprocedural/CFG proof and are outside this model.
+void clang::safe_cxx::cpython::collectClosedReferenceOperations(
+    const FunctionDecl &Function, llvm::SmallPtrSetImpl<const Expr *> &Out) {
   if (!Function.getReturnType()->isVoidType())
     return;
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
   if (!Body || Body->size() < 3)
     return;
-  const ASTContext &Ctx = Function.getASTContext();
-  auto First = Body->body_begin();
-  const CallExpr *Check = attachmentCheck(*First, Ctx);
-  if (!Check)
-    return;
-  ReferenceState State(Body->size(), 1);
-  llvm::DenseMap<const VarDecl *, unsigned> Slots;
-  llvm::SmallVector<const CallExpr *, 8> Calls{Check};
-  for (++First; First != Body->body_end(); ++First) {
-    const Stmt *Item = *First;
-    if (const auto *Declaration = dyn_cast<DeclStmt>(Item)) {
-      if (!Declaration->isSingleDecl())
-        return;
-      const auto *Local = dyn_cast<VarDecl>(Declaration->getSingleDecl());
-      if (!Local || Local->getStorageDuration() != SD_Automatic ||
-          Local->hasAttrs() || !Local->getType().isConstQualified() ||
-          Local->getType().isVolatileQualified() ||
-          !isCPythonPointer(Local->getType(), Ctx.getSourceManager(),
-                            "_object"))
-        return;
-      const CallExpr *Init = directCall(Local->getInit());
-      if (!Init)
-        return;
-      unsigned Slot = Slots.size();
-      Error Effect;
-      switch (operation(Init, Ctx)) {
-      case Operation::Long:
-        if (!scalarInput(Init->getArg(0)))
-          return;
-        Effect = State.acquire(Slot, /*MayBeNull=*/true);
-        break;
-      case Operation::Retain: {
-        auto Owner = Slots.find(directVariable(Init->getArg(0)));
-        if (Owner == Slots.end() ||
-            State.borrow(Owner->second, /*Borrow=*/0) != Error::None)
-          return;
-        Effect = State.retain(/*Borrow=*/0, Slot, /*NonNullRequired=*/false);
-        break;
-      }
-      default:
-        return;
-      }
-      if (Effect != Error::None)
-        return;
-      Slots.insert({Local, Slot});
-      Calls.push_back(Init);
-      continue;
-    }
-
-    const CallExpr *Consume = directCall(Item);
-    if (!Consume || operation(Consume, Ctx) != Operation::Consume)
-      return;
-    auto Owner = Slots.find(directVariable(Consume->getArg(0)));
-    if (Owner == Slots.end() || State.consume(Owner->second) != Error::None)
-      return;
-    Calls.push_back(Consume);
-  }
-  if (!State.hasOutstandingClaims())
-    Out.insert(Calls.begin(), Calls.end());
+  ClosedSequence(Function.getASTContext(), Body->size()).verify(*Body, Out);
 }
