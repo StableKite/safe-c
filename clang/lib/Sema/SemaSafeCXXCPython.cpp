@@ -183,6 +183,15 @@ class ClosedSequence {
     const auto *Call = directCall(Initializer);
     if (!Call)
       return false;
+    if (const auto *Release = dyn_cast<CXXMemberCallExpr>(Call)) {
+      auto Source = releasingOwner(Release);
+      if (Source == Slots.end() ||
+          State.transfer(Source->second.Index, Destination,
+                         /*Replace=*/false) != Error::None)
+        return false;
+      Verified.push_back(Release);
+      return true;
+    }
     switch (operation(Call, Ctx)) {
     case Operation::Long:
       if (!scalarInput(Call->getArg(0)) ||
@@ -198,6 +207,18 @@ class ClosedSequence {
     }
     Verified.push_back(Call);
     return true;
+  }
+
+  llvm::DenseMap<const VarDecl *, Slot>::const_iterator
+  releasingOwner(const CXXMemberCallExpr *Call) const {
+    const CXXMethodDecl *Method = Call->getMethodDecl();
+    const Expr *Receiver = Call->getImplicitObjectArgument();
+    if (!Method || !Method->getIdentifier() || Method->getName() != "release" ||
+        Call->getNumArgs() != 0 || !Receiver ||
+        !isReferenceOwner(Receiver->getType(), Ctx))
+      return Slots.end();
+    auto Owner = Slots.find(directVariable(Receiver));
+    return Owner != Slots.end() && Owner->second.Scoped ? Owner : Slots.end();
   }
 
   bool retain(unsigned Destination, const Expr *Input) {
@@ -276,10 +297,19 @@ class ClosedSequence {
   }
 
   bool consume(const CallExpr *Call) {
-    auto Owner = Slots.find(directVariable(Call->getArg(0)));
-    if (Owner == Slots.end() || Owner->second.Scoped ||
-        State.consume(Owner->second.Index) != Error::None)
-      return false;
+    if (const auto *Release =
+            dyn_cast_or_null<CXXMemberCallExpr>(directCall(Call->getArg(0)))) {
+      auto Owner = releasingOwner(Release);
+      if (Owner == Slots.end() ||
+          State.consume(Owner->second.Index) != Error::None)
+        return false;
+      Verified.push_back(Release);
+    } else {
+      auto Owner = Slots.find(directVariable(Call->getArg(0)));
+      if (Owner == Slots.end() || Owner->second.Scoped ||
+          State.consume(Owner->second.Index) != Error::None)
+        return false;
+    }
     Verified.push_back(Call);
     return true;
   }

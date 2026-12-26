@@ -49,6 +49,13 @@ void independent_references(long value) {
   second.reset(Py_XNewRef(second.get()));
 }
 
+void transfer_a_reference(long value) {
+  (void)PyThreadState_Get();
+  Reference first(PyLong_FromLong(value));
+  Reference second(first.release());
+  Py_DecRef(second.release());
+}
+
 #ifdef INVALID
 // CHECK: [[@LINE+2]]:{{[0-9]+}}: error: {{.*}}PyThreadState_Get{{.*}}[SCX0028]
 void adopt_borrow() {
@@ -77,5 +84,13 @@ void untracked_release() {
   (void)PyThreadState_Get();
   Reference first(PyLong_FromLong(1024));
   first.release();
+}
+
+// CHECK: [[@LINE+2]]:{{[0-9]+}}: error: {{.*}}PyThreadState_Get{{.*}}[SCX0028]
+void release_twice() {
+  (void)PyThreadState_Get();
+  Reference first(PyLong_FromLong(1024));
+  Py_DecRef(first.release());
+  Py_DecRef(first.release());
 }
 #endif
