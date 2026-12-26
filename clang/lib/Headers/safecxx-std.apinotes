@@ -951,6 +951,8 @@ Namespaces:
       # A category holds no data of its own.
       - Name: error_category
         SafeCXXOwns: true
+        Methods:
+          - {Name: 'message', SafeCXXMember: allowed}
       # error_code and error_condition point at their category, which the caller
       # owns (a user category may be a local): they are views of the category they
       # were built from. One from generic_category() or make_error_code(errc)
@@ -966,6 +968,9 @@ Namespaces:
       - Name: error_condition
         SafeCXXKind: immutable_view
         SafeCXXOwns: false
+        Methods:
+          - {Name: 'message', SafeCXXMember: allowed}
+          - {Name: 'value', SafeCXXMember: allowed}
       # Holds an error_code, so it is a view of its category too.
       - Name: system_error
         SafeCXXKind: immutable_view
