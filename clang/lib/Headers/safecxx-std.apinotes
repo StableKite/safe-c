@@ -811,6 +811,9 @@ Namespaces:
           - {Name: 'all', SafeCXXMember: allowed}
           - {Name: 'none', SafeCXXMember: allowed}
           - {Name: 'test', SafeCXXMember: allowed}
+          - {Name: 'to_string', SafeCXXMember: allowed}
+          - {Name: 'to_ulong', SafeCXXMember: allowed}
+          - {Name: 'to_ullong', SafeCXXMember: allowed}
       - Name: __bounded_iter
         Methods:
           - {Name: 'operator*', SafeCXXEffect: reads}
@@ -1173,6 +1176,11 @@ Namespaces:
           - {Name: 'max', SafeCXXMember: allowed}
           - {Name: 'lowest', SafeCXXMember: allowed}
           - {Name: 'epsilon', SafeCXXMember: allowed}
+          - {Name: 'infinity', SafeCXXMember: allowed}
+          - {Name: 'quiet_NaN', SafeCXXMember: allowed}
+          - {Name: 'signaling_NaN', SafeCXXMember: allowed}
+          - {Name: 'denorm_min', SafeCXXMember: allowed}
+          - {Name: 'round_error', SafeCXXMember: allowed}
       - Name: reference_wrapper
         Methods:
           - {Name: 'get', SafeCXXMember: allowed}
@@ -1218,6 +1226,9 @@ Namespaces:
       # Random engines and distributions: their state is numbers.
       - Name: mersenne_twister_engine
         SafeCXXOwns: true
+        Methods:
+          - {Name: 'min', SafeCXXMember: allowed}
+          - {Name: 'max', SafeCXXMember: allowed}
       - Name: linear_congruential_engine
         SafeCXXOwns: true
       - Name: subtract_with_carry_engine
@@ -1230,12 +1241,31 @@ Namespaces:
         SafeCXXOwns: true
       - Name: random_device
         SafeCXXOwns: true
+        Methods:
+          - {Name: 'min', SafeCXXMember: allowed}
+          - {Name: 'max', SafeCXXMember: allowed}
+          - {Name: 'entropy', SafeCXXMember: allowed}
       - Name: uniform_int_distribution
         SafeCXXOwns: true
+        Methods:
+          - {Name: 'a', SafeCXXMember: allowed}
+          - {Name: 'b', SafeCXXMember: allowed}
+          - {Name: 'min', SafeCXXMember: allowed}
+          - {Name: 'max', SafeCXXMember: allowed}
       - Name: uniform_real_distribution
         SafeCXXOwns: true
+        Methods:
+          - {Name: 'a', SafeCXXMember: allowed}
+          - {Name: 'b', SafeCXXMember: allowed}
+          - {Name: 'min', SafeCXXMember: allowed}
+          - {Name: 'max', SafeCXXMember: allowed}
       - Name: normal_distribution
         SafeCXXOwns: true
+        Methods:
+          - {Name: 'mean', SafeCXXMember: allowed}
+          - {Name: 'stddev', SafeCXXMember: allowed}
+          - {Name: 'min', SafeCXXMember: allowed}
+          - {Name: 'max', SafeCXXMember: allowed}
       - Name: bernoulli_distribution
         SafeCXXOwns: true
       # A regex copies its pattern; match results hold iterators into the searched
