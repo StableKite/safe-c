@@ -10662,10 +10662,10 @@ void clang::SafeCXXCheckDefaulted(Sema &S, const FunctionDecl *FD,
 void clang::SafeCXXCheckVar(Sema &S, const VarDecl *VD) {
   // Validate these declarations and every mutable address use together once
   // the complete SDK registration graph is available.
-  if (VD->hasGlobalStorage() && safe_cxx::cpython::declaresCPythonStaticRegistration(*VD))
-    return;
   if (!VD->isLocalVarDeclOrParm())
     banPosingAsLibrary(S, VD);
+  if (VD->hasGlobalStorage() && safe_cxx::cpython::declaresCPythonStaticRegistration(*VD))
+    return;
   // A static member of an __unsafe class: only its __unsafe members name it
   // unless it is a plain constant (BanVisitor).
   if (VD->isStaticDataMember() &&

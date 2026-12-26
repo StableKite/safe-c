@@ -1337,6 +1337,7 @@ class GCOperationCollector : public RecursiveASTVisitor<GCOperationCollector> {
   const SourceManager &SM;
   const GCParameters Params;
   llvm::SmallPtrSetImpl<const Expr *> &Operations;
+  unsigned LambdaDepth = 0;
 
   void acceptReference(const Expr *E) {
     if (const auto *Ref = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts()))
@@ -1377,7 +1378,15 @@ public:
     return true;
   }
 
+  bool TraverseLambdaExpr(LambdaExpr *E) {
+    ++LambdaDepth;
+    const bool Result = RecursiveASTVisitor::TraverseLambdaExpr(E);
+    --LambdaDepth;
+    return Result;
+  }
+
   bool VisitCallExpr(CallExpr *E) {
+    if (LambdaDepth) return true;
     const auto *Target = E->getDirectCallee();
     if (!Target || !gcParameters(*Target) || E->getNumArgs() < 2)
       return true;
@@ -1395,7 +1404,7 @@ public:
     // Match the actual SDK macro. The borrowed value must already be a
     // CPython object or type pointer; the macro cannot forge a loan from a
     // caller-selected cast, and its nonzero visitor status must be returned.
-    if (!E->getDoLoc().isMacroID() ||
+    if (LambdaDepth || !E->getDoLoc().isMacroID() ||
         !inCPythonHeaders(SM, E->getDoLoc(), "objimpl.h") ||
         !isInteger(E->getCond(), 0))
       return true;
@@ -1573,13 +1582,18 @@ class CPythonTableInitializer {
            Ctx.hasSameUnqualifiedType(Var->getType(), Ctx.CharTy);
   }
 
+  bool constant(const Expr *E) const {
+    APValue Value;
+    return E->isCXX11ConstantExpr(Ctx, Value);
+  }
+
   bool moduleDef(const InitListExpr &E) {
     if (E.getNumInits() != 9)
       return false;
     const auto *Base = E.getInit(0)->IgnoreParenImpCasts();
     return inCPythonHeaders(SM, Base->getBeginLoc(), "moduleobject.h") &&
            literalTableString(E.getInit(1)) && textOrNull(E.getInit(2)) &&
-           E.getInit(3)->isCXX11ConstantExpr(Ctx) &&
+           constant(E.getInit(3)) &&
            (isNullLiteral(E.getInit(4)) || table(E.getInit(4), "PyMethodDef")) &&
            (isNullLiteral(E.getInit(5)) || table(E.getInit(5), "PyModuleDef_Slot")) &&
            (isNullLiteral(E.getInit(6)) || tableCallback(E.getInit(6), Ctx, "traverseproc")) &&
@@ -1660,7 +1674,7 @@ class CPythonTableInitializer {
     case 87: return *Flags == 4 && Lane == "sl_ptr" && sdkDefinitionConstant(Value, SM);
     case 100:
     case 101: return *Flags == 6 && Lane == "sl_ptr" && literalTableString(sdkOpaqueOperand(Value));
-    case 102: return *Flags == 0 && Lane == "sl_size" && Value->isCXX11ConstantExpr(Ctx);
+    case 102: return *Flags == 0 && Lane == "sl_size" && constant(Value);
     case 103: return *Flags == 6 && Lane == "sl_ptr" && table(Value, "PyMethodDef");
     case 104: return *Flags == 0 && Lane == "sl_func" && tableCallback(Value, Ctx, "traverseproc");
     case 105: return *Flags == 0 && Lane == "sl_func" && tableCallback(Value, Ctx, "inquiry");
@@ -1706,7 +1720,7 @@ public:
     if (Kind == "PyModuleDef") return !Array && moduleDef(Init);
     if (Kind == "PyABIInfo")
       return !Array && inCPythonHeaders(SM, Init.getBeginLoc(), "modsupport.h") &&
-             Init.isCXX11ConstantExpr(Ctx);
+             constant(&Init);
     if (!Array)
       return Kind == "PyMethodDef" && method(Init);
     if (Kind.empty() || !Init.getNumInits() || Array->getSize() != Init.getNumInits())
@@ -1738,6 +1752,28 @@ bool proveCPythonStaticTable(const VarDecl &Var, llvm::SmallPtrSetImpl<const Dec
     return false;
   References.insert(Local.begin(), Local.end());
   return true;
+}
+
+void collectModuleInitialization(const FunctionDecl &Fn,
+                                 llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  if (!Fn.isExternC() || !Fn.getIdentifier() || !Fn.getName().starts_with("PyInit_") ||
+      Fn.getNumParams() || !isCPythonPointer(Fn.getReturnType(), Ctx.getSourceManager(), "_object"))
+    return;
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Fn.getBody());
+  const Expr *Result = Body && Body->size() == 1 ? returnedValue(Body->body_front()) : nullptr;
+  const auto *Init = directCall(Result);
+  if (!Init || !fromCPython(*Init, Ctx, "moduleobject.h") ||
+      Init->getNumArgs() != 1 || Init->getDirectCallee()->getName() != "PyModuleDef_Init")
+    return;
+  const auto *Address = addressExpression(Init->getArg(0));
+  const auto *Table = Address ? directVariable(Address->getSubExpr()) : nullptr;
+  llvm::SmallPtrSet<const DeclRefExpr *, 8> References;
+  if (!Table || sdkRecordName(Table->getType(), Ctx.getSourceManager()) != "PyModuleDef" ||
+      !proveCPythonStaticTable(*Table, References))
+    return;
+  Operations.insert(Address);
+  Operations.insert(Init);
 }
 
 // These are late checks so forward declarations and slot tables that follow
@@ -2099,6 +2135,7 @@ void collectClosedReferenceOperations(
     return;
   }
   collectGCOperations(Function, Out);
+  collectModuleInitialization(Function, Out);
   if (const auto *Method = dyn_cast<CXXMethodDecl>(&Function)) {
     const FieldDecl *Storage = ownerField(*Method->getParent());
     if (!Storage)
