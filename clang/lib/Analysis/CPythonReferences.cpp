@@ -129,7 +129,7 @@ const VarDecl *directVariable(const Expr *E) {
 
 bool isNullLiteral(const Expr *E) {
   // An expression of type nullptr_t can still run arbitrary code.
-  return isa<CXXNullPtrLiteralExpr>(E->IgnoreParenImpCasts());
+  return E && isa<CXXNullPtrLiteralExpr>(E->IgnoreParenImpCasts());
 }
 
 bool scalarInput(const Expr *E) {
@@ -203,7 +203,8 @@ OwnerMethod ownerMethod(const CXXMethodDecl &Method, QualType Pointer) {
   return OwnerMethod::Invalid;
 }
 
-const FieldDecl *ownerField(const CXXRecordDecl &Record) {
+const FieldDecl *ownerField(const CXXRecordDecl &Record,
+                           bool VerifyInitializer = true) {
   const CXXRecordDecl *Definition = Record.getDefinition();
   if (!Definition || !hasMarker(*Definition, "safe_cxx.cpython.reference") ||
       !Definition->hasAttr<FinalAttr>() || Definition->isUnion() ||
@@ -217,7 +218,7 @@ const FieldDecl *ownerField(const CXXRecordDecl &Record) {
       Storage->getType().hasQualifiers() ||
       !isCPythonPointer(Storage->getType(), Record.getASTContext().getSourceManager(),
                         "_object") || !Storage->hasInClassInitializer() ||
-      !isNullLiteral(Storage->getInClassInitializer()))
+      (VerifyInitializer && !isNullLiteral(Storage->getInClassInitializer())))
     return nullptr;
   bool Seen[static_cast<unsigned>(OwnerMethod::Deleted)] = {};
   for (const Decl *D : Definition->decls()) {
@@ -675,7 +676,9 @@ bool declaresReferenceOwner(const CXXRecordDecl &Record) {
 }
 
 const FieldDecl *referenceStorage(const CXXRecordDecl &Record) {
-  return ownerField(Record);
+  // The field's definition is visited before delayed initializers are parsed.
+  // Method and call proofs still require the actual null initializer.
+  return ownerField(Record, /*VerifyInitializer=*/false);
 }
 
 bool isProvenReferenceMember(const CXXMethodDecl &Method) {
