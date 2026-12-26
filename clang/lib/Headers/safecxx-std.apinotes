@@ -74,6 +74,7 @@ Namespaces:
         Methods:
           - {Name: 'expired', SafeCXXMember: allowed}
           - {Name: 'lock', SafeCXXMember: allowed}
+          - {Name: 'use_count', SafeCXXMember: allowed}
         ThreadAccess: shared_owner
       # A base holding a weak_ptr to the object itself.
       - Name: enable_shared_from_this
@@ -1015,6 +1016,8 @@ Namespaces:
         Methods:
           - {Name: 'join', SafeCXXMember: allowed}
           - {Name: 'joinable', SafeCXXMember: allowed}
+          - {Name: 'get_id', SafeCXXMember: allowed}
+          - {Name: 'hardware_concurrency', SafeCXXMember: allowed}
           - {Name: 'swap', SafeCXXMember: allowed}
           - {Name: 'detach', SafeCXXMember: banned}
           - {Name: 'native_handle', SafeCXXMember: banned}
@@ -1025,12 +1028,14 @@ Namespaces:
         SafeCXXOwns: true
         Methods:
           - {Name: 'stop_requested', SafeCXXMember: allowed}
+          - {Name: 'stop_possible', SafeCXXMember: allowed}
       - Name: future
         SafeCXXOwns: true
       - Name: __atomic_base
         SafeCXXOwns: true
         Methods:
           - {Name: 'load', SafeCXXMember: allowed}
+          - {Name: 'is_lock_free', SafeCXXMember: allowed}
           - {Name: 'store', SafeCXXMember: allowed}
           - {Name: 'fetch_add', SafeCXXMember: allowed}
           - {Name: 'fetch_sub', SafeCXXMember: allowed}
