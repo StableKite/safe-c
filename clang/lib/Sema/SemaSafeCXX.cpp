@@ -3672,7 +3672,8 @@ public:
     // every thread with no lock, and a reference into it is tracked by
     // nothing (any function may resize it). Only constants; stdout and stderr
     // are FILE objects libc locks on every call.
-    if (const auto *VD = dyn_cast<VarDecl>(E->getDecl()))
+    if (const auto *VD = dyn_cast<VarDecl>(E->getDecl());
+        VD && !ClosedCPythonReferenceOperations.contains(E))
       checkLibraryVariable(VD, E->getBeginLoc(), E);
     return true;
   }
@@ -7308,6 +7309,8 @@ public:
       refuse(S, CE->getBeginLoc(), Rule::CallingLibraryOperatorNameThroughPointer);
     const FunctionDecl *FD = CE->getDirectCallee();
     if (!FD) {
+      if (ClosedCPythonReferenceOperations.contains(CE))
+        return true;
       // A call through a function pointer or a member pointer is invisible
       // to the borrow checker: it cannot see what the result borrows or what
       // the call changes.

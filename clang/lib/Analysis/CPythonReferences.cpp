@@ -169,7 +169,7 @@ bool hasMarker(const Decl &D, StringRef Key) {
   return false;
 }
 
-enum class AdapterKind { None, CallOne, MethodNoArgs, TypeSlot };
+enum class AdapterKind { None, CallOne, MethodNoArgs, TypeSlot, Allocate };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
   if (hasMarker(Function, "safe_cxx.cpython.call_one"))
@@ -178,6 +178,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::MethodNoArgs;
   if (hasMarker(Function, "safe_cxx.cpython.type_slot"))
     return AdapterKind::TypeSlot;
+  if (hasMarker(Function, "safe_cxx.cpython.allocate"))
+    return AdapterKind::Allocate;
   return AdapterKind::None;
 }
 
@@ -260,7 +262,8 @@ StringRef slotTypeName(unsigned Id) {
 }
 
 bool proveSlotBody(const FunctionDecl &Function, const Expr *Returned,
-                   llvm::SmallPtrSetImpl<const Expr *> &Out) {
+                   llvm::SmallPtrSetImpl<const Expr *> &Out,
+                   StringRef RequiredType = {}) {
   ASTContext &Ctx = Function.getASTContext();
   const SourceManager &SM = Ctx.getSourceManager();
   if (Function.getNumParams() != 1 || !Function.getReturnType()->isFunctionPointerType() ||
@@ -285,8 +288,8 @@ bool proveSlotBody(const FunctionDecl &Function, const Expr *Returned,
   auto Alias = Written.getAs<TypedefTypeLoc>();
   const auto *Decl = Alias ? Alias.getDecl() : nullptr;
   StringRef Expected = slotTypeName(Id->getValue().getZExtValue());
-  if (Expected.empty() || !Decl || Decl->getName() != Expected ||
-      !inCPythonHeaders(SM, Decl->getLocation(), "object.h"))
+  if (Expected.empty() || (!RequiredType.empty() && Expected != RequiredType) ||
+      !Decl || Decl->getName() != Expected || !inCPythonHeaders(SM, Decl->getLocation(), "object.h"))
     return false;
   // The stable ABI specifies the slot identity and its exact function type.
   // The resulting function pointer can still be null. This proves neither a
@@ -854,13 +857,93 @@ bool declaresCPythonAdapter(const FunctionDecl &Function) {
   return adapterKind(Function) != AdapterKind::None;
 }
 
+static bool proveMissingAllocator(const IfStmt *Guard, const VarDecl *Slot,
+                                  const ASTContext &Ctx,
+                                  llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  if (!Guard || Guard->getInit() || Guard->getConditionVariable() || Guard->getElse() ||
+      Guard->isConstexpr() || Guard->isConsteval())
+    return false;
+  const auto *Test = dyn_cast<UnaryOperator>(Guard->getCond()->IgnoreParenImpCasts());
+  if (!Test || Test->getOpcode() != UO_LNot || directVariable(Test->getSubExpr()) != Slot)
+    return false;
+  const auto *Failure = dyn_cast<CompoundStmt>(Guard->getThen());
+  if (!Failure || Failure->size() != 2 || !isNullLiteral(returnedValue(Failure->body_begin()[1])))
+    return false;
+  const CallExpr *Error = directCall(*Failure->body_begin());
+  if (!Error || !fromCPython(*Error, Ctx, "pyerrors.h") ||
+      Error->getDirectCallee()->getName() != "PyErr_SetString" || Error->getNumArgs() != 2)
+    return false;
+  const auto *Message = dyn_cast<StringLiteral>(Error->getArg(1)->IgnoreParenImpCasts());
+  const Expr *Type = Error->getArg(0)->IgnoreParenImpCasts();
+  const auto *Exception = directVariable(Type);
+  if (!Message || !Message->isOrdinary() || !Exception || !Exception->hasGlobalStorage() ||
+      Exception->getName() != "PyExc_SystemError" ||
+      !isCPythonPointer(Exception->getType(), Ctx.getSourceManager(), "_object"))
+    return false;
+  for (const VarDecl *Decl : Exception->redecls())
+    if (!inCPythonHeaders(Ctx.getSourceManager(), Decl->getLocation(), "pyerrors.h"))
+      return false;
+  Operations.insert(Type);
+  Operations.insert(Error);
+  return true;
+}
+
+static bool proveAllocationAdapter(const FunctionDecl &Function, const CompoundStmt &Body,
+                                   llvm::SmallPtrSetImpl<const Expr *> &Out) {
+  const ASTContext &Ctx = Function.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  if (Body.size() != 3 || Function.getNumParams() != 1 ||
+      !isCPythonPointer(Function.getParamDecl(0)->getType(), SM, "_typeobject") ||
+      !isCPythonPointer(Function.getReturnType(), SM, "_object"))
+    return false;
+  auto Items = Body.body_begin();
+  const auto *Decl = dyn_cast<DeclStmt>(Items[0]);
+  const auto *Slot = Decl && Decl->isSingleDecl() ? dyn_cast<VarDecl>(Decl->getSingleDecl()) : nullptr;
+  if (!Slot || Slot->hasAttrs() || !Slot->getType().isConstQualified() ||
+      Slot->getType().isVolatileQualified() || Slot->getStorageDuration() != SD_Automatic)
+    return false;
+  const CallExpr *Lookup = directCall(Slot->getInit());
+  if (!Lookup || Lookup->getNumArgs() != 1 || directVariable(Lookup->getArg(0)) != Function.getParamDecl(0))
+    return false;
+  const FunctionDecl *Getter = Lookup->getDirectCallee();
+  if (!Getter || adapterKind(*Getter) != AdapterKind::TypeSlot)
+    return false;
+  const auto *GetterBody = dyn_cast_or_null<CompoundStmt>(Getter->getBody());
+  if (!GetterBody || GetterBody->size() != 1)
+    return false;
+  const Expr *GetterResult = returnedValue(*GetterBody->body_begin());
+  llvm::SmallPtrSet<const Expr *, 4> Verified;
+  if (!GetterResult || !proveSlotBody(*Getter, GetterResult, Verified, "allocfunc"))
+    return false;
+  Verified.clear();
+  if (!proveMissingAllocator(dyn_cast<IfStmt>(Items[1]), Slot, Ctx, Verified))
+    return false;
+  const CallExpr *Allocate = directCall(returnedValue(Items[2]));
+  if (!Allocate || Allocate->getDirectCallee() || Allocate->getNumArgs() != 2 ||
+      directVariable(Allocate->getCallee()) != Slot ||
+      directVariable(Allocate->getArg(0)) != Function.getParamDecl(0) ||
+      !isInteger(Allocate->getArg(1), 0))
+    return false;
+  // The slot and the argument refer to the same live type. Dispatch follows
+  // the null test, and the zero item count cannot overrun the ABI size field.
+  // The allocation slot yields a new reference on its normal return path.
+  Out.insert(Verified.begin(), Verified.end());
+  Out.insert(Lookup);
+  Out.insert(Allocate);
+  return true;
+}
+
 static bool proveAdapter(const FunctionDecl &Function,
                          llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
   AdapterKind Kind = adapterKind(Function);
-  if (Kind == AdapterKind::None || !Body || Body->size() != 1 ||
-      Function.isCXXInstanceMember() || Function.isVariadic() ||
-      Function.isExternC() || Function.getTemplatedKind() != FunctionDecl::TK_NonTemplate)
+  if (Kind == AdapterKind::None || !Body || Function.isCXXInstanceMember() ||
+      Function.isVariadic() || Function.isExternC() ||
+      Function.getTemplatedKind() != FunctionDecl::TK_NonTemplate)
+    return false;
+  if (Kind == AdapterKind::Allocate)
+    return proveAllocationAdapter(Function, *Body, Operations);
+  if (Body->size() != 1)
     return false;
   const Expr *Result = returnedValue(*Body->body_begin());
   if (!Result)
@@ -926,8 +1009,8 @@ bool hasIndependentClaimResult(const CallExpr &Call) {
       break;
   }
   AdapterKind Kind = adapterKind(*Callee);
-  if ((Kind == AdapterKind::CallOne || Kind == AdapterKind::MethodNoArgs) &&
-      hasProvenCPythonAdapter(*Callee))
+  if ((Kind == AdapterKind::CallOne || Kind == AdapterKind::MethodNoArgs ||
+       Kind == AdapterKind::Allocate) && hasProvenCPythonAdapter(*Callee))
     return true;
   const auto *Method = dyn_cast<CXXMethodDecl>(Callee);
   if (!Method || !Method->getIdentifier() || Method->getName() != "release")
