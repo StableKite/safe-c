@@ -56,6 +56,14 @@ void transfer_a_reference(long value) {
   Py_DecRef(second.release());
 }
 
+void checked_nonnull_retain(long value) {
+  (void)PyThreadState_Get();
+  Reference first(PyLong_FromLong(value));
+  if (first.get() == nullptr)
+    return;
+  Reference second(Py_NewRef(first.get()));
+}
+
 #ifdef INVALID
 // CHECK: [[@LINE+2]]:{{[0-9]+}}: error: {{.*}}PyThreadState_Get{{.*}}[SCX0028]
 void adopt_borrow() {
@@ -92,5 +100,21 @@ void release_twice() {
   Reference first(PyLong_FromLong(1024));
   Py_DecRef(first.release());
   Py_DecRef(first.release());
+}
+
+// CHECK: [[@LINE+2]]:{{[0-9]+}}: error: {{.*}}PyThreadState_Get{{.*}}[SCX0028]
+void unchecked_nonnull_retain() {
+  (void)PyThreadState_Get();
+  Reference first(PyLong_FromLong(1024));
+  Reference second(Py_NewRef(first.get()));
+}
+
+decltype(nullptr) call_with_side_effects();
+
+// CHECK: [[@LINE+2]]:{{[0-9]+}}: error: {{.*}}PyThreadState_Get{{.*}}[SCX0028]
+void extra_call_while_owned() {
+  (void)PyThreadState_Get();
+  Reference first(PyLong_FromLong(1024));
+  first.reset(call_with_side_effects());
 }
 #endif

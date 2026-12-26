@@ -50,7 +50,14 @@ bool isCPythonPointer(QualType Type, const SourceManager &SM, StringRef Tag) {
          inCPythonHeaders(SM, Record->getLocation());
 }
 
-enum class Operation { Unknown, AttachCheck, Long, Retain, Consume };
+enum class Operation {
+  Unknown,
+  AttachCheck,
+  Long,
+  Retain,
+  RetainNullable,
+  Consume
+};
 
 Operation operation(const FunctionDecl *FD, const ASTContext &Ctx) {
   if (!FD || !FD->getIdentifier() || !FD->isExternC() || FD->isVariadic() ||
@@ -80,8 +87,12 @@ Operation operation(const FunctionDecl *FD, const ASTContext &Ctx) {
        !inCPythonHeaders(SM, Loc, "refcount.h")) ||
       !isCPythonPointer(FD->getParamDecl(0)->getType(), SM, "_object"))
     return Operation::Unknown;
-  if (Name == "Py_XNewRef" && isCPythonPointer(Result, SM, "_object"))
-    return Operation::Retain;
+  if (isCPythonPointer(Result, SM, "_object")) {
+    if (Name == "Py_NewRef")
+      return Operation::Retain;
+    if (Name == "Py_XNewRef")
+      return Operation::RetainNullable;
+  }
   if ((Name == "Py_DecRef" || Name == "Py_XDECREF") && Result->isVoidType())
     return Operation::Consume;
   return Operation::Unknown;
@@ -112,6 +123,11 @@ const VarDecl *directVariable(const Expr *E) {
   if (const auto *Ref = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts()))
     return dyn_cast<VarDecl>(Ref->getDecl());
   return nullptr;
+}
+
+bool isNullLiteral(const Expr *E) {
+  // An expression of type nullptr_t can still run arbitrary code.
+  return isa<CXXNullPtrLiteralExpr>(E->IgnoreParenImpCasts());
 }
 
 bool scalarInput(const Expr *E) {
@@ -192,14 +208,19 @@ class ClosedSequence {
       Verified.push_back(Release);
       return true;
     }
-    switch (operation(Call, Ctx)) {
+    Operation Op = operation(Call, Ctx);
+    switch (Op) {
     case Operation::Long:
       if (!scalarInput(Call->getArg(0)) ||
           State.acquire(Destination, /*MayBeNull=*/true) != Error::None)
         return false;
       break;
     case Operation::Retain:
-      if (!retain(Destination, Call->getArg(0)))
+    case Operation::RetainNullable:
+      if (!recordBorrow(Call->getArg(0)) ||
+          State.retain(/*Borrow=*/0, Destination,
+                       /*NonNullRequired=*/Op == Operation::Retain) !=
+              Error::None)
         return false;
       break;
     default:
@@ -221,7 +242,7 @@ class ClosedSequence {
     return Owner != Slots.end() && Owner->second.Scoped ? Owner : Slots.end();
   }
 
-  bool retain(unsigned Destination, const Expr *Input) {
+  bool recordBorrow(const Expr *Input) {
     const auto *Get = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Input));
     const Expr *Borrowed = Input;
     if (Get) {
@@ -235,13 +256,41 @@ class ClosedSequence {
     }
     auto Source = Slots.find(directVariable(Borrowed));
     if (Source == Slots.end() || Source->second.Scoped != (Get != nullptr) ||
-        State.borrow(Source->second.Index, /*Borrow=*/0) != Error::None ||
-        State.retain(/*Borrow=*/0, Destination, /*NonNullRequired=*/false) !=
-            Error::None)
+        State.borrow(Source->second.Index, /*Borrow=*/0) != Error::None)
       return false;
     if (Get)
       Verified.push_back(Get);
     return true;
+  }
+
+  bool nullGuard(const IfStmt *If) {
+    if (If->getInit() || If->getConditionVariable() || If->getElse() ||
+        If->isConstexpr() || If->isConsteval())
+      return false;
+    const Stmt *Then = If->getThen();
+    if (const auto *Block = dyn_cast<CompoundStmt>(Then)) {
+      if (Block->size() != 1)
+        return false;
+      Then = *Block->body_begin();
+    }
+    const auto *Return = dyn_cast<ReturnStmt>(Then);
+    if (!Return || Return->getRetValue())
+      return false;
+    for (const auto &Entry : Slots)
+      if (!Entry.second.Scoped && State.hasOutstandingClaim(Entry.second.Index))
+        return false;
+    const auto *Compare =
+        dyn_cast<BinaryOperator>(If->getCond()->IgnoreParenImpCasts());
+    if (!Compare || Compare->getOpcode() != BO_EQ ||
+        !isNullLiteral(Compare->getRHS()))
+      return false;
+    const Expr *Borrow = Compare->getLHS();
+    if (!isa_and_nonnull<CXXMemberCallExpr>(directCall(Borrow)) ||
+        !recordBorrow(Borrow))
+      return false;
+    // The true edge destroys the scoped owners; only the false (non-null)
+    // edge reaches the next statement.
+    return State.assumeNonNull(/*Borrow=*/0) == Error::None;
   }
 
   bool addLocal(const DeclStmt *Declaration) {
@@ -283,8 +332,7 @@ class ClosedSequence {
     if (Owner == Slots.end() || !Owner->second.Scoped)
       return false;
     const Expr *Value = Call->getArg(0);
-    if (isa<CXXDefaultArgExpr>(Value) ||
-        Value->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull)) {
+    if (isa<CXXDefaultArgExpr>(Value) || isNullLiteral(Value)) {
       if (State.clear(Owner->second.Index) != Error::None)
         return false;
     } else if (!acquire(Incoming, Value) ||
@@ -329,6 +377,11 @@ public:
       const Stmt *Item = *First;
       if (const auto *Declaration = dyn_cast<DeclStmt>(Item)) {
         if (!addLocal(Declaration))
+          return;
+        continue;
+      }
+      if (const auto *If = dyn_cast<IfStmt>(Item)) {
+        if (!nullGuard(If))
           return;
         continue;
       }

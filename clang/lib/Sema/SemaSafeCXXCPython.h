@@ -139,6 +139,10 @@ public:
     return false;
   }
 
+  bool hasOutstandingClaim(unsigned Owner) const {
+    return Claims.at(Owner) != Claim::Empty;
+  }
+
   // Join paths conservatively. A conditionally acquired claim is unresolved
   // until the surrounding control-flow proof establishes which path ran.
   bool mergeFrom(const ReferenceState &Incoming) {
