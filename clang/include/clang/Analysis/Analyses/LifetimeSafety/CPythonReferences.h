@@ -17,12 +17,12 @@ template <typename PtrType> class SmallPtrSetImpl;
 }
 
 namespace clang {
+class CallExpr;
 class CXXMethodDecl;
 class CXXRecordDecl;
 class Expr;
 class FieldDecl;
 class FunctionDecl;
-class ReturnStmt;
 } // namespace clang
 
 namespace clang::safe_cxx::cpython {
@@ -33,8 +33,11 @@ bool declaresReferenceOwner(const CXXRecordDecl &Record);
 bool isProvenReferenceMember(const CXXMethodDecl &Method);
 bool declaresOwnedReturn(const FunctionDecl &Function);
 bool hasProvenOwnedReturn(const FunctionDecl &Function);
-// An owned return originates from an independent claim, not from local storage.
-bool isProvenOwnedReturn(const FunctionDecl &Function, const ReturnStmt &Return);
+// The result's lifetime does not depend on argument or receiver storage.
+// This trait alone does not grant permission to adopt, drop or transfer it.
+bool hasIndependentClaimResult(const CallExpr &Call);
+bool provesIndependentClaimResult(const FunctionDecl &Function,
+                                  const CallExpr &Call);
 
 void collectClosedReferenceOperations(const FunctionDecl &Function,
                                       llvm::SmallPtrSetImpl<const Expr *> &Out);

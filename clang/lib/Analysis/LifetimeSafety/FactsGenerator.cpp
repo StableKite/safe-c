@@ -1956,10 +1956,6 @@ void FactsGenerator::VisitUnaryOperator(const UnaryOperator *UO) {
 }
 
 void FactsGenerator::VisitReturnStmt(const ReturnStmt *RS) {
-  if (AC.getASTContext().getLangOpts().SafeCXX)
-    if (const auto *Function = dyn_cast<FunctionDecl>(AC.getDecl());
-        Function && safe_cxx::cpython::isProvenOwnedReturn(*Function, *RS))
-      return;
   if (const Expr *RetExpr = RS->getRetValue()) {
     if (OriginList *List = getOriginsList(*RetExpr))
       for (OriginList *L = List; L != nullptr; L = L->peelOuterOrigin())
@@ -4180,6 +4176,14 @@ void FactsGenerator::handleFunctionCall(const Expr *Call,
     return;
   if (!CallList)
     return;
+  // The checked acquisition or transfer yields a separate refcount claim.
+  // Its provenance is not the lifetime of the argument or receiver storage.
+  if (SafeCXX)
+    if (const auto *CallExpression = dyn_cast<CallExpr>(Call))
+      if (const auto *Function = dyn_cast<FunctionDecl>(AC.getDecl());
+          Function && safe_cxx::cpython::provesIndependentClaimResult(
+                          *Function, *CallExpression))
+        return;
   if (isStdReferenceCast(FD)) {
     assert(Args.size() == 1 &&
            "std reference cast builtins take exactly one argument");

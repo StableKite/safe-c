@@ -11,6 +11,7 @@
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/Type.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/CPythonReferences.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Basic/DiagnosticSema.h"
 #include "clang/Sema/Initialization.h"
@@ -412,6 +413,12 @@ static void visitFunctionCallArguments(IndirectLocalPath &Path, Expr *Call,
   }
   if (!Callee)
     return;
+  // A strong CPython claim is not a loan of its argument or receiver.
+  // Sema's separate ownership check still requires a complete transfer proof.
+  if (Callee->getASTContext().getLangOpts().SafeCXX)
+    if (const auto *CE = dyn_cast<CallExpr>(Call);
+        CE && safe_cxx::cpython::hasIndependentClaimResult(*CE))
+      return;
 
   bool EnableGSLAnalysis = !Callee->getASTContext().getDiagnostics().isIgnored(
       diag::warn_dangling_lifetime_pointer, SourceLocation());

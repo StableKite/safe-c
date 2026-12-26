@@ -729,13 +729,35 @@ bool hasProvenOwnedReturn(const FunctionDecl &Function) {
   return Proven != nullptr;
 }
 
-bool isProvenOwnedReturn(const FunctionDecl &Function, const ReturnStmt &Return) {
-  if (!declaresOwnedReturn(Function))
+bool hasIndependentClaimResult(const CallExpr &Call) {
+  const FunctionDecl *Callee = Call.getDirectCallee();
+  if (!Callee)
+    return false;
+  switch (operation(&Call, Callee->getASTContext())) {
+    case Operation::Long:
+    case Operation::Retain:
+    case Operation::RetainNullable:
+      return true;
+    default:
+      break;
+  }
+  const auto *Method = dyn_cast<CXXMethodDecl>(Callee);
+  if (!Method || !Method->getIdentifier() || Method->getName() != "release")
+    return false;
+  const auto *Record = Method->getParent();
+  return isProvenOwner(*Record) ||
+         (isSystemMember(Method, Callee->getASTContext()) &&
+          isReferenceOwner(Callee->getASTContext().getRecordType(Record),
+                           Callee->getASTContext()));
+}
+
+bool provesIndependentClaimResult(const FunctionDecl &Function,
+                                  const CallExpr &Call) {
+  if (!hasIndependentClaimResult(Call))
     return false;
   llvm::SmallPtrSet<const Expr *, 8> Operations;
-  const ReturnStmt *Proven = nullptr;
-  proveSequence(Function, Operations, &Proven);
-  return Proven == &Return;
+  proveSequence(Function, Operations);
+  return Operations.contains(&Call);
 }
 
 void collectClosedReferenceOperations(
