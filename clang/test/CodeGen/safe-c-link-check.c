@@ -6,6 +6,13 @@
 // RUN: %clang -target x86_64-linux-gnu -fsafe-c -fno-safe-c-link-check -fsafe-c-link-check -ffreestanding -nostdinc -S -emit-llvm %t/uses.c -o - | FileCheck --check-prefix=USES %s
 // RUN: %clang -target x86_64-linux-gnu -fsafe-c -ffreestanding -nostdinc -S -emit-llvm %t/defines.c -o %t/d.ll
 // RUN: %clang -target x86_64-linux-gnu -fsafe-c -ffreestanding -nostdinc -S -emit-llvm %t/declares.c -o %t/u.ll
+// RUN: %clang -target x86_64-linux-gnu -fsafe-c -ffreestanding -nostdinc -S -emit-llvm %t/atomic.c -o %t/a1.ll
+// RUN: FileCheck --check-prefix=ATOMIC %s < %t/a1.ll
+// RUN: %clang -target x86_64-linux-gnu -fsafe-c -ffreestanding -nostdinc -S -emit-llvm %t/atomic2.c -o %t/a2.ll
+// RUN: FileCheck --check-prefix=ATOMIC2 %s < %t/a2.ll
+// RUN: grep -o 'held.struct.holds[^ ]*' %t/a1.ll | sort -u > %t/h1
+// RUN: grep -o 'held.struct.holds[^ ]*' %t/a2.ll | sort -u > %t/h2
+// RUN: not diff %t/h1 %t/h2
 // RUN: grep weak %t/d.ll | grep -o 'type_differs[^ ]*' | sort > %t/provided
 // RUN: grep 'external constant' %t/u.ll | grep -o 'type_differs[^ ]*' | sort > %t/asked
 // RUN: comm -23 %t/asked %t/provided | count 0
@@ -59,3 +66,23 @@ extern const int sized[];
 extern const int sized[9];
 int last(void) { return sized[8]; }
 // WRONG: type_differs_or_defined_without_safe_c.sized.
+
+// '_Atomic(struct p *)' hands over a struct p like 'struct p *' does, and an
+// '_Atomic(struct p)' field is laid out by struct p. Neither was looked into,
+// so two files with different definitions of struct p linked.
+//--- atomic.c
+struct p { int x; int y; };
+struct points { _Atomic(struct p *) to; };
+struct holds { _Atomic(struct p) inside; };
+int through(struct points *a);
+int held(struct holds *h);
+int call(struct points *a, struct holds *h) { return through(a) + held(h); }
+// ATOMIC-DAG: @__safec_type_differs_or_defined_without_safe_c.through.struct.p.{{[0-9A-F]+}} = external
+// ATOMIC-DAG: @__safec_type_differs_or_defined_without_safe_c.held.struct.holds.{{[0-9A-F]+}} = external
+
+//--- atomic2.c
+struct p { float x; int y; };
+struct holds { _Atomic(struct p) inside; };
+int held(struct holds *h);
+int call(struct holds *h) { return held(h); }
+// ATOMIC2: @__safec_type_differs_or_defined_without_safe_c.held.struct.holds.
