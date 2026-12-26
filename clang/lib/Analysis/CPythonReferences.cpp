@@ -283,7 +283,7 @@ bool proveSlotBody(const FunctionDecl &Function, const Expr *Returned,
     return false;
   TypeLoc Written = Cast->getTypeInfoAsWritten()->getTypeLoc();
   auto Alias = Written.getAs<TypedefTypeLoc>();
-  const auto *Decl = Alias ? Alias.getTypedefNameDecl() : nullptr;
+  const auto *Decl = Alias ? Alias.getDecl() : nullptr;
   StringRef Expected = slotTypeName(Id->getValue().getZExtValue());
   if (Expected.empty() || !Decl || Decl->getName() != Expected ||
       !inCPythonHeaders(SM, Decl->getLocation(), "object.h"))
