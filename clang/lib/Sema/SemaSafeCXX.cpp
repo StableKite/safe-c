@@ -3272,6 +3272,24 @@ static bool isAllowedLibraryFunctionName(StringRef N) {
   return Names.contains(N);
 }
 
+// std::filesystem functions that only ask the file system and return a value.
+// Their names are too plain for the list above, which takes a name from any
+// library: 'space' or 'is_other' elsewhere may do anything. Of current_path,
+// only the overloads that return the path, not the ones that change it.
+static bool isFilesystemQuery(const FunctionDecl *FD) {
+  const auto *NS =
+      dyn_cast<NamespaceDecl>(FD->getDeclContext()->getRedeclContext());
+  if (!NS || !isInStd(FD) || !NS->getIdentifier() ||
+      NS->getName() != "filesystem" || !FD->getIdentifier())
+    return false;
+  if (FD->getName() == "current_path")
+    return !FD->getReturnType()->isVoidType();
+  return llvm::is_contained({"is_block_file", "is_character_file", "is_fifo",
+                             "is_socket", "is_other", "status_known",
+                             "hard_link_count", "space", "equivalent"},
+                            FD->getName());
+}
+
 // A listed C library function, whose pointer arguments and results have rules
 // of their own (getenv only as a condition, errno's __error only under *).
 static bool isListedCFunction(const FunctionDecl *FD) {
@@ -5862,6 +5880,8 @@ public:
       return true;
     if (isInStd(FD) && calledName(FD) == "duration_cast")
       return isIntegerDurationCast(FD);
+    if (isFilesystemQuery(FD))
+      return true;
     return FD->getIdentifier() && isAllowedLibraryFunctionName(FD->getName());
   }
 

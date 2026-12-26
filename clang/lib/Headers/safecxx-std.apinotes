@@ -1321,6 +1321,42 @@ Namespaces:
               - {Name: 'parent_path', SafeCXXMember: allowed}
               - {Name: 'string', SafeCXXMember: allowed}
               - {Name: 'stem', SafeCXXMember: allowed}
+              - {Name: 'has_root_name', SafeCXXMember: allowed}
+              - {Name: 'has_root_directory', SafeCXXMember: allowed}
+              - {Name: 'has_root_path', SafeCXXMember: allowed}
+              - {Name: 'has_relative_path', SafeCXXMember: allowed}
+              - {Name: 'has_parent_path', SafeCXXMember: allowed}
+              - {Name: 'has_filename', SafeCXXMember: allowed}
+              - {Name: 'has_stem', SafeCXXMember: allowed}
+              - {Name: 'has_extension', SafeCXXMember: allowed}
+              - {Name: 'is_absolute', SafeCXXMember: allowed}
+              - {Name: 'is_relative', SafeCXXMember: allowed}
+              - {Name: 'root_name', SafeCXXMember: allowed}
+              - {Name: 'root_directory', SafeCXXMember: allowed}
+              - {Name: 'root_path', SafeCXXMember: allowed}
+              - {Name: 'relative_path', SafeCXXMember: allowed}
+              - {Name: 'lexically_normal', SafeCXXMember: allowed}
+              - {Name: 'lexically_relative', SafeCXXMember: allowed}
+              - {Name: 'lexically_proximate', SafeCXXMember: allowed}
+              - {Name: 'generic_string', SafeCXXMember: allowed}
+              - {Name: 'wstring', SafeCXXMember: allowed}
+              - {Name: 'u8string', SafeCXXMember: allowed}
+              - {Name: 'u16string', SafeCXXMember: allowed}
+              - {Name: 'u32string', SafeCXXMember: allowed}
+              - {Name: 'generic_wstring', SafeCXXMember: allowed}
+              - {Name: 'generic_u8string', SafeCXXMember: allowed}
+              - {Name: 'generic_u16string', SafeCXXMember: allowed}
+              - {Name: 'generic_u32string', SafeCXXMember: allowed}
+              # Not the C string overload: libc++ reads through a null one unchecked.
+              - Name: compare
+                SafeCXXMember: allowed
+                Where: {Parameters: ['const path &']}
+              - Name: compare
+                SafeCXXMember: allowed
+                Where: {Parameters: ['const string_type &']}
+              - Name: compare
+                SafeCXXMember: allowed
+                Where: {Parameters: ['__string_view']}
             Tags:
               - Name: iterator
                 Methods:
@@ -1350,6 +1386,13 @@ Namespaces:
               - {Name: 'file_size', SafeCXXMember: allowed}
               - {Name: 'status', SafeCXXMember: allowed}
               - {Name: 'symlink_status', SafeCXXMember: allowed}
+              - {Name: 'is_block_file', SafeCXXMember: allowed}
+              - {Name: 'is_character_file', SafeCXXMember: allowed}
+              - {Name: 'is_fifo', SafeCXXMember: allowed}
+              - {Name: 'is_socket', SafeCXXMember: allowed}
+              - {Name: 'is_other', SafeCXXMember: allowed}
+              - {Name: 'hard_link_count', SafeCXXMember: allowed}
+              - {Name: 'last_write_time', SafeCXXMember: allowed}
           # Holds two enums; both members return one by value.
           - Name: file_status
             SafeCXXOwns: true
