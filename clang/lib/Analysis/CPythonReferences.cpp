@@ -13,6 +13,7 @@
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/AST/TypeLoc.h"
 #include "clang/Basic/SourceManager.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -55,6 +56,7 @@ enum class Operation {
   Unknown,
   AttachCheck,
   Long,
+  Unicode,
   Retain,
   RetainNullable,
   Consume
@@ -83,6 +85,11 @@ Operation operation(const FunctionDecl *FD, const ASTContext &Ctx) {
       Ctx.hasSameUnqualifiedType(FD->getParamDecl(0)->getType(), Ctx.LongTy) &&
       isCPythonPointer(Result, SM, "_object"))
     return Operation::Long;
+  if (Name == "PyUnicode_FromString" && Arity == 1 &&
+      inCPythonHeaders(SM, Loc, "unicodeobject.h") &&
+      Ctx.hasSameType(FD->getParamDecl(0)->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())) &&
+      isCPythonPointer(Result, SM, "_object"))
+    return Operation::Unicode;
   if (Arity != 1 ||
       (!inCPythonHeaders(SM, Loc, "object.h") &&
        !inCPythonHeaders(SM, Loc, "refcount.h")) ||
@@ -160,6 +167,133 @@ bool hasMarker(const Decl &D, StringRef Key) {
     if (Attr->getAnnotation() == Key && Attr->args_size() == 0)
       return true;
   return false;
+}
+
+enum class AdapterKind { None, CallOne, MethodNoArgs, TypeSlot };
+
+AdapterKind adapterKind(const FunctionDecl &Function) {
+  if (hasMarker(Function, "safe_cxx.cpython.call_one"))
+    return AdapterKind::CallOne;
+  if (hasMarker(Function, "safe_cxx.cpython.method_no_args"))
+    return AdapterKind::MethodNoArgs;
+  if (hasMarker(Function, "safe_cxx.cpython.type_slot"))
+    return AdapterKind::TypeSlot;
+  return AdapterKind::None;
+}
+
+bool fromCPython(const CallExpr &Call, const ASTContext &Ctx, StringRef Header) {
+  const FunctionDecl *FD = Call.getDirectCallee();
+  if (!FD || !FD->getIdentifier() || FD->isInvalidDecl() || FD->isVariadic() ||
+      Call.getNumArgs() != FD->getNumParams() ||
+      !FD->getDeclContext()->getRedeclContext()->isTranslationUnit())
+    return false;
+  const SourceManager &SM = Ctx.getSourceManager();
+  for (const FunctionDecl *Decl : FD->redecls())
+    if (!inCPythonHeaders(SM, Decl->getLocation(), Header))
+      return false;
+  return true;
+}
+
+const UnaryOperator *singleArgumentArray(const Expr *Input,
+                                         const ParmVarDecl *Parameter) {
+  const auto *Address = dyn_cast<UnaryOperator>(Input->IgnoreParenImpCasts());
+  if (!Address || Address->getOpcode() != UO_AddrOf ||
+      directVariable(Address->getSubExpr()) != Parameter || Parameter->hasAttrs() ||
+      Parameter->getType().isVolatileQualified())
+    return nullptr;
+  return Address;
+}
+
+bool isInteger(const Expr *Input, unsigned Value) {
+  const auto *Constant = dyn_cast<IntegerLiteral>(Input->IgnoreParenImpCasts());
+  return Constant && Constant->getValue() == Value;
+}
+
+bool proveVectorBody(const FunctionDecl &Function, AdapterKind Kind,
+                     const Expr *Returned, llvm::SmallPtrSetImpl<const Expr *> &Out) {
+  ASTContext &Ctx = Function.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  const auto *Call = directCall(Returned);
+  if (!Call || !fromCPython(*Call, Ctx, "abstract.h") ||
+      Function.getNumParams() != 2 || !isCPythonPointer(Function.getReturnType(), SM, "_object"))
+    return false;
+  const ParmVarDecl *First = Function.getParamDecl(0);
+  const ParmVarDecl *Second = Function.getParamDecl(1);
+  if (!isCPythonPointer(First->getType(), SM, "_object") ||
+      !isCPythonPointer(Second->getType(), SM, "_object") ||
+      !isCPythonPointer(Call->getType(), SM, "_object"))
+    return false;
+  StringRef Name = Call->getDirectCallee()->getName();
+  bool Method = Kind == AdapterKind::MethodNoArgs;
+  StringRef FixedName = Method ? "PyObject_CallMethodNoArgs" : "PyObject_CallOneArg";
+  StringRef VectorName = Method ? "PyObject_VectorcallMethod" : "PyObject_Vectorcall";
+  if (Name == FixedName && Call->getNumArgs() == 2 &&
+      directVariable(Call->getArg(0)) == First &&
+      directVariable(Call->getArg(1)) == Second) {
+    Out.insert(Call);
+    return true;
+  }
+  if (Name != VectorName || Call->getNumArgs() != 4 ||
+      directVariable(Call->getArg(0)) != (Method ? Second : First) ||
+      !isInteger(Call->getArg(2), 1) || !isNullLiteral(Call->getArg(3)))
+    return false;
+  // The address is the entire array of one initialized parameter. The call
+  // has exactly one object, no offset flag and no keyword arguments, and the
+  // CPython API only reads the array while the parameter is alive.
+  const auto *Address = singleArgumentArray(Call->getArg(1), Method ? First : Second);
+  if (!Address)
+    return false;
+  Out.insert(Address);
+  Out.insert(Call);
+  return true;
+}
+
+StringRef slotTypeName(unsigned Id) {
+  switch (Id) {
+    case 47: return "allocfunc";
+    case 54: return "descrgetfunc";
+    case 55: return "descrsetfunc";
+    case 69: return "setattrofunc";
+    case 74: return "freefunc";
+    default: return {};
+  }
+}
+
+bool proveSlotBody(const FunctionDecl &Function, const Expr *Returned,
+                   llvm::SmallPtrSetImpl<const Expr *> &Out) {
+  ASTContext &Ctx = Function.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  if (Function.getNumParams() != 1 || !Function.getReturnType()->isFunctionPointerType() ||
+      !isCPythonPointer(Function.getParamDecl(0)->getType(), SM, "_typeobject"))
+    return false;
+  const auto *Cast = dyn_cast<CXXReinterpretCastExpr>(Returned->IgnoreParenImpCasts());
+  if (!Cast || !Cast->getTypeSourceInfo() || !Ctx.hasSameType(Cast->getType(), Function.getReturnType()))
+    return false;
+  const auto *Call = directCall(Cast->getSubExpr());
+  if (!Call || !fromCPython(*Call, Ctx, "object.h") ||
+      Call->getDirectCallee()->getName() != "PyType_GetSlot" ||
+      Call->getNumArgs() != 2 ||
+      directVariable(Call->getArg(0)) != Function.getParamDecl(0) ||
+      !Ctx.hasSameType(Call->getType(), Ctx.VoidPtrTy))
+    return false;
+  const auto *Id = dyn_cast<IntegerLiteral>(Call->getArg(1)->IgnoreParenImpCasts());
+  if (!Id || Id->getValue().getActiveBits() > 8 ||
+      !(inCPythonHeaders(SM, Id->getLocation(), "typeslots.h") ||
+        inCPythonHeaders(SM, Id->getLocation(), "slots_generated.h")))
+    return false;
+  TypeLoc Written = Cast->getTypeSourceInfo()->getTypeLoc();
+  auto Alias = Written.getAs<TypedefTypeLoc>();
+  const auto *Decl = Alias ? Alias.getTypedefNameDecl() : nullptr;
+  StringRef Expected = slotTypeName(Id->getValue().getZExtValue());
+  if (Expected.empty() || !Decl || Decl->getName() != Expected ||
+      !inCPythonHeaders(SM, Decl->getLocation(), "object.h"))
+    return false;
+  // The stable ABI specifies the slot identity and its exact function type.
+  // The resulting function pointer can still be null. This proves neither a
+  // call through it nor a fallback to any other slot type.
+  Out.insert(Cast);
+  Out.insert(Call);
+  return true;
 }
 
 enum class OwnerMethod { Invalid, Adopt, Drop, Get, Reset, Release, Deleted };
@@ -386,6 +520,7 @@ bool isReferenceMethod(const CXXMethodDecl *Method, const ASTContext &Ctx) {
 }
 
 using clang::safe_cxx::cpython::Error;
+using clang::safe_cxx::cpython::ObjectKind;
 using clang::safe_cxx::cpython::ReferenceState;
 
 class ClosedSequence {
@@ -420,6 +555,13 @@ class ClosedSequence {
     }
     Operation Op = operation(Call, Ctx);
     switch (Op) {
+    case Operation::Unicode: {
+      const auto *Name = dyn_cast<StringLiteral>(Call->getArg(0)->IgnoreParenImpCasts());
+      if (!Name || !Name->isOrdinary() ||
+          State.acquire(Destination, /*MayBeNull=*/true, ObjectKind::Unicode) != Error::None)
+        return false;
+      break;
+    }
     case Operation::Long:
       if (!scalarInput(Call->getArg(0)) ||
           State.acquire(Destination, /*MayBeNull=*/true) != Error::None)
@@ -434,8 +576,25 @@ class ClosedSequence {
         return false;
       break;
     }
-    default:
-      return false;
+    default: {
+      const FunctionDecl *FD = Call->getDirectCallee();
+      if (!FD || Call->getNumArgs() != 2)
+        return false;
+      AdapterKind Kind = adapterKind(*FD);
+      if ((Kind != AdapterKind::CallOne && Kind != AdapterKind::MethodNoArgs) ||
+          !clang::safe_cxx::cpython::hasProvenCPythonAdapter(*FD))
+        return false;
+      auto First = loanFor(Call->getArg(0));
+      if (!First || State.useBorrow(*First, true) != Error::None)
+        return false;
+      auto Second = loanFor(Call->getArg(1));
+      if (!Second || State.useBorrow(*Second, true,
+                                     Kind == AdapterKind::MethodNoArgs ? ObjectKind::Unicode
+                                                                       : ObjectKind::Any) != Error::None ||
+          State.acquire(Destination, /*MayBeNull=*/true) != Error::None)
+        return false;
+      break;
+    }
     }
     Verified.push_back(Call);
     return true;
@@ -691,6 +850,30 @@ bool declaresOwnedReturn(const FunctionDecl &Function) {
   return hasMarker(Function, "safe_cxx.cpython.owned_return");
 }
 
+bool declaresCPythonAdapter(const FunctionDecl &Function) {
+  return adapterKind(Function) != AdapterKind::None;
+}
+
+static bool proveAdapter(const FunctionDecl &Function,
+                         llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
+  AdapterKind Kind = adapterKind(Function);
+  if (Kind == AdapterKind::None || !Body || Body->size() != 1 ||
+      Function.isCXXInstanceMember() || Function.isVariadic() ||
+      Function.isExternC() || Function.getTemplatedKind() != FunctionDecl::TK_NonTemplate)
+    return false;
+  const Expr *Result = returnedValue(*Body->body_begin());
+  if (!Result)
+    return false;
+  return Kind == AdapterKind::TypeSlot ? proveSlotBody(Function, Result, Operations)
+                                       : proveVectorBody(Function, Kind, Result, Operations);
+}
+
+bool hasProvenCPythonAdapter(const FunctionDecl &Function) {
+  llvm::SmallPtrSet<const Expr *, 4> Operations;
+  return proveAdapter(Function, Operations);
+}
+
 static bool isSupportedEntry(const FunctionDecl &Function) {
   const SourceManager &SM = Function.getASTContext().getSourceManager();
   if (!Function.isExternC() || Function.isVariadic() ||
@@ -735,12 +918,17 @@ bool hasIndependentClaimResult(const CallExpr &Call) {
     return false;
   switch (operation(&Call, Callee->getASTContext())) {
     case Operation::Long:
+    case Operation::Unicode:
     case Operation::Retain:
     case Operation::RetainNullable:
       return true;
     default:
       break;
   }
+  AdapterKind Kind = adapterKind(*Callee);
+  if ((Kind == AdapterKind::CallOne || Kind == AdapterKind::MethodNoArgs) &&
+      hasProvenCPythonAdapter(*Callee))
+    return true;
   const auto *Method = dyn_cast<CXXMethodDecl>(Callee);
   if (!Method || !Method->getIdentifier() || Method->getName() != "release")
     return false;
@@ -761,6 +949,10 @@ bool provesIndependentClaimResult(const FunctionDecl &Function,
 
 void collectClosedReferenceOperations(
     const FunctionDecl &Function, llvm::SmallPtrSetImpl<const Expr *> &Out) {
+  if (declaresCPythonAdapter(Function)) {
+    proveAdapter(Function, Out);
+    return;
+  }
   if (const auto *Method = dyn_cast<CXXMethodDecl>(&Function)) {
     const FieldDecl *Storage = ownerField(*Method->getParent());
     const Expr *Drop = nullptr;

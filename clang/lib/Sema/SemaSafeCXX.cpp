@@ -3709,7 +3709,8 @@ public:
     return true;
   }
   bool VisitCXXReinterpretCastExpr(CXXReinterpretCastExpr *E) {
-    refuse(S, E->getBeginLoc(), Rule::ReinterpretCast);
+    if (!ClosedCPythonReferenceOperations.contains(E))
+      refuse(S, E->getBeginLoc(), Rule::ReinterpretCast);
     return true;
   }
   bool VisitCXXConstCastExpr(CXXConstCastExpr *E) {
@@ -3772,7 +3773,7 @@ public:
     // A raw pointer to an object has no length and no lifetime the library
     // can see; Safe C++ code borrows with references instead.
     if (E->getOpcode() == UO_AddrOf && E->getType()->isPointerType() &&
-        !PmrArenaAddrs.contains(E))
+        !PmrArenaAddrs.contains(E) && !ClosedCPythonReferenceOperations.contains(E))
       refuse(S, E->getOperatorLoc(), Rule::TakingAddressObject);
     return true;
   }
@@ -7391,7 +7392,8 @@ public:
     if (!ClosedCPythonReferenceOperations.contains(CE)) {
       const auto *Method = dyn_cast<CXXMethodDecl>(FD);
       if ((Method && safe_cxx::cpython::declaresReferenceOwner(*Method->getParent())) ||
-          safe_cxx::cpython::declaresOwnedReturn(*FD))
+          safe_cxx::cpython::declaresOwnedReturn(*FD) ||
+          safe_cxx::cpython::declaresCPythonAdapter(*FD))
         ban(S, Rule::NotOnLibraryList, CE->getBeginLoc(),
             "a CPython reference call without a proven ownership transition",
             "bind the claim in a checked sequence or transfer it at the CPython ABI");
@@ -10209,6 +10211,11 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
   BanVisitor V(S);
   V.Fn = dyn_cast<FunctionDecl>(D);
   if (V.Fn) {
+    if (safe_cxx::cpython::declaresCPythonAdapter(*V.Fn) &&
+        !safe_cxx::cpython::hasProvenCPythonAdapter(*V.Fn))
+      ban(S, Rule::NotOnLibraryList, V.Fn->getLocation(),
+          "an unproven CPython call or slot adapter",
+          "prove the fixed argument range or use the exact CPython function-slot typedef");
     if (safe_cxx::cpython::declaresOwnedReturn(*V.Fn) &&
         !safe_cxx::cpython::hasProvenOwnedReturn(*V.Fn))
       ban(S, Rule::NotOnLibraryList, V.Fn->getLocation(),

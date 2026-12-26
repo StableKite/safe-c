@@ -32,6 +32,8 @@ const FieldDecl *referenceStorage(const CXXRecordDecl &Record);
 bool declaresReferenceOwner(const CXXRecordDecl &Record);
 bool isProvenReferenceMember(const CXXMethodDecl &Method);
 bool declaresOwnedReturn(const FunctionDecl &Function);
+bool declaresCPythonAdapter(const FunctionDecl &Function);
+bool hasProvenCPythonAdapter(const FunctionDecl &Function);
 bool hasProvenOwnedReturn(const FunctionDecl &Function);
 // The result's lifetime does not depend on argument or receiver storage.
 // This trait alone does not grant permission to adopt, drop or transfer it.
@@ -47,7 +49,10 @@ void collectClosedReferenceOperations(const FunctionDecl &Function,
 // address. A nullable claim can be consumed by Py_DecRef (which accepts null).
 // It must be checked before being passed to Py_NewRef.
 enum class Claim { Empty, NonNull, Nullable, Conditional };
-enum class Error { None, Occupied, NoClaim, SameSlot, DeadBorrow, NullBorrow };
+enum class ObjectKind { Any, Unicode };
+enum class Error {
+  None, Occupied, NoClaim, SameSlot, DeadBorrow, NullBorrow, WrongObjectKind
+};
 
 class ReferenceState {
   enum class LoanKind { Unbound, Valid, Invalid };
@@ -58,6 +63,7 @@ class ReferenceState {
   };
 
   std::vector<Claim> Claims;
+  std::vector<ObjectKind> Kinds;
   std::vector<Loan> Loans;
 
   static bool holdsClaim(Claim C) {
@@ -72,13 +78,14 @@ class ReferenceState {
 
 public:
   ReferenceState(unsigned Owners, unsigned Borrows)
-      : Claims(Owners, Claim::Empty), Loans(Borrows) {}
+      : Claims(Owners, Claim::Empty), Kinds(Owners, ObjectKind::Any), Loans(Borrows) {}
 
-  Error acquire(unsigned Owner, bool MayBeNull) {
+  Error acquire(unsigned Owner, bool MayBeNull, ObjectKind Kind = ObjectKind::Any) {
     Claim &C = Claims.at(Owner);
     if (C != Claim::Empty)
       return Error::Occupied;
     C = MayBeNull ? Claim::Nullable : Claim::NonNull;
+    Kinds.at(Owner) = Kind;
     return Error::None;
   }
 
@@ -89,20 +96,24 @@ public:
     return Error::None;
   }
 
-  Error useBorrow(unsigned Borrow, bool NonNullRequired) const {
+  Error useBorrow(unsigned Borrow, bool NonNullRequired,
+                  ObjectKind Required = ObjectKind::Any) const {
     const Loan &L = Loans.at(Borrow);
     if (L.Kind != LoanKind::Valid || !holdsClaim(Claims.at(L.Owner)))
       return Error::DeadBorrow;
     if (NonNullRequired && Claims.at(L.Owner) != Claim::NonNull)
       return Error::NullBorrow;
+    if (Required != ObjectKind::Any && Kinds.at(L.Owner) != Required)
+      return Error::WrongObjectKind;
     return Error::None;
   }
 
   Error retain(unsigned Borrow, unsigned Destination, bool NonNullRequired) {
     if (Error E = useBorrow(Borrow, NonNullRequired); E != Error::None)
       return E;
-    return acquire(Destination,
-                   Claims.at(Loans.at(Borrow).Owner) == Claim::Nullable);
+    unsigned Source = Loans.at(Borrow).Owner;
+    return acquire(Destination, Claims.at(Source) == Claim::Nullable,
+                   Kinds.at(Source));
   }
 
   Error consume(unsigned Owner) {
@@ -111,6 +122,7 @@ public:
       return Error::NoClaim;
     invalidate(Owner);
     C = Claim::Empty;
+    Kinds.at(Owner) = ObjectKind::Any;
     return Error::None;
   }
 
@@ -136,6 +148,8 @@ public:
     invalidate(Destination);
     To = From;
     From = Claim::Empty;
+    Kinds.at(Destination) = Kinds.at(Source);
+    Kinds.at(Source) = ObjectKind::Any;
     return Error::None;
   }
 
@@ -168,6 +182,10 @@ public:
     for (unsigned I = 0; I < Claims.size(); ++I) {
       Claim &C = Claims[I];
       Claim Other = Incoming.Claims[I];
+      if (Kinds[I] != Incoming.Kinds[I] && Kinds[I] != ObjectKind::Any) {
+        Kinds[I] = ObjectKind::Any;
+        Changed = true;
+      }
       if (C == Other)
         continue;
       Claim Joined = holdsClaim(C) && holdsClaim(Other) ? Claim::Nullable
