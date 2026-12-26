@@ -3735,7 +3735,7 @@ public:
     return true;
   }
   bool checkCStyleCast(ExplicitCastExpr *E) {
-    if (SigIgnCasts.contains(E))
+    if (SigIgnCasts.contains(E) || ClosedCPythonReferenceOperations.contains(E))
       return true;
     QualType T = E->getTypeAsWritten();
     if ((T->isPointerType() || T->isReferenceType() ||
@@ -10217,6 +10217,11 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
   BanVisitor V(S);
   V.Fn = dyn_cast<FunctionDecl>(D);
   if (V.Fn) {
+    if (safe_cxx::cpython::declaresCPythonGCTraversal(*V.Fn) &&
+        !safe_cxx::cpython::hasProvenCPythonGCTraversal(*V.Fn))
+      ban(S, Rule::NotOnLibraryList, V.Fn->getLocation(),
+          "a CPython GC visitor or its context escapes the checked traversal",
+          "use Py_VISIT or pass the unchanged visitor and context to another traversal");
     if (safe_cxx::cpython::declaresCPythonAdapter(*V.Fn) &&
         !safe_cxx::cpython::hasProvenCPythonAdapter(*V.Fn))
       ban(S, Rule::NotOnLibraryList, V.Fn->getLocation(),
@@ -10896,8 +10901,8 @@ void clang::SafeCXXCheckContractRedecls(Sema &S) {
   for (const Decl *D : Unregistered)
     if (Seen.insert(D).second)
       ban(S, Rule::NotOnLibraryList, D->getLocation(),
-          "a CPython ABI entry lacks a verified module layout or deallocation slot",
-          "use the matching registered state size or refer to the entry only as tp_dealloc");
+          "a CPython ABI entry lacks a verified module layout, deallocation slot or traversal slot",
+          "register the matching layout or use the callback in its matching slot");
   auto Names = [](auto Begin, auto End) {
     std::string Out;
     for (auto I = Begin; I != End; ++I)

@@ -1280,6 +1280,175 @@ static std::optional<bool> matchModuleSlots(const InitListExpr &Table,
     return std::nullopt;
   return NumTokens == 1 && NumSizes == 1 && MatchingSize;
 }
+StringRef sdkRecordName(QualType Type, const SourceManager &SM) {
+  const auto *Record = Type->getAsRecordDecl();
+  if (!Record || !inCPythonHeaders(SM, Record->getLocation()))
+    return {};
+  if (const auto *Alias = Record->getTypedefNameForAnonDecl())
+    return inCPythonHeaders(SM, Alias->getLocation()) ? Alias->getName() : StringRef{};
+  return Record->getIdentifier() ? Record->getName() : StringRef{};
+}
+
+const DeclRefExpr *sdkSlotReference(const Expr *E) {
+  E = E ? E->IgnoreParenImpCasts() : nullptr;
+  if (const auto *Erase = dyn_cast_or_null<ExplicitCastExpr>(E)) {
+    if (Erase->getCastKind() != CK_BitCast && Erase->getCastKind() != CK_NoOp)
+      return nullptr;
+    E = Erase->getSubExpr()->IgnoreParenImpCasts();
+  }
+  if (const auto *Address = E ? addressExpression(E) : nullptr)
+    E = Address->getSubExpr()->IgnoreParenImpCasts();
+  return dyn_cast_or_null<DeclRefExpr>(E);
+}
+
+struct GCParameters {
+  const ParmVarDecl *Visit;
+  const ParmVarDecl *Context;
+};
+
+std::optional<GCParameters> gcParameters(const FunctionDecl &Fn) {
+  if (!hasMarker(Fn, "safe_cxx.cpython.gc_traverse") || Fn.isVariadic() ||
+      Fn.getNumParams() < 2 || Fn.getNumParams() > 3)
+    return std::nullopt;
+  const ASTContext &Ctx = Fn.getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  if (!Ctx.hasSameType(Fn.getReturnType(), Ctx.IntTy))
+    return std::nullopt;
+  if (const auto *Method = dyn_cast<CXXMethodDecl>(&Fn); Method && Method->isVirtual())
+    return std::nullopt;
+  unsigned N = Fn.getNumParams();
+  if (N == 3 && !isCPythonPointer(Fn.getParamDecl(0)->getType(), SM, "_object"))
+    return std::nullopt;
+  const auto *Visit = Fn.getParamDecl(N - 2);
+  const auto *Context = Fn.getParamDecl(N - 1);
+  TypeLoc Written = Visit->getTypeSourceInfo()->getTypeLoc();
+  auto Alias = Written.getAs<TypedefTypeLoc>();
+  if (!Alias || Alias.getDecl()->getName() != "visitproc" ||
+      !inCPythonHeaders(SM, Alias.getDecl()->getLocation(), "object.h") ||
+      !Ctx.hasSameType(Context->getType(), Ctx.VoidPtrTy))
+    return std::nullopt;
+  return GCParameters{Visit, Context};
+}
+
+class GCOperationCollector : public RecursiveASTVisitor<GCOperationCollector> {
+  const FunctionDecl &Fn;
+  const ASTContext &Ctx;
+  const SourceManager &SM;
+  const GCParameters Params;
+  llvm::SmallPtrSetImpl<const Expr *> &Operations;
+
+  void acceptReference(const Expr *E) {
+    if (const auto *Ref = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts()))
+      Operations.insert(Ref);
+  }
+
+  void checkBorrow(const Expr *E) {
+    const auto *Call = directCall(E);
+    if (!Call || Call->getNumArgs() > 1)
+      return;
+    if (fromCPython(*Call, Ctx, "object.h") &&
+        Call->getDirectCallee()->getName() == "Py_TYPE" &&
+        Call->getNumArgs() == 1 && Fn.getNumParams() == 3 &&
+        directVariable(Call->getArg(0)) == Fn.getParamDecl(0) &&
+        isCPythonPointer(Call->getType(), SM, "_typeobject")) {
+      Operations.insert(Call);
+      return;
+    }
+    const auto *Member = dyn_cast<CXXMemberCallExpr>(Call);
+    const auto *Method = Member ? Member->getMethodDecl() : nullptr;
+    if (!Method || !Method->getIdentifier() || Method->getName() != "get")
+      return;
+    if (clang::safe_cxx::cpython::isProvenReferenceMember(*Method))
+      Operations.insert(Call);
+  }
+
+public:
+  llvm::SmallVector<const DeclRefExpr *, 8> ParameterUses;
+
+  GCOperationCollector(const FunctionDecl &Fn, GCParameters Params,
+                       llvm::SmallPtrSetImpl<const Expr *> &Operations)
+      : Fn(Fn), Ctx(Fn.getASTContext()), SM(Ctx.getSourceManager()),
+        Params(Params), Operations(Operations) {}
+
+  bool VisitDeclRefExpr(DeclRefExpr *E) {
+    if (E->getDecl() == Params.Visit || E->getDecl() == Params.Context)
+      ParameterUses.push_back(E);
+    return true;
+  }
+
+  bool VisitCallExpr(CallExpr *E) {
+    const auto *Target = E->getDirectCallee();
+    if (!Target || !gcParameters(*Target) || E->getNumArgs() < 2)
+      return true;
+    const unsigned N = E->getNumArgs();
+    if (directVariable(E->getArg(N - 2)) == Params.Visit &&
+        directVariable(E->getArg(N - 1)) == Params.Context) {
+      Operations.insert(E);
+      acceptReference(E->getArg(N - 2));
+      acceptReference(E->getArg(N - 1));
+    }
+    return true;
+  }
+
+  bool VisitDoStmt(DoStmt *E) {
+    // Match the actual SDK macro. The borrowed value must already be a
+    // CPython object or type pointer; the macro cannot forge a loan from a
+    // caller-selected cast, and its nonzero visitor status must be returned.
+    if (!E->getDoLoc().isMacroID() ||
+        !inCPythonHeaders(SM, E->getDoLoc(), "objimpl.h") ||
+        !isInteger(E->getCond(), 0))
+      return true;
+    const auto *Loop = dyn_cast<CompoundStmt>(E->getBody());
+    const auto *Guard = Loop && Loop->size() == 1 ? dyn_cast<IfStmt>(Loop->body_front()) : nullptr;
+    const auto *Then = Guard ? dyn_cast<CompoundStmt>(Guard->getThen()) : nullptr;
+    if (!Guard || Guard->getElse() || !Then || Then->size() != 2)
+      return true;
+    auto Items = Then->body_begin();
+    const auto *Decl = dyn_cast<DeclStmt>(Items[0]);
+    const auto *Status = Decl && Decl->isSingleDecl() ? dyn_cast<VarDecl>(Decl->getSingleDecl()) : nullptr;
+    const auto *Call = Status ? directCall(Status->getInit()) : nullptr;
+    const auto *Error = dyn_cast<IfStmt>(Items[1]);
+    const Expr *Returned = Error ? returnedValue(Error->getThen()) : nullptr;
+    if (!Call || Call->getDirectCallee() || Call->getNumArgs() != 2 ||
+        directVariable(Call->getCallee()) != Params.Visit ||
+        directVariable(Call->getArg(1)) != Params.Context ||
+        !Error || Error->getElse() || directVariable(Error->getCond()) != Status ||
+        !Returned || directVariable(Returned) != Status)
+      return true;
+    const auto *Casted = dyn_cast<CStyleCastExpr>(Call->getArg(0)->IgnoreParenImpCasts());
+    if (!Casted || !inCPythonHeaders(SM, Casted->getBeginLoc()) ||
+        !isCPythonPointer(Casted->getType(), SM, "_object"))
+      return true;
+    const Expr *Borrow = Casted->getSubExpr()->IgnoreParenImpCasts();
+    if (!isCPythonPointer(Borrow->getType(), SM, "_object") &&
+        !isCPythonPointer(Borrow->getType(), SM, "_typeobject"))
+      return true;
+    Operations.insert(Call);
+    Operations.insert(Casted);
+    acceptReference(Call->getCallee());
+    acceptReference(Call->getArg(1));
+    checkBorrow(Borrow);
+    if (const auto *Test = dyn_cast<ImplicitCastExpr>(Guard->getCond()->IgnoreParens()))
+      checkBorrow(Test->getSubExpr());
+    return true;
+  }
+};
+
+bool collectGCOperations(const FunctionDecl &Fn,
+                         llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto Params = gcParameters(Fn);
+  if (!Params || !Fn.getBody())
+    return false;
+  llvm::SmallPtrSet<const Expr *, 16> Local;
+  GCOperationCollector Scan(Fn, *Params, Local);
+  Scan.TraverseStmt(Fn.getBody());
+  for (const DeclRefExpr *Use : Scan.ParameterUses)
+    if (!Local.contains(Use))
+      return false;
+  Operations.insert(Local.begin(), Local.end());
+  return true;
+}
+
 // These are late checks so forward declarations and slot tables that follow
 // their callback definitions cannot become unverified ABI assumptions.
 class CPythonRegistrationCheck : public RecursiveASTVisitor<CPythonRegistrationCheck> {
@@ -1288,6 +1457,11 @@ class CPythonRegistrationCheck : public RecursiveASTVisitor<CPythonRegistrationC
   llvm::SmallVector<const DeclRefExpr *, 8> EntryReferences;
   llvm::SmallVector<const FunctionDecl *, 8> ModuleExports;
   llvm::SmallVector<const FunctionDecl *, 4> StateAccessors;
+  llvm::SmallPtrSet<const Expr *, 32> ForwardedVisits;
+  llvm::SmallPtrSet<const DeclRefExpr *, 8> RegisteredTraversals;
+  llvm::SmallVector<const DeclRefExpr *, 8> GCReferences;
+  llvm::SmallVector<const CallExpr *, 8> GCCalls;
+  llvm::SmallVector<const MemberExpr *, 8> GCMemberReferences;
 
 public:
   explicit CPythonRegistrationCheck(const SourceManager &SM) : SM(SM) {}
@@ -1303,12 +1477,33 @@ public:
       return true;
     if (adapterKind(*FD) == AdapterKind::ModuleState)
       StateAccessors.push_back(FD);
+    if (hasMarker(*FD, "safe_cxx.cpython.gc_traverse"))
+      collectGCOperations(*FD, ForwardedVisits);
     if (FD->isExternC() && FD->getName().starts_with("PyModExport_"))
       ModuleExports.push_back(FD);
     return true;
   }
 
   bool VisitInitListExpr(InitListExpr *E) {
+    const StringRef Kind = sdkRecordName(E->getType(), SM);
+    const Expr *Traverse = nullptr;
+    if (Kind == "PyType_Slot" && E->getNumInits() == 2 &&
+        exactSlotID(E->getInit(0), 71, SM)) {
+      Traverse = E->getInit(1);
+    } else if (Kind == "PyModuleDef" && E->getNumInits() == 9) {
+      Traverse = E->getInit(6);
+    } else if (Kind == "PySlot" && E->getNumInits() == 4 &&
+               exactSlotID(E->getInit(0), 104, SM)) {
+      const auto *Union = dyn_cast<InitListExpr>(E->getInit(3)->IgnoreParenImpCasts());
+      if (Union && Union->getNumInits() == 1 && Union->getInitializedFieldInUnion() &&
+          Union->getInitializedFieldInUnion()->getName() == "sl_func")
+        Traverse = Union->getInit(0);
+    }
+    if (const auto *Ref = sdkSlotReference(Traverse))
+      if (const auto *FD = dyn_cast<FunctionDecl>(Ref->getDecl());
+          FD && FD->getNumParams() == 3 && gcParameters(*FD))
+        RegisteredTraversals.insert(Ref);
+
     const auto *Record = E->getType()->getAsRecordDecl();
     const auto *Alias = Record ? Record->getTypedefNameForAnonDecl() : nullptr;
     if (!Alias || Alias->getName() != "PyType_Slot" ||
@@ -1326,6 +1521,20 @@ public:
     const auto *FD = dyn_cast<FunctionDecl>(E->getDecl());
     if (FD && adapterKind(*FD) == AdapterKind::DeallocEntry)
       EntryReferences.push_back(E);
+    if (FD && gcParameters(*FD))
+      GCReferences.push_back(E);
+    return true;
+  }
+
+  bool VisitCallExpr(CallExpr *E) {
+    if (const auto *FD = E->getDirectCallee(); FD && gcParameters(*FD))
+      GCCalls.push_back(E);
+    return true;
+  }
+
+  bool VisitMemberExpr(MemberExpr *E) {
+    if (const auto *FD = dyn_cast<FunctionDecl>(E->getMemberDecl()); FD && gcParameters(*FD))
+      GCMemberReferences.push_back(E);
     return true;
   }
 
@@ -1333,6 +1542,19 @@ public:
     for (const DeclRefExpr *Ref : EntryReferences)
       if (!SlotReferences.contains(Ref))
         Invalid.push_back(Ref->getDecl());
+    llvm::SmallPtrSet<const Expr *, 16> CallsWithinTraversal;
+    for (const CallExpr *Call : GCCalls) {
+      if (ForwardedVisits.contains(Call))
+        CallsWithinTraversal.insert(Call->getCallee()->IgnoreParenImpCasts());
+      else
+        Invalid.push_back(Call->getDirectCallee());
+    }
+    for (const DeclRefExpr *Ref : GCReferences)
+      if (!CallsWithinTraversal.contains(Ref) && !RegisteredTraversals.contains(Ref))
+        Invalid.push_back(Ref->getDecl());
+    for (const MemberExpr *Ref : GCMemberReferences)
+      if (!CallsWithinTraversal.contains(Ref))
+        Invalid.push_back(Ref->getMemberDecl());
     for (const FunctionDecl *Fn : StateAccessors) {
       const auto *Body = dyn_cast<CompoundStmt>(Fn->getBody());
       llvm::SmallPtrSet<const Expr *, 8> Operations;
@@ -1485,6 +1707,7 @@ void collectClosedReferenceOperations(
     proveAdapter(Function, Out);
     return;
   }
+  collectGCOperations(Function, Out);
   if (const auto *Method = dyn_cast<CXXMethodDecl>(&Function)) {
     const FieldDecl *Storage = ownerField(*Method->getParent());
     if (!Storage)
@@ -1494,6 +1717,15 @@ void collectClosedReferenceOperations(
       Out.insert(Drop);
   }
   proveSequence(Function, Out);
+}
+
+bool declaresCPythonGCTraversal(const FunctionDecl &Fn) {
+  return hasMarker(Fn, "safe_cxx.cpython.gc_traverse");
+}
+
+bool hasProvenCPythonGCTraversal(const FunctionDecl &Fn) {
+  llvm::SmallPtrSet<const Expr *, 8> Operations;
+  return collectGCOperations(Fn, Operations);
 }
 
 void collectInvalidCPythonRegistrations(const ASTContext &Ctx,
