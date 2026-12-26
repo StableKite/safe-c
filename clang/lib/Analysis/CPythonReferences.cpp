@@ -744,11 +744,10 @@ bool hasIndependentClaimResult(const CallExpr &Call) {
   const auto *Method = dyn_cast<CXXMethodDecl>(Callee);
   if (!Method || !Method->getIdentifier() || Method->getName() != "release")
     return false;
-  const auto *Record = Method->getParent();
-  return isProvenOwner(*Record) ||
-         (isSystemMember(Method, Callee->getASTContext()) &&
-          isReferenceOwner(Callee->getASTContext().getRecordType(Record),
-                           Callee->getASTContext()));
+  const auto *MemberCall = dyn_cast<CXXMemberCallExpr>(&Call);
+  const Expr *Receiver = MemberCall ? MemberCall->getImplicitObjectArgument() : nullptr;
+  return Receiver && isReferenceMethod(Method, Callee->getASTContext()) &&
+         isReferenceOwner(Receiver->getType(), Callee->getASTContext());
 }
 
 bool provesIndependentClaimResult(const FunctionDecl &Function,
