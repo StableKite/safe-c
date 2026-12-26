@@ -11,6 +11,7 @@
 
 #include <cassert>
 #include <vector>
+#include "llvm/ADT/SmallVector.h"
 
 namespace llvm {
 template <typename PtrType> class SmallPtrSetImpl;
@@ -23,6 +24,8 @@ class CXXRecordDecl;
 class Expr;
 class FieldDecl;
 class FunctionDecl;
+class Decl;
+class ASTContext;
 } // namespace clang
 
 namespace clang::safe_cxx::cpython {
@@ -35,6 +38,8 @@ bool hasProvenModuleReferenceOperations(const CXXRecordDecl &Record);
 bool isProvenReferenceMember(const CXXMethodDecl &Method);
 bool declaresOwnedReturn(const FunctionDecl &Function);
 bool declaresCPythonAdapter(const FunctionDecl &Function);
+void collectInvalidCPythonRegistrations(const ASTContext &Ctx,
+                                       llvm::SmallVectorImpl<const Decl *> &Out);
 bool hasProvenCPythonAdapter(const FunctionDecl &Function);
 bool hasProvenOwnedReturn(const FunctionDecl &Function);
 // The result's lifetime does not depend on argument or receiver storage.

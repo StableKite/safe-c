@@ -13,6 +13,8 @@
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/Basic/TargetInfo.h"
 #include "clang/AST/TypeLoc.h"
 #include "clang/Basic/SourceManager.h"
 #include "llvm/ADT/DenseMap.h"
@@ -169,7 +171,7 @@ bool hasMarker(const Decl &D, StringRef Key) {
   return false;
 }
 
-enum class AdapterKind { None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize };
+enum class AdapterKind { None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState, DeallocEntry };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
   if (hasMarker(Function, "safe_cxx.cpython.call_one"))
@@ -182,6 +184,10 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::Allocate;
   if (hasMarker(Function, "safe_cxx.cpython.free_instance"))
     return AdapterKind::Finalize;
+  if (hasMarker(Function, "safe_cxx.cpython.module_state"))
+    return AdapterKind::ModuleState;
+  if (hasMarker(Function, "safe_cxx.cpython.dealloc_entry"))
+    return AdapterKind::DeallocEntry;
   return AdapterKind::None;
 }
 
@@ -1076,14 +1082,297 @@ static bool proveFinalizationAdapter(const FunctionDecl &Function,
   return true;
 }
 
+struct ModuleStateContract {
+  const VarDecl *Identity;
+  QualType State;
+  bool Token;
+};
+
+static const BinaryOperator *nullReturnGuard(const Stmt *Stmt, BinaryOperatorKind Op) {
+  const auto *Guard = dyn_cast<IfStmt>(Stmt);
+  if (!Guard || Guard->getInit() || Guard->getConditionVariable() ||
+      Guard->getElse() || Guard->isConstexpr() || Guard->isConsteval())
+    return nullptr;
+  const Expr *Returned = returnedValue(Guard->getThen());
+  if (!Returned || !isNullLiteral(Returned))
+    return nullptr;
+  const auto *Test = dyn_cast<BinaryOperator>(Guard->getCond()->IgnoreParenImpCasts());
+  return Test && Test->getOpcode() == Op ? Test : nullptr;
+}
+
+static const UnaryOperator *addressExpression(const Expr *E) {
+  const auto *Address = dyn_cast<UnaryOperator>(E->IgnoreParenImpCasts());
+  return Address && Address->getOpcode() == UO_AddrOf ? Address : nullptr;
+}
+
+static const CallExpr *moduleAPI(const Expr *E, const ParmVarDecl *Module,
+                                 StringRef Name, unsigned Arity) {
+  const auto *Call = directCall(E);
+  return Call && Call->getNumArgs() == Arity &&
+                 fromCPython(*Call, Module->getASTContext(), "moduleobject.h") &&
+                 Call->getDirectCallee()->getName() == Name &&
+                 directVariable(Call->getArg(0)) == Module
+             ? Call
+             : nullptr;
+}
+
+static std::optional<ModuleStateContract>
+proveModuleStateAdapter(const FunctionDecl &Fn, const CompoundStmt &Body,
+                       llvm::SmallPtrSetImpl<const Expr *> &Out) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  if (Fn.getNumParams() != 1 || (Body.size() != 3 && Body.size() != 5))
+    return std::nullopt;
+  const ParmVarDecl *Module = Fn.getParamDecl(0);
+  const auto *Pointer = Fn.getReturnType()->getAs<PointerType>();
+  if (!Pointer || !isCPythonPointer(Module->getType(), SM, "_object"))
+    return std::nullopt;
+  const QualType State = Pointer->getPointeeType();
+  const auto *Record = State->getAsCXXRecordDecl();
+  if (!Record || State.hasQualifiers() || !Record->getDefinition() ||
+      !Record->isTrivial() || !Record->isStandardLayout() ||
+      !Module->hasAttr<LifetimeBoundAttr>() ||
+      Ctx.getTypeAlign(State) > Ctx.getTargetInfo().getNewAlign())
+    return std::nullopt;
+  auto Items = Body.body_begin();
+  const auto *NonNull = nullReturnGuard(Items[0], BO_EQ);
+  if (!NonNull || directVariable(NonNull->getLHS()) != Module ||
+      !isNullLiteral(NonNull->getRHS()))
+    return std::nullopt;
+  const bool UsesToken = Body.size() == 5;
+  const auto *IdentityTest = nullReturnGuard(Items[Body.size() - 2], BO_NE);
+  const auto *IdentityAddress = IdentityTest ? addressExpression(IdentityTest->getRHS()) : nullptr;
+  const auto *Identity = IdentityAddress ? directVariable(IdentityAddress->getSubExpr()) : nullptr;
+  if (!Identity || !Identity->hasGlobalStorage() || Identity->isLocalVarDecl() ||
+      Identity->getTLSKind() != VarDecl::TLS_None)
+    return std::nullopt;
+  const Expr *Result = returnedValue(Items[Body.size() - 1]);
+  const auto *Cast = Result ? dyn_cast<CXXStaticCastExpr>(Result->IgnoreParenImpCasts()) : nullptr;
+  const auto *StateCall = Cast ? moduleAPI(Cast->getSubExpr(), Module, "PyModule_GetState", 1) : nullptr;
+  if (!StateCall || Cast->getCastKind() != CK_BitCast ||
+      !Ctx.hasSameType(Cast->getType(), Fn.getReturnType()) ||
+      !Ctx.hasSameType(StateCall->getType(), Ctx.VoidPtrTy))
+    return std::nullopt;
+  if (UsesToken) {
+    const auto *Decl = dyn_cast<DeclStmt>(Items[1]);
+    const auto *Token = Decl && Decl->isSingleDecl() ? dyn_cast<VarDecl>(Decl->getSingleDecl()) : nullptr;
+    const auto *TokenTest = nullReturnGuard(Items[2], BO_NE);
+    const auto *ReadToken = TokenTest ? moduleAPI(TokenTest->getLHS(), Module, "PyModule_GetToken", 2) : nullptr;
+    const auto *TokenAddress = ReadToken ? addressExpression(ReadToken->getArg(1)) : nullptr;
+    if (!Token || !TokenAddress || !Identity->isConstexpr() ||
+        !Ctx.hasSameType(Token->getType(), Ctx.VoidPtrTy) || !isNullLiteral(Token->getInit()) ||
+        !isInteger(TokenTest->getRHS(), 0) || directVariable(TokenAddress->getSubExpr()) != Token ||
+        directVariable(IdentityTest->getLHS()) != Token)
+      return std::nullopt;
+    Out.insert(TokenAddress);
+    Out.insert(ReadToken);
+  } else {
+    const auto *Definition = moduleAPI(IdentityTest->getLHS(), Module, "PyModule_GetDef", 1);
+    if (!Definition || !isCPythonPointer(Definition->getType(), SM, "PyModuleDef"))
+      return std::nullopt;
+    Out.insert(Definition);
+  }
+  Out.insert(Cast);
+  Out.insert(StateCall);
+  Out.insert(IdentityAddress);
+  return ModuleStateContract{Identity->getCanonicalDecl(), State, UsesToken};
+}
+
+static const CallExpr *freeEntryCall(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                     llvm::SmallPtrSetImpl<const Expr *> &Out) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  if (Fn.getNumParams() != 1 || Body.size() < 3 || Fn.isVariadic() ||
+      Fn.getStorageClass() != SC_Static || !Fn.getReturnType()->isVoidType() ||
+      !isCPythonPointer(Fn.getParamDecl(0)->getType(), SM, "_object"))
+    return nullptr;
+  auto Tail = Body.body_end() - 3;
+  const auto *Decl = dyn_cast<DeclStmt>(Tail[0]);
+  const auto *Type = Decl && Decl->isSingleDecl() ? dyn_cast<VarDecl>(Decl->getSingleDecl()) : nullptr;
+  const CallExpr *Capture = Type ? directCall(Type->getInit()) : nullptr;
+  const auto *Release = directCall(Tail[1]);
+  const auto *Callee = Release ? Release->getDirectCallee() : nullptr;
+  const auto *Drop = directCall(Tail[2]);
+  const auto *Convert = Drop && Drop->getNumArgs() == 1
+                            ? dyn_cast<CXXReinterpretCastExpr>(Drop->getArg(0)->IgnoreParenImpCasts())
+                            : nullptr;
+  if (!Type || !Type->getType().isConstQualified() || !Capture ||
+      !fromCPython(*Capture, Ctx, "object.h") || Capture->getDirectCallee()->getName() != "Py_TYPE" ||
+      !isCPythonPointer(Capture->getType(), SM, "_typeobject") || Capture->getNumArgs() != 1 ||
+      directVariable(Capture->getArg(0)) != Fn.getParamDecl(0) ||
+      !Callee || adapterKind(*Callee) != AdapterKind::Finalize || Release->getNumArgs() != 1 ||
+      directVariable(Release->getArg(0)) != Fn.getParamDecl(0) ||
+      !clang::safe_cxx::cpython::hasProvenCPythonAdapter(*Callee) ||
+      !Convert || !Drop->getDirectCallee() || Drop->getDirectCallee()->getName() != "Py_DecRef" ||
+      operation(Drop, Ctx) != Operation::Consume || directVariable(Convert->getSubExpr()) != Type)
+    return nullptr;
+
+  // Cleanup before this sequence remains subject to ordinary checking.
+  // The actual heap type's claim remains live until instance storage is freed.
+  // No operation after the transfer can access the instance.
+  Out.insert(Capture);
+  Out.insert(Release);
+  Out.insert(Convert);
+  Out.insert(Drop);
+  return Release;
+}
+
+static bool exactSizeOf(const Expr *E, QualType Layout, const ASTContext &Ctx) {
+  E = E->IgnoreParenImpCasts();
+  if (const auto *Cast = dyn_cast<ExplicitCastExpr>(E)) {
+    if (Cast->getCastKind() != CK_IntegralCast && Cast->getCastKind() != CK_NoOp)
+      return false;
+    E = Cast->getSubExpr()->IgnoreParenImpCasts();
+  }
+  const auto *Size = dyn_cast<UnaryExprOrTypeTraitExpr>(E);
+  return Size && Size->getKind() == UETT_SizeOf && Size->isArgumentType() &&
+         Ctx.hasSameType(Size->getArgumentType(), Layout);
+}
+
+static bool exactSlotID(const Expr *E, unsigned Expected, const SourceManager &SM) {
+  const auto *Id = dyn_cast<IntegerLiteral>(E->IgnoreParenImpCasts());
+  return Id && Id->getValue().getActiveBits() <= 16 &&
+         Id->getValue().getZExtValue() == Expected &&
+         (inCPythonHeaders(SM, Id->getLocation(), "typeslots.h") ||
+          inCPythonHeaders(SM, Id->getLocation(), "slots_generated.h"));
+}
+
+static const InitListExpr *initializedList(const VarDecl &Var) {
+  const auto *Init = Var.getAnyInitializer();
+  return Init ? dyn_cast<InitListExpr>(Init->IgnoreParenImpCasts()) : nullptr;
+}
+
+static bool matchesModuleSlots(const InitListExpr &Table, const ModuleStateContract &Contract) {
+  const ASTContext &Ctx = Contract.Identity->getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  unsigned NumTokens = 0;
+  unsigned NumSizes = 0;
+  for (const Expr *Entry : Table.inits()) {
+    const auto *Slot = dyn_cast<InitListExpr>(Entry->IgnoreParenImpCasts());
+    if (!Slot || Slot->getNumInits() != 4)
+      return false;
+    if (!exactSlotID(Slot->getInit(0), 102, SM) && !exactSlotID(Slot->getInit(0), 110, SM))
+      continue;
+    const auto *Payload = dyn_cast<InitListExpr>(Slot->getInit(3)->IgnoreParenImpCasts());
+    if (!Payload || Payload->getNumInits() != 1 || !Payload->getInitializedFieldInUnion())
+      return false;
+    const Expr *Value = Payload->getInit(0)->IgnoreParenImpCasts();
+    if (exactSlotID(Slot->getInit(0), 102, SM)) {
+      if (Payload->getInitializedFieldInUnion()->getName() != "sl_size" ||
+          !exactSizeOf(Value, Contract.State, Ctx))
+        return false;
+      ++NumSizes;
+    } else {
+      if (const auto *Cast = dyn_cast<CStyleCastExpr>(Value))
+        Value = Cast->getSubExpr()->IgnoreParenImpCasts();
+      const auto *Address = addressExpression(Value);
+      const auto *Token = Address ? directVariable(Address->getSubExpr()) : nullptr;
+      if (Payload->getInitializedFieldInUnion()->getName() != "sl_ptr" ||
+          !Token || Token->getCanonicalDecl() != Contract.Identity)
+        return false;
+      ++NumTokens;
+    }
+  }
+  return NumTokens == 1 && NumSizes == 1;
+}
+
+// These are late checks so forward declarations and slot tables that follow
+// their callback definitions cannot become unverified ABI assumptions.
+class CPythonRegistrationCheck : public RecursiveASTVisitor<CPythonRegistrationCheck> {
+  const SourceManager &SM;
+  llvm::SmallPtrSet<const DeclRefExpr *, 8> SlotReferences;
+  llvm::SmallVector<const DeclRefExpr *, 8> EntryReferences;
+  llvm::SmallVector<const FunctionDecl *, 8> ModuleExports;
+  llvm::SmallVector<const FunctionDecl *, 4> StateAccessors;
+
+public:
+  explicit CPythonRegistrationCheck(const SourceManager &SM) : SM(SM) {}
+
+  bool TraverseDecl(Decl *D) {
+    if (D && !isa<TranslationUnitDecl>(D) && SM.isInSystemHeader(D->getLocation()))
+      return true;
+    return RecursiveASTVisitor::TraverseDecl(D);
+  }
+
+  bool VisitFunctionDecl(FunctionDecl *FD) {
+    if (!FD->doesThisDeclarationHaveABody() || !FD->getIdentifier())
+      return true;
+    if (adapterKind(*FD) == AdapterKind::ModuleState)
+      StateAccessors.push_back(FD);
+    if (FD->isExternC() && FD->getName().starts_with("PyModExport_"))
+      ModuleExports.push_back(FD);
+    return true;
+  }
+
+  bool VisitInitListExpr(InitListExpr *E) {
+    const auto *Record = E->getType()->getAsRecordDecl();
+    const auto *Alias = Record ? Record->getTypedefNameForAnonDecl() : nullptr;
+    if (!Alias || Alias->getName() != "PyType_Slot" ||
+        !inCPythonHeaders(SM, Alias->getLocation(), "object.h") ||
+        E->getNumInits() != 2 || !exactSlotID(E->getInit(0), 52, SM))
+      return true;
+    const auto *Cast = dyn_cast<CXXReinterpretCastExpr>(E->getInit(1)->IgnoreParenImpCasts());
+    const auto *Ref = Cast ? dyn_cast<DeclRefExpr>(Cast->getSubExpr()->IgnoreParenImpCasts()) : nullptr;
+    if (Ref)
+      SlotReferences.insert(Ref);
+    return true;
+  }
+
+  bool VisitDeclRefExpr(DeclRefExpr *E) {
+    const auto *FD = dyn_cast<FunctionDecl>(E->getDecl());
+    if (FD && adapterKind(*FD) == AdapterKind::DeallocEntry)
+      EntryReferences.push_back(E);
+    return true;
+  }
+
+  void check(llvm::SmallVectorImpl<const Decl *> &Invalid) const {
+    for (const DeclRefExpr *Ref : EntryReferences)
+      if (!SlotReferences.contains(Ref))
+        Invalid.push_back(Ref->getDecl());
+    for (const FunctionDecl *Fn : StateAccessors) {
+      const auto *Body = dyn_cast<CompoundStmt>(Fn->getBody());
+      llvm::SmallPtrSet<const Expr *, 8> Operations;
+      const auto Layout = Body ? proveModuleStateAdapter(*Fn, *Body, Operations) : std::nullopt;
+      if (!Layout)
+        continue; // Already rejected by the ordinary function checks.
+      if (!Layout->Token) {
+        const auto *Def = initializedList(*Layout->Identity);
+        if (!Def || Def->getNumInits() != 9 ||
+            !exactSizeOf(Def->getInit(3), Layout->State, Fn->getASTContext()))
+          Invalid.push_back(Fn);
+        continue;
+      }
+      // A token has meaning only together with the size in its export table.
+      unsigned Matches = 0;
+      for (const FunctionDecl *Export : ModuleExports) {
+        const auto *ExportBody = dyn_cast<CompoundStmt>(Export->getBody());
+        if (!ExportBody || ExportBody->body_empty())
+          continue;
+        const Expr *Result = returnedValue(ExportBody->body_back());
+        const auto *Table = Result ? directVariable(Result) : nullptr;
+        const auto *Init = Table && Table->isStaticLocal() ? initializedList(*Table) : nullptr;
+        if (Init && matchesModuleSlots(*Init, *Layout))
+          ++Matches;
+      }
+      if (Matches != 1)
+        Invalid.push_back(Fn);
+    }
+  }
+};
+
 static bool proveAdapter(const FunctionDecl &Function,
                          llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
   AdapterKind Kind = adapterKind(Function);
   if (Kind == AdapterKind::None || !Body || Function.isCXXInstanceMember() ||
       Function.isVariadic() || Function.isExternC() ||
-      Function.getTemplatedKind() != FunctionDecl::TK_NonTemplate)
+      (Kind != AdapterKind::DeallocEntry &&
+       Function.getTemplatedKind() != FunctionDecl::TK_NonTemplate))
     return false;
+  if (Kind == AdapterKind::ModuleState)
+    return proveModuleStateAdapter(Function, *Body, Operations).has_value();
+  if (Kind == AdapterKind::DeallocEntry)
+    return freeEntryCall(Function, *Body, Operations) != nullptr;
   if (Kind == AdapterKind::Allocate)
     return proveAllocationAdapter(Function, *Body, Operations);
   if (Kind == AdapterKind::Finalize)
@@ -1190,6 +1479,13 @@ void collectClosedReferenceOperations(
       Out.insert(Drop);
   }
   proveSequence(Function, Out);
+}
+
+void collectInvalidCPythonRegistrations(const ASTContext &Ctx,
+                                       llvm::SmallVectorImpl<const Decl *> &Out) {
+  CPythonRegistrationCheck Check(Ctx.getSourceManager());
+  Check.TraverseDecl(Ctx.getTranslationUnitDecl());
+  Check.check(Out);
 }
 
 } // namespace clang::safe_cxx::cpython

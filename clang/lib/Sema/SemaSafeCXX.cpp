@@ -3719,6 +3719,8 @@ public:
     return true;
   }
   bool VisitCXXStaticCastExpr(CXXStaticCastExpr *E) {
+    if (ClosedCPythonReferenceOperations.contains(E))
+      return true;
     switch (E->getCastKind()) {
     case CK_BaseToDerived:
     case CK_BaseToDerivedMemberPointer:
@@ -10887,6 +10889,14 @@ void clang::SafeCXXCheckEffectNotes(Sema &S) {
 // Checked once the whole file is read: a narrower redeclaration after the
 // definition misleads the callers after it.
 void clang::SafeCXXCheckContractRedecls(Sema &S) {
+  SmallVector<const Decl *, 8> Unregistered;
+  safe_cxx::cpython::collectInvalidCPythonRegistrations(S.Context, Unregistered);
+  llvm::SmallPtrSet<const Decl *, 8> Seen;
+  for (const Decl *D : Unregistered)
+    if (Seen.insert(D).second)
+      ban(S, Rule::NotOnLibraryList, D->getLocation(),
+          "a CPython ABI entry lacks a verified module layout or deallocation slot",
+          "use the matching registered state size or refer to the entry only as tp_dealloc");
   auto Names = [](auto Begin, auto End) {
     std::string Out;
     for (auto I = Begin; I != End; ++I)
