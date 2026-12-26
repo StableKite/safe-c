@@ -1282,6 +1282,7 @@ static std::optional<bool> matchModuleSlots(const InitListExpr &Table,
   return NumTokens == 1 && NumSizes == 1 && MatchingSize;
 }
 StringRef sdkRecordName(QualType Type, const SourceManager &SM) {
+  if (Type.isNull()) return {};
   const auto *Record = Type->getAsRecordDecl();
   if (!Record || !inCPythonHeaders(SM, Record->getLocation()))
     return {};
@@ -1322,6 +1323,8 @@ std::optional<GCParameters> gcParameters(const FunctionDecl &Fn) {
     return std::nullopt;
   const auto *Visit = Fn.getParamDecl(N - 2);
   const auto *Context = Fn.getParamDecl(N - 1);
+  if (!Visit->getTypeSourceInfo())
+    return std::nullopt;
   TypeLoc Written = Visit->getTypeSourceInfo()->getTypeLoc();
   auto Alias = Written.getAs<TypedefTypeLoc>();
   if (!Alias || Alias.getDecl()->getName() != "visitproc" ||
@@ -1567,7 +1570,7 @@ class CPythonTableInitializer {
     if (sdkRecordName(Type, SM) != Name)
       return false;
     const auto *Operand = sdkOpaqueOperand(E);
-    if (RequireAddress && !addressExpression(Operand))
+    if (RequireAddress && (!Operand || !addressExpression(Operand)))
       return false;
     References.insert(Ref);
     return true;
@@ -1902,8 +1905,9 @@ public:
     if (!E->isEqualityOp())
       return true;
     const auto *GetDef = directCall(E->getLHS());
-    if (GetDef && fromCPython(*GetDef, GetDef->getDirectCallee()->getASTContext(), "moduleobject.h") &&
-        GetDef->getDirectCallee()->getName() == "PyModule_GetDef")
+    const auto *Callee = GetDef ? GetDef->getDirectCallee() : nullptr;
+    if (Callee && fromCPython(*GetDef, Callee->getASTContext(), "moduleobject.h") &&
+        Callee->getName() == "PyModule_GetDef")
       acceptSDKTableArgument(E->getRHS(), "PyModuleDef");
     return true;
   }
