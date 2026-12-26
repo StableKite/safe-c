@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/CPythonReferences.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
@@ -3064,6 +3065,10 @@ containsSafeCXXBorrow(QualType T, unsigned Depth,
           containsSafeCXXBorrow(B.getType(), Depth + 1, Seen))
         return true;
   }
+  // A proved module-reference slot holds its own counted claim. Access to
+  // the slot still needs the module-state lifetime and ownership proof.
+  if (safe_cxx::cpython::hasProvenModuleReferenceOperations(*RD))
+    return false;
   // A plain library class (TrustedInterface) holds no borrows through
   // its fields: they are the library's business, as for an owner.
   if (N.empty() && !isSafeCXXOwnerClass(RD) && !isSafeCXXLibraryClass(RD) &&

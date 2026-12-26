@@ -899,6 +899,21 @@ const FieldDecl *referenceStorage(const CXXRecordDecl &Record) {
   return moduleReferenceField(Record);
 }
 
+bool hasProvenModuleReferenceOperations(const CXXRecordDecl &Record) {
+  const FieldDecl *Storage = moduleReferenceField(Record);
+  if (!Storage)
+    return false;
+  for (const CXXMethodDecl *Method : Record.getDefinition()->methods()) {
+    if (Method->isImplicit() || Method->isDeleted() ||
+        (isa<CXXConstructorDecl>(Method) && Method->isDefaulted()))
+      continue;
+    const Expr *Drop = nullptr;
+    if (!proveOwnerMethod(*Method, *Storage, Drop))
+      return false;
+  }
+  return true;
+}
+
 bool isProvenReferenceMember(const CXXMethodDecl &Method) {
   const CXXRecordDecl &Record = *Method.getParent();
   const FieldDecl *Storage = ownerField(Record);
