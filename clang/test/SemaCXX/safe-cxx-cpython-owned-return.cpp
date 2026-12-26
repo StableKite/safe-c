@@ -45,10 +45,10 @@ extern "C" OWNED_RETURN PyObject *borrowed_result(PyObject *, PyObject *Borrowed
   return Borrowed;
 }
 
-// CHECK: [[@LINE+1]]:{{[0-9]+}}: error: {{.*}}unproven CPython owned return
 extern "C" OWNED_RETURN PyObject *local_borrowed_result() {
   (void)PyThreadState_Get();
   Reference Owner(PyLong_FromLong(1024));
+  // CHECK: [[@LINE+1]]:{{[0-9]+}}: error: {{.*}}[SCX0215]
   return Owner.get();
 }
 
