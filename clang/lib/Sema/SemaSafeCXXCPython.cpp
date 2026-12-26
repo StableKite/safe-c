@@ -181,6 +181,17 @@ bool isReferenceOwner(QualType Type, const ASTContext &Ctx) {
                          Ctx.getPointerType(Release->getType()));
 }
 
+bool isSystemMember(const CXXMethodDecl *Method, const ASTContext &Ctx) {
+  if (!Method || Method->isInvalidDecl() ||
+      Method->getTemplateSpecializationKind() == TSK_ExplicitSpecialization)
+    return false;
+  const SourceManager &SM = Ctx.getSourceManager();
+  for (const FunctionDecl *Decl : Method->redecls())
+    if (!SM.isInSystemHeader(SM.getSpellingLoc(Decl->getLocation())))
+      return false;
+  return true;
+}
+
 using clang::safe_cxx::cpython::Error;
 using clang::safe_cxx::cpython::ReferenceState;
 
@@ -238,7 +249,8 @@ class ClosedSequence {
   releasingOwner(const CXXMemberCallExpr *Call) const {
     const CXXMethodDecl *Method = Call->getMethodDecl();
     const Expr *Receiver = Call->getImplicitObjectArgument();
-    if (!Method || !Method->getIdentifier() || Method->getName() != "release" ||
+    if (!isSystemMember(Method, Ctx) || !Method->getIdentifier() ||
+        Method->getName() != "release" ||
         Call->getNumArgs() != 0 || !Receiver ||
         !isReferenceOwner(Receiver->getType(), Ctx))
       return Slots.end();
@@ -251,7 +263,8 @@ class ClosedSequence {
   bool borrowOwner(const CXXMemberCallExpr *Get, unsigned Destination) {
     const CXXMethodDecl *Method = Get->getMethodDecl();
     const Expr *Receiver = Get->getImplicitObjectArgument();
-    if (!Method || !Method->getIdentifier() || Method->getName() != "get" ||
+    if (!isSystemMember(Method, Ctx) || !Method->getIdentifier() ||
+        Method->getName() != "get" ||
         Get->getNumArgs() != 0 || !Receiver ||
         !isReferenceOwner(Receiver->getType(), Ctx))
       return false;
@@ -325,6 +338,7 @@ class ClosedSequence {
       const auto *Init =
           dyn_cast<CXXConstructExpr>(Local->getInit()->IgnoreImplicit());
       if (!Init || Init->getNumArgs() != 1 ||
+          !isSystemMember(Init->getConstructor(), Ctx) ||
           Init->getConstructor()->isCopyOrMoveConstructor() ||
           !acquire(Index, Init->getArg(0)))
         return false;
@@ -351,7 +365,8 @@ class ClosedSequence {
   bool reset(const CXXMemberCallExpr *Call) {
     const CXXMethodDecl *Method = Call->getMethodDecl();
     const Expr *Receiver = Call->getImplicitObjectArgument();
-    if (!Method || !Method->getIdentifier() || Method->getName() != "reset" ||
+    if (!isSystemMember(Method, Ctx) || !Method->getIdentifier() ||
+        Method->getName() != "reset" ||
         Call->getNumArgs() != 1 || !Receiver ||
         !isReferenceOwner(Receiver->getType(), Ctx))
       return false;
