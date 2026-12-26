@@ -267,7 +267,7 @@ bool proveSlotBody(const FunctionDecl &Function, const Expr *Returned,
       !isCPythonPointer(Function.getParamDecl(0)->getType(), SM, "_typeobject"))
     return false;
   const auto *Cast = dyn_cast<CXXReinterpretCastExpr>(Returned->IgnoreParenImpCasts());
-  if (!Cast || !Cast->getTypeSourceInfo() || !Ctx.hasSameType(Cast->getType(), Function.getReturnType()))
+  if (!Cast || !Cast->getTypeInfoAsWritten() || !Ctx.hasSameType(Cast->getType(), Function.getReturnType()))
     return false;
   const auto *Call = directCall(Cast->getSubExpr());
   if (!Call || !fromCPython(*Call, Ctx, "object.h") ||
@@ -281,7 +281,7 @@ bool proveSlotBody(const FunctionDecl &Function, const Expr *Returned,
       !(inCPythonHeaders(SM, Id->getLocation(), "typeslots.h") ||
         inCPythonHeaders(SM, Id->getLocation(), "slots_generated.h")))
     return false;
-  TypeLoc Written = Cast->getTypeSourceInfo()->getTypeLoc();
+  TypeLoc Written = Cast->getTypeInfoAsWritten()->getTypeLoc();
   auto Alias = Written.getAs<TypedefTypeLoc>();
   const auto *Decl = Alias ? Alias.getTypedefNameDecl() : nullptr;
   StringRef Expected = slotTypeName(Id->getValue().getZExtValue());
