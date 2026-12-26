@@ -1474,30 +1474,56 @@ Namespaces:
             SafeCXXOwns: true
             Methods:
               - {Name: 'count', SafeCXXMember: allowed}
+              - {Name: 'zero', SafeCXXMember: allowed}
+              - {Name: 'min', SafeCXXMember: allowed}
+              - {Name: 'max', SafeCXXMember: allowed}
           - Name: time_point
             SafeCXXOwns: true
             Methods:
               - {Name: 'time_since_epoch', SafeCXXMember: allowed}
+              - {Name: 'min', SafeCXXMember: allowed}
+              - {Name: 'max', SafeCXXMember: allowed}
           - Name: steady_clock
             Methods:
               - {Name: 'now', SafeCXXMember: allowed}
           - Name: system_clock
             Methods:
               - {Name: 'now', SafeCXXMember: allowed}
+              - {Name: 'to_time_t', SafeCXXMember: allowed}
           - Name: year
             SafeCXXOwns: true
+            Methods:
+              - {Name: 'is_leap', SafeCXXMember: allowed}
+              - {Name: 'ok', SafeCXXMember: allowed}
+              - {Name: 'min', SafeCXXMember: allowed}
+              - {Name: 'max', SafeCXXMember: allowed}
           - Name: month
             SafeCXXOwns: true
+            Methods:
+              - {Name: 'ok', SafeCXXMember: allowed}
           - Name: day
             SafeCXXOwns: true
+            Methods:
+              - {Name: 'ok', SafeCXXMember: allowed}
           - Name: year_month
             SafeCXXOwns: true
+            Methods:
+              - {Name: 'year', SafeCXXMember: allowed}
+              - {Name: 'month', SafeCXXMember: allowed}
+              - {Name: 'ok', SafeCXXMember: allowed}
           - Name: year_month_day
             SafeCXXOwns: true
             Methods:
               - {Name: 'ok', SafeCXXMember: allowed}
+              - {Name: 'year', SafeCXXMember: allowed}
+              - {Name: 'month', SafeCXXMember: allowed}
+              - {Name: 'day', SafeCXXMember: allowed}
           - Name: month_day
             SafeCXXOwns: true
+            Methods:
+              - {Name: 'month', SafeCXXMember: allowed}
+              - {Name: 'day', SafeCXXMember: allowed}
+              - {Name: 'ok', SafeCXXMember: allowed}
       - Name: __function
         Tags:
           # std::function's storage.
