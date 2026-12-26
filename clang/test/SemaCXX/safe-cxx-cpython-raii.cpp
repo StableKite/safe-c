@@ -64,6 +64,17 @@ void checked_nonnull_retain(long value) {
   Reference second(Py_NewRef(first.get()));
 }
 
+void preserve_a_live_borrow(long value) {
+  (void)PyThreadState_Get();
+  Reference first(PyLong_FromLong(value));
+  PyObject *const borrowed = first.get();
+  if (borrowed == nullptr)
+    return;
+  Reference second(Py_NewRef(borrowed));
+  first.reset();
+  Reference third(Py_XNewRef(second.get()));
+}
+
 #ifdef INVALID
 // CHECK: [[@LINE+2]]:{{[0-9]+}}: error: {{.*}}PyThreadState_Get{{.*}}[SCX0028]
 void adopt_borrow() {
@@ -107,6 +118,23 @@ void unchecked_nonnull_retain() {
   (void)PyThreadState_Get();
   Reference first(PyLong_FromLong(1024));
   Reference second(Py_NewRef(first.get()));
+}
+
+// CHECK: [[@LINE+2]]:{{[0-9]+}}: error: {{.*}}PyThreadState_Get{{.*}}[SCX0028]
+void keep_a_borrow_after_reset() {
+  (void)PyThreadState_Get();
+  Reference first(PyLong_FromLong(1024));
+  PyObject *const borrowed = first.get();
+  first.reset(PyLong_FromLong(2048));
+  Reference second(Py_XNewRef(borrowed));
+}
+
+// CHECK: [[@LINE+2]]:{{[0-9]+}}: error: {{.*}}PyThreadState_Get{{.*}}[SCX0028]
+void consume_a_borrow_variable() {
+  (void)PyThreadState_Get();
+  Reference first(PyLong_FromLong(1024));
+  PyObject *const borrowed = first.get();
+  Py_DecRef(borrowed);
 }
 
 decltype(nullptr) call_with_side_effects();

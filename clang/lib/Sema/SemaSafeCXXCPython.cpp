@@ -18,6 +18,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Path.h"
+#include <optional>
 
 using namespace clang;
 
@@ -184,9 +185,11 @@ using clang::safe_cxx::cpython::Error;
 using clang::safe_cxx::cpython::ReferenceState;
 
 class ClosedSequence {
+  enum class SlotKind { Manual, Scoped, Borrow };
+
   struct Slot {
     unsigned Index;
-    bool Scoped;
+    SlotKind Kind;
   };
 
   ASTContext &Ctx;
@@ -216,13 +219,14 @@ class ClosedSequence {
         return false;
       break;
     case Operation::Retain:
-    case Operation::RetainNullable:
-      if (!recordBorrow(Call->getArg(0)) ||
-          State.retain(/*Borrow=*/0, Destination,
-                       /*NonNullRequired=*/Op == Operation::Retain) !=
-              Error::None)
+    case Operation::RetainNullable: {
+      auto Borrow = loanFor(Call->getArg(0));
+      if (!Borrow || State.retain(*Borrow, Destination,
+                                  /*NonNullRequired=*/Op == Operation::Retain) !=
+                         Error::None)
         return false;
       break;
+    }
     default:
       return false;
     }
@@ -239,28 +243,41 @@ class ClosedSequence {
         !isReferenceOwner(Receiver->getType(), Ctx))
       return Slots.end();
     auto Owner = Slots.find(directVariable(Receiver));
-    return Owner != Slots.end() && Owner->second.Scoped ? Owner : Slots.end();
+    return Owner != Slots.end() && Owner->second.Kind == SlotKind::Scoped
+               ? Owner
+               : Slots.end();
   }
 
-  bool recordBorrow(const Expr *Input) {
-    const auto *Get = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Input));
-    const Expr *Borrowed = Input;
-    if (Get) {
-      const CXXMethodDecl *Method = Get->getMethodDecl();
-      const Expr *Receiver = Get->getImplicitObjectArgument();
-      if (!Method || !Method->getIdentifier() || Method->getName() != "get" ||
-          Get->getNumArgs() != 0 || !Receiver ||
-          !isReferenceOwner(Receiver->getType(), Ctx))
-        return false;
-      Borrowed = Receiver;
-    }
-    auto Source = Slots.find(directVariable(Borrowed));
-    if (Source == Slots.end() || Source->second.Scoped != (Get != nullptr) ||
-        State.borrow(Source->second.Index, /*Borrow=*/0) != Error::None)
+  bool borrowOwner(const CXXMemberCallExpr *Get, unsigned Destination) {
+    const CXXMethodDecl *Method = Get->getMethodDecl();
+    const Expr *Receiver = Get->getImplicitObjectArgument();
+    if (!Method || !Method->getIdentifier() || Method->getName() != "get" ||
+        Get->getNumArgs() != 0 || !Receiver ||
+        !isReferenceOwner(Receiver->getType(), Ctx))
       return false;
-    if (Get)
-      Verified.push_back(Get);
+    auto Source = Slots.find(directVariable(Receiver));
+    if (Source == Slots.end() || Source->second.Kind != SlotKind::Scoped ||
+        State.borrow(Source->second.Index, Destination) != Error::None)
+      return false;
+    Verified.push_back(Get);
     return true;
+  }
+
+  std::optional<unsigned> loanFor(const Expr *Input) {
+    if (const auto *Get = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Input))) {
+      if (borrowOwner(Get, Incoming))
+        return Incoming;
+      return std::nullopt;
+    }
+    auto Source = Slots.find(directVariable(Input));
+    if (Source == Slots.end())
+      return std::nullopt;
+    if (Source->second.Kind == SlotKind::Borrow)
+      return Source->second.Index;
+    if (Source->second.Kind == SlotKind::Manual &&
+        State.borrow(Source->second.Index, Incoming) == Error::None)
+      return Incoming;
+    return std::nullopt;
   }
 
   bool nullGuard(const IfStmt *If) {
@@ -277,20 +294,18 @@ class ClosedSequence {
     if (!Return || Return->getRetValue())
       return false;
     for (const auto &Entry : Slots)
-      if (!Entry.second.Scoped && State.hasOutstandingClaim(Entry.second.Index))
+      if (Entry.second.Kind == SlotKind::Manual &&
+          State.hasOutstandingClaim(Entry.second.Index))
         return false;
     const auto *Compare =
         dyn_cast<BinaryOperator>(If->getCond()->IgnoreParenImpCasts());
     if (!Compare || Compare->getOpcode() != BO_EQ ||
         !isNullLiteral(Compare->getRHS()))
       return false;
-    const Expr *Borrow = Compare->getLHS();
-    if (!isa_and_nonnull<CXXMemberCallExpr>(directCall(Borrow)) ||
-        !recordBorrow(Borrow))
-      return false;
+    auto Borrow = loanFor(Compare->getLHS());
     // The true edge destroys the scoped owners; only the false (non-null)
     // edge reaches the next statement.
-    return State.assumeNonNull(/*Borrow=*/0) == Error::None;
+    return Borrow && State.assumeNonNull(*Borrow) == Error::None;
   }
 
   bool addLocal(const DeclStmt *Declaration) {
@@ -302,8 +317,9 @@ class ClosedSequence {
       return false;
     QualType Type = Local->getType();
     unsigned Index = Slots.size();
-    bool Scoped = isReferenceOwner(Type, Ctx);
-    if (Scoped) {
+    SlotKind Kind = SlotKind::Manual;
+    if (isReferenceOwner(Type, Ctx)) {
+      Kind = SlotKind::Scoped;
       if (!Local->getInit())
         return false;
       const auto *Init =
@@ -313,12 +329,23 @@ class ClosedSequence {
           !acquire(Index, Init->getArg(0)))
         return false;
       Verified.push_back(Init);
-    } else if (!Type.isConstQualified() ||
-               !isCPythonPointer(Type, Ctx.getSourceManager(), "_object") ||
-               !acquire(Index, Local->getInit())) {
-      return false;
+    } else {
+      if (!Type.isConstQualified() || !Local->getInit() ||
+          !isCPythonPointer(Type, Ctx.getSourceManager(), "_object"))
+        return false;
+      const auto *Member = dyn_cast_or_null<CXXMemberCallExpr>(
+          directCall(Local->getInit()));
+      if (Member && Member->getMethodDecl() &&
+          Member->getMethodDecl()->getIdentifier() &&
+          Member->getMethodDecl()->getName() == "get") {
+        if (!borrowOwner(Member, Index))
+          return false;
+        Kind = SlotKind::Borrow;
+      } else if (!acquire(Index, Local->getInit())) {
+        return false;
+      }
     }
-    return Slots.try_emplace(Local, Slot{Index, Scoped}).second;
+    return Slots.try_emplace(Local, Slot{Index, Kind}).second;
   }
 
   bool reset(const CXXMemberCallExpr *Call) {
@@ -329,7 +356,7 @@ class ClosedSequence {
         !isReferenceOwner(Receiver->getType(), Ctx))
       return false;
     auto Owner = Slots.find(directVariable(Receiver));
-    if (Owner == Slots.end() || !Owner->second.Scoped)
+    if (Owner == Slots.end() || Owner->second.Kind != SlotKind::Scoped)
       return false;
     const Expr *Value = Call->getArg(0);
     if (isa<CXXDefaultArgExpr>(Value) || isNullLiteral(Value)) {
@@ -354,7 +381,7 @@ class ClosedSequence {
       Verified.push_back(Release);
     } else {
       auto Owner = Slots.find(directVariable(Call->getArg(0)));
-      if (Owner == Slots.end() || Owner->second.Scoped ||
+      if (Owner == Slots.end() || Owner->second.Kind != SlotKind::Manual ||
           State.consume(Owner->second.Index) != Error::None)
         return false;
     }
@@ -364,7 +391,7 @@ class ClosedSequence {
 
 public:
   ClosedSequence(ASTContext &Ctx, unsigned Bound)
-      : Ctx(Ctx), Incoming(Bound), State(Bound + 1, 1) {}
+      : Ctx(Ctx), Incoming(Bound), State(Bound + 1, Bound + 1) {}
 
   void verify(const CompoundStmt &Body,
               llvm::SmallPtrSetImpl<const Expr *> &Out) {
@@ -397,7 +424,8 @@ public:
     // The local C++ owners have a fixed, stateless deleter that consumes the
     // remaining claims. A manual claim has no such scope-exit operation.
     for (const auto &Entry : Slots)
-      if (Entry.second.Scoped && State.clear(Entry.second.Index) != Error::None)
+      if (Entry.second.Kind == SlotKind::Scoped &&
+          State.clear(Entry.second.Index) != Error::None)
         return;
     if (!State.hasOutstandingClaims())
       Out.insert(Verified.begin(), Verified.end());
