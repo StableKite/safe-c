@@ -21,6 +21,7 @@
 
 #include "SafeCState.h"
 #include "SemaSafeCXX.h"
+#include "SemaSafeCXXCPython.h"
 #include "SemaSafeCBounds.h"
 #include "SemaSafeCAsm.h"
 #include "clang/AST/ASTContext.h"
@@ -5329,6 +5330,7 @@ public:
 
   const Expr *CurCall = nullptr;
   const FunctionDecl *Fn = nullptr;
+  llvm::SmallPtrSet<const CallExpr *, 8> ClosedCPythonReferenceCalls;
 
   // A container of views gains borrows only through its own variable (or a
   // temporary): the checker adds what goes in to that variable, and could
@@ -7379,7 +7381,8 @@ public:
     SmallVector<const Expr *, 4> Args(CE->arguments());
     CurCall = CE;
     checkTrustedTargets(CE, FD, Args);
-    checkArgs(FD, Args, Shift, CE->getBeginLoc());
+    if (!ClosedCPythonReferenceCalls.contains(CE))
+      checkArgs(FD, Args, Shift, CE->getBeginLoc());
     if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(CE))
       checkViewContainerObject(FD, MCE->getImplicitObjectArgument());
     CurCall = nullptr;
@@ -10179,6 +10182,9 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
            {nameOf(MD), nameOf(MD->getParent())});
   BanVisitor V(S);
   V.Fn = dyn_cast<FunctionDecl>(D);
+  if (V.Fn)
+    safe_cxx::cpython::collectClosedReferenceCalls(
+        *V.Fn, V.ClosedCPythonReferenceCalls);
   V.TraverseStmt(const_cast<Stmt *>(D->getBody()));
   if (const auto *C = dyn_cast_or_null<CoroutineBodyStmt>(D->getBody()))
     if (const auto *FD = dyn_cast<FunctionDecl>(D))

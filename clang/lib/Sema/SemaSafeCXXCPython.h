@@ -1,0 +1,168 @@
+//===--- SemaSafeCXXCPython.h - CPython reference claims ---------*- C++
+//-*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_CLANG_LIB_SEMA_SEMASAFECXXCPYTHON_H
+#define LLVM_CLANG_LIB_SEMA_SEMASAFECXXCPYTHON_H
+
+#include <cassert>
+#include <vector>
+
+namespace llvm {
+template <typename PtrType> class SmallPtrSetImpl;
+}
+
+namespace clang {
+class CallExpr;
+class FunctionDecl;
+} // namespace clang
+
+namespace clang::safe_cxx::cpython {
+
+void collectClosedReferenceCalls(const FunctionDecl &Function,
+                                 llvm::SmallPtrSetImpl<const CallExpr *> &Out);
+
+// Each slot tracks one reference claim, not one Python object. Retaining an
+// object creates an independent claim even if CPython returns the same
+// address. A nullable claim can be consumed by Py_DecRef (which accepts null).
+// It must be checked before being passed to Py_NewRef.
+enum class Claim { Empty, NonNull, Nullable, Conditional };
+enum class Error { None, Occupied, NoClaim, SameSlot, DeadBorrow, NullBorrow };
+
+class ReferenceState {
+  enum class LoanKind { Unbound, Valid, Invalid };
+
+  struct Loan {
+    LoanKind Kind = LoanKind::Unbound;
+    unsigned Owner = 0;
+  };
+
+  std::vector<Claim> Claims;
+  std::vector<Loan> Loans;
+
+  static bool holdsClaim(Claim C) {
+    return C == Claim::NonNull || C == Claim::Nullable;
+  }
+
+  void invalidate(unsigned Owner) {
+    for (Loan &L : Loans)
+      if (L.Kind == LoanKind::Valid && L.Owner == Owner)
+        L.Kind = LoanKind::Invalid;
+  }
+
+public:
+  ReferenceState(unsigned Owners, unsigned Borrows)
+      : Claims(Owners, Claim::Empty), Loans(Borrows) {}
+
+  Error acquire(unsigned Owner, bool MayBeNull) {
+    Claim &C = Claims.at(Owner);
+    if (C != Claim::Empty)
+      return Error::Occupied;
+    C = MayBeNull ? Claim::Nullable : Claim::NonNull;
+    return Error::None;
+  }
+
+  Error borrow(unsigned Owner, unsigned Borrow) {
+    if (!holdsClaim(Claims.at(Owner)))
+      return Error::NoClaim;
+    Loans.at(Borrow) = {LoanKind::Valid, Owner};
+    return Error::None;
+  }
+
+  Error useBorrow(unsigned Borrow, bool NonNullRequired) const {
+    const Loan &L = Loans.at(Borrow);
+    if (L.Kind != LoanKind::Valid || !holdsClaim(Claims.at(L.Owner)))
+      return Error::DeadBorrow;
+    if (NonNullRequired && Claims.at(L.Owner) != Claim::NonNull)
+      return Error::NullBorrow;
+    return Error::None;
+  }
+
+  Error retain(unsigned Borrow, unsigned Destination, bool NonNullRequired) {
+    if (Error E = useBorrow(Borrow, NonNullRequired); E != Error::None)
+      return E;
+    return acquire(Destination,
+                   Claims.at(Loans.at(Borrow).Owner) == Claim::Nullable);
+  }
+
+  Error consume(unsigned Owner) {
+    Claim &C = Claims.at(Owner);
+    if (!holdsClaim(C))
+      return Error::NoClaim;
+    invalidate(Owner);
+    C = Claim::Empty;
+    return Error::None;
+  }
+
+  // Replacement switches which claim is owned before the displaced claim
+  // is decremented. A decref may call Python and re-enter the binding.
+  Error transfer(unsigned Source, unsigned Destination, bool Replace) {
+    if (Source == Destination)
+      return Error::SameSlot;
+    Claim &From = Claims.at(Source);
+    if (!holdsClaim(From))
+      return Error::NoClaim;
+    Claim &To = Claims.at(Destination);
+    if (To != Claim::Empty && (!Replace || !holdsClaim(To)))
+      return Error::Occupied;
+    invalidate(Source);
+    invalidate(Destination);
+    To = From;
+    From = Claim::Empty;
+    return Error::None;
+  }
+
+  // A null check on a current borrow proves the current claim is non-null
+  // on the taken edge. It cannot revive a loan invalidated by a reset.
+  Error assumeNonNull(unsigned Borrow) {
+    if (Error E = useBorrow(Borrow, false); E != Error::None)
+      return E;
+    Claims.at(Loans.at(Borrow).Owner) = Claim::NonNull;
+    return Error::None;
+  }
+
+  bool hasOutstandingClaims() const {
+    for (Claim C : Claims)
+      if (C != Claim::Empty)
+        return true;
+    return false;
+  }
+
+  // Join paths conservatively. A conditionally acquired claim is unresolved
+  // until the surrounding control-flow proof establishes which path ran.
+  bool mergeFrom(const ReferenceState &Incoming) {
+    assert(Claims.size() == Incoming.Claims.size() &&
+           Loans.size() == Incoming.Loans.size());
+    bool Changed = false;
+    for (unsigned I = 0; I < Claims.size(); ++I) {
+      Claim &C = Claims[I];
+      Claim Other = Incoming.Claims[I];
+      if (C == Other)
+        continue;
+      Claim Joined = holdsClaim(C) && holdsClaim(Other) ? Claim::Nullable
+                                                        : Claim::Conditional;
+      Changed |= Joined != C;
+      C = Joined;
+    }
+    for (unsigned I = 0; I < Loans.size(); ++I) {
+      Loan &L = Loans[I];
+      const Loan &Other = Incoming.Loans[I];
+      if (L.Kind == LoanKind::Invalid ||
+          (L.Kind == Other.Kind &&
+           (L.Kind == LoanKind::Unbound || L.Owner == Other.Owner)))
+        continue;
+      L.Kind = LoanKind::Invalid;
+      Changed = true;
+    }
+    return Changed;
+  }
+};
+
+} // namespace clang::safe_cxx::cpython
+
+#endif
