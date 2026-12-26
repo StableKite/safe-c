@@ -10547,7 +10547,8 @@ void clang::SafeCXXCheckRecord(Sema &S, const CXXRecordDecl *RD) {
              {nameOf(F)});
     // A heap object is not zeroed, and inherited, defaulted and out-of-line
     // constructors leave fields unset: every scalar field says its value.
-    if (isIndeterminateByDefault(T) && !F->hasInClassInitializer())
+    if (isIndeterminateByDefault(T) && !F->hasInClassInitializer() &&
+        !safe_cxx::cpython::isModuleReferenceStorage(*F))
       refuse(S, F->getLocation(), Rule::FieldWithoutDefault,
              {nameOf(F), fieldWithDefault(S, F)});
     if (F->isMutable())

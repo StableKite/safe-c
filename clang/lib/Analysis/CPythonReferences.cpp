@@ -169,7 +169,7 @@ bool hasMarker(const Decl &D, StringRef Key) {
   return false;
 }
 
-enum class AdapterKind { None, CallOne, MethodNoArgs, TypeSlot, Allocate };
+enum class AdapterKind { None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
   if (hasMarker(Function, "safe_cxx.cpython.call_one"))
@@ -180,6 +180,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::TypeSlot;
   if (hasMarker(Function, "safe_cxx.cpython.allocate"))
     return AdapterKind::Allocate;
+  if (hasMarker(Function, "safe_cxx.cpython.free_instance"))
+    return AdapterKind::Finalize;
   return AdapterKind::None;
 }
 
@@ -462,6 +464,52 @@ bool proveOwnerMethod(const CXXMethodDecl &Method, const FieldDecl &Storage,
     return false;
   Drop = Call;
   return true;
+}
+
+const FieldDecl *moduleReferenceField(const CXXRecordDecl &Record) {
+  const CXXRecordDecl *Definition = Record.getDefinition();
+  if (!Definition || !hasMarker(*Definition, "safe_cxx.cpython.module_reference") ||
+      !Definition->hasAttr<FinalAttr>() || Definition->isUnion() ||
+      Definition->getNumBases() || Definition->isDependentType() ||
+      Definition->friend_begin() != Definition->friend_end() ||
+      !Definition->hasTrivialDefaultConstructor() || !Definition->hasTrivialDestructor() ||
+      Definition->hasSimpleCopyConstructor() || Definition->hasSimpleMoveConstructor() ||
+      Definition->hasSimpleCopyAssignment() || Definition->hasSimpleMoveAssignment())
+    return nullptr;
+  auto Field = Definition->field_begin();
+  const auto *Storage = Field == Definition->field_end() ? nullptr : *Field;
+  if (!Storage || ++Field != Definition->field_end() ||
+      Storage->getAccess() != AS_private || Storage->isMutable() ||
+      Storage->getType().hasQualifiers() || Storage->hasInClassInitializer() ||
+      !isCPythonPointer(Storage->getType(), Record.getASTContext().getSourceManager(), "_object"))
+    return nullptr;
+  bool HasGetter = false;
+  bool HasReset = false;
+  bool HasZeroInitializer = false;
+  for (const Decl *D : Definition->decls()) {
+    if (D == Storage || D->isImplicit() || isa<AccessSpecDecl>(D))
+      continue;
+    const auto *Method = dyn_cast<CXXMethodDecl>(D);
+    if (!Method)
+      return nullptr;
+    if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(Method);
+        Ctor && Ctor->isDefaulted() && Ctor->getNumParams() == 0) {
+      if (HasZeroInitializer)
+        return nullptr;
+      HasZeroInitializer = true;
+      continue;
+    }
+    auto Kind = ownerMethod(*Method, Storage->getType());
+    if (Kind == OwnerMethod::Deleted)
+      continue;
+    if (Kind == OwnerMethod::Get && !HasGetter)
+      HasGetter = true;
+    else if (Kind == OwnerMethod::Reset && !HasReset)
+      HasReset = true;
+    else
+      return nullptr;
+  }
+  return HasZeroInitializer && HasGetter && HasReset ? Storage : nullptr;
 }
 
 bool isProvenOwner(const CXXRecordDecl &Record) {
@@ -834,17 +882,29 @@ namespace clang::safe_cxx::cpython {
 
 bool declaresReferenceOwner(const CXXRecordDecl &Record) {
   const CXXRecordDecl *Definition = Record.getDefinition();
-  return hasMarker(Definition ? *Definition : Record, "safe_cxx.cpython.reference");
+  const Decl &D = Definition ? *Definition : Record;
+  return hasMarker(D, "safe_cxx.cpython.reference") ||
+         hasMarker(D, "safe_cxx.cpython.module_reference");
+}
+
+bool isModuleReferenceStorage(const FieldDecl &Field) {
+  const auto *Parent = dyn_cast<CXXRecordDecl>(Field.getParent());
+  return Parent && moduleReferenceField(*Parent) == &Field;
 }
 
 const FieldDecl *referenceStorage(const CXXRecordDecl &Record) {
   // The field's definition is visited before delayed initializers are parsed.
   // Method and call proofs still require the actual null initializer.
-  return ownerField(Record, /*VerifyInitializer=*/false);
+  if (const FieldDecl *Slot = ownerField(Record, /*VerifyInitializer=*/false))
+    return Slot;
+  return moduleReferenceField(Record);
 }
 
 bool isProvenReferenceMember(const CXXMethodDecl &Method) {
-  const FieldDecl *Storage = ownerField(*Method.getParent());
+  const CXXRecordDecl &Record = *Method.getParent();
+  const FieldDecl *Storage = ownerField(Record);
+  if (!Storage)
+    Storage = moduleReferenceField(Record);
   const Expr *Drop = nullptr;
   return Storage && proveOwnerMethod(Method, *Storage, Drop);
 }
@@ -933,6 +993,73 @@ static bool proveAllocationAdapter(const FunctionDecl &Function, const CompoundS
   return true;
 }
 
+static bool isTerminatingCall(const CallExpr *Call, const ASTContext &Ctx) {
+  const FunctionDecl *FD = Call ? Call->getDirectCallee() : nullptr;
+  if (!FD || Call->getNumArgs() || !FD->getIdentifier() ||
+      FD->getName() != "terminate" || !FD->isInStdNamespace() ||
+      !FD->isNoReturn())
+    return false;
+  for (const auto *Decl : FD->redecls())
+    if (!Ctx.getSourceManager().isInSystemHeader(Decl->getLocation()))
+      return false;
+  return true;
+}
+
+static bool proveFinalizationAdapter(const FunctionDecl &Function,
+                                     const CompoundStmt &Body,
+                                     llvm::SmallPtrSetImpl<const Expr *> &Out) {
+  const ASTContext &Ctx = Function.getASTContext();
+  if (Body.size() != 3 || Function.getNumParams() != 1 ||
+      !isCPythonPointer(Function.getParamDecl(0)->getType(), Ctx.getSourceManager(), "_object") ||
+      !Function.getReturnType()->isVoidType())
+    return false;
+  auto Items = Body.body_begin();
+  const auto *Decl = dyn_cast<DeclStmt>(Items[0]);
+  const auto *Slot = Decl && Decl->isSingleDecl() ? dyn_cast<VarDecl>(Decl->getSingleDecl()) : nullptr;
+  if (!Slot || Slot->hasAttrs() || !Slot->getType().isConstQualified() ||
+      Slot->getType().isVolatileQualified() || Slot->getStorageDuration() != SD_Automatic)
+    return false;
+  const CallExpr *Lookup = directCall(Slot->getInit());
+  if (!Lookup || Lookup->getNumArgs() != 1)
+    return false;
+  const FunctionDecl *Getter = Lookup->getDirectCallee();
+  const CallExpr *DynamicType = directCall(Lookup->getArg(0));
+  const ParmVarDecl *Input = Function.getParamDecl(0);
+  if (!Getter || adapterKind(*Getter) != AdapterKind::TypeSlot ||
+      !DynamicType || !fromCPython(*DynamicType, Ctx, "object.h") ||
+      DynamicType->getDirectCallee()->getName() != "Py_TYPE" || DynamicType->getNumArgs() != 1 ||
+      directVariable(DynamicType->getArg(0)) != Input ||
+      !isCPythonPointer(DynamicType->getType(), Ctx.getSourceManager(), "_typeobject"))
+    return false;
+  const auto *GetterBody = dyn_cast_or_null<CompoundStmt>(Getter->getBody());
+  if (!GetterBody || GetterBody->size() != 1)
+    return false;
+  const Expr *GetterResult = returnedValue(*GetterBody->body_begin());
+  llvm::SmallPtrSet<const Expr *, 4> Verified;
+  if (!GetterResult || !proveSlotBody(*Getter, GetterResult, Verified, "freefunc"))
+    return false;
+  const auto *Guard = dyn_cast<IfStmt>(Items[1]);
+  if (!Guard || Guard->getInit() || Guard->getConditionVariable() || Guard->getElse() ||
+      Guard->isConstexpr() || Guard->isConsteval())
+    return false;
+  const auto *Test = dyn_cast<UnaryOperator>(Guard->getCond()->IgnoreParenImpCasts());
+  if (!Test || Test->getOpcode() != UO_LNot || directVariable(Test->getSubExpr()) != Slot ||
+      !isTerminatingCall(directCall(Guard->getThen()), Ctx))
+    return false;
+  const CallExpr *Free = directCall(Items[2]);
+  if (!Free || Free->getDirectCallee() || Free->getNumArgs() != 1 ||
+      directVariable(Free->getCallee()) != Slot || directVariable(Free->getArg(0)) != Input)
+    return false;
+  // The slot belongs to the allocation's actual type, and the same instance
+  // is passed once, after proving the slot non-null. No statement can use
+  // the destroyed allocation after the call. Call sites still need to supply
+  // a finalization claim rather than a live borrowed or strong PyObject.
+  Out.insert(DynamicType);
+  Out.insert(Lookup);
+  Out.insert(Free);
+  return true;
+}
+
 static bool proveAdapter(const FunctionDecl &Function,
                          llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
@@ -943,6 +1070,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return false;
   if (Kind == AdapterKind::Allocate)
     return proveAllocationAdapter(Function, *Body, Operations);
+  if (Kind == AdapterKind::Finalize)
+    return proveFinalizationAdapter(Function, *Body, Operations);
   if (Body->size() != 1)
     return false;
   const Expr *Result = returnedValue(*Body->body_begin());
@@ -1038,6 +1167,8 @@ void collectClosedReferenceOperations(
   }
   if (const auto *Method = dyn_cast<CXXMethodDecl>(&Function)) {
     const FieldDecl *Storage = ownerField(*Method->getParent());
+    if (!Storage)
+      Storage = moduleReferenceField(*Method->getParent());
     const Expr *Drop = nullptr;
     if (Storage && proveOwnerMethod(*Method, *Storage, Drop) && Drop)
       Out.insert(Drop);

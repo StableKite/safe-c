@@ -30,6 +30,7 @@ namespace clang::safe_cxx::cpython {
 // Only the specific pointer field with a checked owner declaration is storage.
 const FieldDecl *referenceStorage(const CXXRecordDecl &Record);
 bool declaresReferenceOwner(const CXXRecordDecl &Record);
+bool isModuleReferenceStorage(const FieldDecl &Field);
 bool isProvenReferenceMember(const CXXMethodDecl &Method);
 bool declaresOwnedReturn(const FunctionDecl &Function);
 bool declaresCPythonAdapter(const FunctionDecl &Function);
