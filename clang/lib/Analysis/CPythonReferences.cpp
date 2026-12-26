@@ -1398,6 +1398,14 @@ bool hasProvenCPythonAdapter(const FunctionDecl &Function) {
   return proveAdapter(Function, Operations);
 }
 
+bool returnsBorrowedModuleState(const FunctionDecl &Function) {
+  // A state lookup acquires no reference claim. Its lifetimebound parameter
+  // is still processed by the ordinary argument and lifetime checks, and
+  // the complete translation unit must prove the corresponding state slot.
+  return adapterKind(Function) == AdapterKind::ModuleState &&
+         hasProvenCPythonAdapter(Function);
+}
+
 static bool isSupportedEntry(const FunctionDecl &Function) {
   const SourceManager &SM = Function.getASTContext().getSourceManager();
   if (!Function.isExternC() || Function.isVariadic() ||

@@ -7398,7 +7398,8 @@ public:
       const auto *Method = dyn_cast<CXXMethodDecl>(FD);
       if ((Method && safe_cxx::cpython::declaresReferenceOwner(*Method->getParent())) ||
           safe_cxx::cpython::declaresOwnedReturn(*FD) ||
-          safe_cxx::cpython::declaresCPythonAdapter(*FD))
+          (safe_cxx::cpython::declaresCPythonAdapter(*FD) &&
+           !safe_cxx::cpython::returnsBorrowedModuleState(*FD)))
         ban(S, Rule::NotOnLibraryList, CE->getBeginLoc(),
             "a CPython reference call without a proven ownership transition",
             "bind the claim in a checked sequence or transfer it at the CPython ABI");

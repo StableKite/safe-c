@@ -41,6 +41,7 @@ bool declaresCPythonAdapter(const FunctionDecl &Function);
 void collectInvalidCPythonRegistrations(const ASTContext &Ctx,
                                        llvm::SmallVectorImpl<const Decl *> &Out);
 bool hasProvenCPythonAdapter(const FunctionDecl &Function);
+bool returnsBorrowedModuleState(const FunctionDecl &Function);
 bool hasProvenOwnedReturn(const FunctionDecl &Function);
 // The result's lifetime does not depend on argument or receiver storage.
 // This trait alone does not grant permission to adopt, drop or transfer it.
