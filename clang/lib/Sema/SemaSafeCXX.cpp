@@ -4308,6 +4308,12 @@ public:
         refuseOverrides(L);
     }
   }
+  bool TraverseVarDecl(VarDecl *D) {
+    if (safe_cxx::cpython::hasProvenCPythonStaticInitializer(*D))
+      return WalkUpFromVarDecl(D);
+    return RecursiveASTVisitor<BanVisitor>::TraverseVarDecl(D);
+  }
+
   bool VisitInitListExpr(InitListExpr *E) {
     if (InitListExpr *Sem = E->isSemanticForm() ? E : E->getSemanticForm();
         Sem && !Sem->isSyntacticForm())
@@ -4691,7 +4697,8 @@ public:
         ban(S, Rule::ReadBeforeSet, VD->getLocation(), "a variable named in its own initializer",
             "it is read before it is built");
     }
-    if (isa<ParmVarDecl>(VD) || !VD->isLocalVarDecl() || VD->isImplicit())
+    if (isa<ParmVarDecl>(VD) || !VD->isLocalVarDecl() || VD->isImplicit() ||
+        safe_cxx::cpython::hasProvenCPythonStaticInitializer(*VD))
       return true;
     if (const auto *DD = dyn_cast<DecompositionDecl>(VD);
         DD && (lifetimes::isSafeCXXViewClass(
@@ -10653,6 +10660,10 @@ void clang::SafeCXXCheckDefaulted(Sema &S, const FunctionDecl *FD,
 }
 
 void clang::SafeCXXCheckVar(Sema &S, const VarDecl *VD) {
+  // Validate these declarations and every mutable address use together once
+  // the complete SDK registration graph is available.
+  if (VD->hasGlobalStorage() && safe_cxx::cpython::declaresCPythonStaticRegistration(*VD))
+    return;
   if (!VD->isLocalVarDeclOrParm())
     banPosingAsLibrary(S, VD);
   // A static member of an __unsafe class: only its __unsafe members name it
@@ -10899,10 +10910,16 @@ void clang::SafeCXXCheckContractRedecls(Sema &S) {
   safe_cxx::cpython::collectInvalidCPythonRegistrations(S.Context, Unregistered);
   llvm::SmallPtrSet<const Decl *, 8> Seen;
   for (const Decl *D : Unregistered)
-    if (Seen.insert(D).second)
-      ban(S, Rule::NotOnLibraryList, D->getLocation(),
-          "a CPython ABI entry lacks a verified module layout, deallocation slot or traversal slot",
-          "register the matching layout or use the callback in its matching slot");
+    if (Seen.insert(D).second) {
+      if (isa<VarDecl>(D))
+        ban(S, Rule::NotOnLibraryList, D->getLocation(),
+            "a CPython static table has an unproven initializer or escapes its registration",
+            "use an exact SDK table and pass it only into its CPython registration");
+      else
+        ban(S, Rule::NotOnLibraryList, D->getLocation(),
+            "a CPython ABI entry lacks a verified module layout, deallocation slot or traversal slot",
+            "register the matching layout or use the callback in its matching slot");
+    }
   auto Names = [](auto Begin, auto End) {
     std::string Out;
     for (auto I = Begin; I != End; ++I)
@@ -11088,6 +11105,8 @@ void clang::SafeCXXCheckErasedStores(Sema &S) {
 }
 
 void clang::SafeCXXCheckStaticTable(Sema &S, const VarDecl *VD) {
+  if (safe_cxx::cpython::hasProvenCPythonStaticInitializer(*VD))
+    return;
   if (!VD->hasGlobalStorage() || isa<ParmVarDecl>(VD) || !VD->getInit() ||
       isTrusted(S, VD->getLocation()) || isSuppressed(VD))
     return;
@@ -11118,6 +11137,8 @@ void clang::SafeCXXCheckStaticTable(Sema &S, const VarDecl *VD) {
 }
 
 void clang::SafeCXXCheckGlobalInit(Sema &S, const VarDecl *VD) {
+  if (safe_cxx::cpython::hasProvenCPythonStaticInitializer(*VD))
+    return;
   // A global built at run time can read another global before it is built
   // (or after it is destroyed), in an order nobody checks. Runs once clang has
   // decided whether the initializer is constant.

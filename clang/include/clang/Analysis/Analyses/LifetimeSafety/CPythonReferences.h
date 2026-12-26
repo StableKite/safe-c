@@ -26,6 +26,7 @@ class FieldDecl;
 class FunctionDecl;
 class Decl;
 class ASTContext;
+class VarDecl;
 } // namespace clang
 
 namespace clang::safe_cxx::cpython {
@@ -42,6 +43,8 @@ void collectInvalidCPythonRegistrations(const ASTContext &Ctx,
                                        llvm::SmallVectorImpl<const Decl *> &Out);
 bool hasProvenCPythonAdapter(const FunctionDecl &Function);
 bool returnsBorrowedModuleState(const FunctionDecl &Function);
+bool declaresCPythonStaticRegistration(const VarDecl &Var);
+bool hasProvenCPythonStaticInitializer(const VarDecl &Var);
 bool declaresCPythonGCTraversal(const FunctionDecl &Function);
 bool hasProvenCPythonGCTraversal(const FunctionDecl &Function);
 bool hasProvenOwnedReturn(const FunctionDecl &Function);

@@ -18,6 +18,7 @@
 #include "clang/AST/TypeLoc.h"
 #include "clang/Basic/SourceManager.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Path.h"
@@ -1449,6 +1450,296 @@ bool collectGCOperations(const FunctionDecl &Fn,
   return true;
 }
 
+const Expr *sdkOpaqueOperand(const Expr *E) {
+  E = E ? E->IgnoreParenImpCasts() : nullptr;
+  for (; const auto *Cast = dyn_cast_or_null<ExplicitCastExpr>(E);) {
+    if (Cast->getCastKind() != CK_BitCast && Cast->getCastKind() != CK_NoOp)
+      return nullptr;
+    E = Cast->getSubExpr()->IgnoreParenImpCasts();
+  }
+  return E;
+}
+
+const FunctionProtoType *pointedPrototype(QualType Type) {
+  const auto *Pointer = Type->getAs<PointerType>();
+  return Pointer ? Pointer->getPointeeType()->getAs<FunctionProtoType>() : nullptr;
+}
+
+const FunctionProtoType *sdkPrototype(ASTContext &Ctx, StringRef Name) {
+  auto Lookup = Ctx.getTranslationUnitDecl()->lookup(DeclarationName(&Ctx.Idents.get(Name)));
+  for (const NamedDecl *Candidate : Lookup) {
+    const auto *Alias = dyn_cast<TypedefNameDecl>(Candidate);
+    if (Alias && inCPythonHeaders(Ctx.getSourceManager(), Alias->getLocation()))
+      return pointedPrototype(Alias->getUnderlyingType());
+  }
+  return nullptr;
+}
+
+const FunctionProtoType *tableCallbackPrototype(const Expr *E) {
+  E = sdkOpaqueOperand(E);
+  if (!E)
+    return nullptr;
+  if (const auto *Address = addressExpression(E))
+    E = Address->getSubExpr()->IgnoreParenImpCasts();
+  if (const auto *Ref = dyn_cast<DeclRefExpr>(E))
+    if (const auto *Function = dyn_cast<FunctionDecl>(Ref->getDecl()))
+      return Function->getType()->getAs<FunctionProtoType>();
+
+  // Only the builtin conversion of a captureless lambda can create a
+  // function pointer while evaluating a table initializer.
+  const auto *Plus = dyn_cast<UnaryOperator>(E);
+  if (!Plus || Plus->getOpcode() != UO_Plus)
+    return nullptr;
+  const auto *Call = dyn_cast<CXXMemberCallExpr>(Plus->getSubExpr()->IgnoreParenImpCasts());
+  const auto *Conversion = Call ? dyn_cast_or_null<CXXConversionDecl>(Call->getDirectCallee()) : nullptr;
+  const CXXRecordDecl *Closure = Conversion ? Conversion->getParent() : nullptr;
+  if (!Closure || !Conversion->isImplicit() || !Closure->isLambda() ||
+      Closure->capture_size() || Closure->getLambdaCaptureDefault() != LCD_None)
+    return nullptr;
+  return pointedPrototype(E->getType());
+}
+
+bool tableCallback(const Expr *E, ASTContext &Ctx, StringRef Prototype) {
+  const auto *Actual = tableCallbackPrototype(E);
+  const auto *Expected = sdkPrototype(Ctx, Prototype);
+  if (!Actual || !Expected || Actual->isVariadic() ||
+      Actual->getNumParams() != Expected->getNumParams() ||
+      Actual->getCallConv() != Expected->getCallConv() ||
+      !Ctx.hasSameType(Actual->getReturnType(), Expected->getReturnType()))
+    return false;
+  for (unsigned I = 0; I < Actual->getNumParams(); ++I)
+    if (!Ctx.hasSameUnqualifiedType(Actual->getParamType(I), Expected->getParamType(I)))
+      return false;
+  return true;
+}
+
+bool literalTableString(const Expr *E) {
+  if (!E) return false;
+  E = E->IgnoreParenImpCasts();
+  if (const auto *Cast = dyn_cast<CXXConstCastExpr>(E))
+    E = Cast->getSubExpr()->IgnoreParenImpCasts();
+  const auto *String = dyn_cast<StringLiteral>(E);
+  return String && String->isOrdinary();
+}
+
+std::optional<unsigned> tableInteger(const Expr *E, const ASTContext &Ctx) {
+  Expr::EvalResult Result;
+  if (!E->EvaluateAsInt(Result, Ctx) || Result.Val.getInt().isNegative() ||
+      Result.Val.getInt().getActiveBits() > 16)
+    return std::nullopt;
+  return Result.Val.getInt().getZExtValue();
+}
+
+bool sdkDefinitionConstant(const Expr *E, const SourceManager &SM) {
+  const auto *Cast = dyn_cast<CStyleCastExpr>(E->IgnoreParenImpCasts());
+  return Cast && inCPythonHeaders(SM, Cast->getBeginLoc(), "moduleobject.h") &&
+         (isInteger(Cast->getSubExpr(), 0) || isInteger(Cast->getSubExpr(), 1) ||
+          isInteger(Cast->getSubExpr(), 2));
+}
+
+class CPythonTableInitializer {
+  ASTContext &Ctx;
+  const SourceManager &SM;
+  llvm::SmallPtrSetImpl<const DeclRefExpr *> &References;
+
+  static bool textOrNull(const Expr *E) {
+    return literalTableString(E) || isNullLiteral(E);
+  }
+
+  bool table(const Expr *E, StringRef Name, bool RequireAddress = false) {
+    const auto *Ref = sdkSlotReference(E);
+    const auto *Var = Ref ? dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
+    if (!Var || !Var->hasGlobalStorage() || Var->getTLSKind() != VarDecl::TLS_None ||
+        !hasMarker(*Var, "safe_cxx.cpython.static_table"))
+      return false;
+    QualType Type = Var->getType();
+    if (const auto *Array = Ctx.getAsArrayType(Type))
+      Type = Array->getElementType();
+    if (sdkRecordName(Type, SM) != Name)
+      return false;
+    const auto *Operand = sdkOpaqueOperand(E);
+    if (RequireAddress && !addressExpression(Operand))
+      return false;
+    References.insert(Ref);
+    return true;
+  }
+
+  bool staticIdentity(const Expr *E) {
+    const auto *Operand = sdkOpaqueOperand(E);
+    const auto *Address = Operand ? addressExpression(Operand) : nullptr;
+    const auto *Var = Address ? directVariable(Address->getSubExpr()) : nullptr;
+    return Var && Var->isConstexpr() && Var->hasGlobalStorage() &&
+           Var->getTLSKind() == VarDecl::TLS_None &&
+           Ctx.hasSameUnqualifiedType(Var->getType(), Ctx.CharTy);
+  }
+
+  bool moduleDef(const InitListExpr &E) {
+    if (E.getNumInits() != 9)
+      return false;
+    const auto *Base = E.getInit(0)->IgnoreParenImpCasts();
+    return inCPythonHeaders(SM, Base->getBeginLoc(), "moduleobject.h") &&
+           literalTableString(E.getInit(1)) && textOrNull(E.getInit(2)) &&
+           E.getInit(3)->isCXX11ConstantExpr(Ctx) &&
+           (isNullLiteral(E.getInit(4)) || table(E.getInit(4), "PyMethodDef")) &&
+           (isNullLiteral(E.getInit(5)) || table(E.getInit(5), "PyModuleDef_Slot")) &&
+           (isNullLiteral(E.getInit(6)) || tableCallback(E.getInit(6), Ctx, "traverseproc")) &&
+           (isNullLiteral(E.getInit(7)) || tableCallback(E.getInit(7), Ctx, "inquiry")) &&
+           (isNullLiteral(E.getInit(8)) || tableCallback(E.getInit(8), Ctx, "freefunc"));
+  }
+
+  bool method(const InitListExpr &E) {
+    if (E.getNumInits() != 4 || !literalTableString(E.getInit(0)) || !textOrNull(E.getInit(3)))
+      return false;
+    const auto Flags = tableInteger(E.getInit(2), Ctx);
+    if (!Flags || (*Flags & ~0x2ffu) || (*Flags & 0x30u) == 0x30u)
+      return false;
+    switch (*Flags & ~0x70u) {
+    case 1:
+    case 4:
+    case 8: return tableCallback(E.getInit(1), Ctx, "PyCFunction");
+    case 3: return tableCallback(E.getInit(1), Ctx, "PyCFunctionWithKeywords");
+    case 0x80: return tableCallback(E.getInit(1), Ctx, "PyCFunctionFast") ||
+                      tableCallback(E.getInit(1), Ctx, "_PyCFunctionFast");
+    case 0x82: return tableCallback(E.getInit(1), Ctx, "PyCFunctionFastWithKeywords") ||
+                      tableCallback(E.getInit(1), Ctx, "_PyCFunctionFastWithKeywords");
+    case 0x282: return tableCallback(E.getInit(1), Ctx, "PyCMethod");
+    default: return false;
+    }
+  }
+
+  bool getset(const InitListExpr &E) {
+    return E.getNumInits() == 5 && literalTableString(E.getInit(0)) &&
+           (isNullLiteral(E.getInit(1)) || tableCallback(E.getInit(1), Ctx, "getter")) &&
+           (isNullLiteral(E.getInit(2)) || tableCallback(E.getInit(2), Ctx, "setter")) &&
+           !(isNullLiteral(E.getInit(1)) && isNullLiteral(E.getInit(2))) &&
+           textOrNull(E.getInit(3)) && isNullLiteral(E.getInit(4));
+  }
+
+  bool legacyTypeSlot(unsigned ID, const Expr *E) {
+    switch (ID) {
+    case 1: return tableCallback(E, Ctx, "getbufferproc");
+    case 2: return tableCallback(E, Ctx, "releasebufferproc");
+    case 47: return tableCallback(E, Ctx, "allocfunc");
+    case 50: return tableCallback(E, Ctx, "inquiry");
+    case 52: return tableCallback(E, Ctx, "destructor");
+    case 54: return tableCallback(E, Ctx, "descrgetfunc");
+    case 55: return tableCallback(E, Ctx, "descrsetfunc");
+    case 56: return literalTableString(sdkOpaqueOperand(E));
+    case 58: return tableCallback(E, Ctx, "getattrofunc");
+    case 60: return tableCallback(E, Ctx, "initproc");
+    case 64: return table(E, "PyMethodDef");
+    case 65: return tableCallback(E, Ctx, "newfunc");
+    case 69: return tableCallback(E, Ctx, "setattrofunc");
+    case 71: return tableCallback(E, Ctx, "traverseproc");
+    case 73: return table(E, "PyGetSetDef");
+    case 74: return tableCallback(E, Ctx, "freefunc");
+    case 83: return staticIdentity(E);
+    default: return false;
+    }
+  }
+
+  bool stableModuleSlot(unsigned ID, const InitListExpr &E) {
+    if (E.getNumInits() != 4)
+      return false;
+    const auto Flags = tableInteger(E.getInit(1), Ctx);
+    if (!Flags || !isInteger(E.getInit(2)->IgnoreParenImpCasts(), 0)) {
+      // The SDK reserves this field in an anonymous union.
+      const auto *Zero = dyn_cast<InitListExpr>(E.getInit(2)->IgnoreParenImpCasts());
+      if (!Flags || !Zero || (Zero->getNumInits() && !isInteger(Zero->getInit(0), 0)))
+        return false;
+    }
+    const auto *Union = dyn_cast<InitListExpr>(E.getInit(3)->IgnoreParenImpCasts());
+    const FieldDecl *Field = Union ? Union->getInitializedFieldInUnion() : nullptr;
+    if (!Field || Union->getNumInits() != 1)
+      return false;
+    const Expr *Value = Union->getInit(0);
+    const StringRef Lane = Field->getName();
+    switch (ID) {
+    case 85: return *Flags == 0 && Lane == "sl_func" && tableCallback(Value, Ctx, "inquiry");
+    case 86:
+    case 87: return *Flags == 4 && Lane == "sl_ptr" && sdkDefinitionConstant(Value, SM);
+    case 100:
+    case 101: return *Flags == 6 && Lane == "sl_ptr" && literalTableString(sdkOpaqueOperand(Value));
+    case 102: return *Flags == 0 && Lane == "sl_size" && Value->isCXX11ConstantExpr(Ctx);
+    case 103: return *Flags == 6 && Lane == "sl_ptr" && table(Value, "PyMethodDef");
+    case 104: return *Flags == 0 && Lane == "sl_func" && tableCallback(Value, Ctx, "traverseproc");
+    case 105: return *Flags == 0 && Lane == "sl_func" && tableCallback(Value, Ctx, "inquiry");
+    case 106: return *Flags == 0 && Lane == "sl_func" && tableCallback(Value, Ctx, "freefunc");
+    case 109: return *Flags == 6 && Lane == "sl_ptr" && table(Value, "PyABIInfo", true);
+    case 110: return *Flags == 6 && Lane == "sl_ptr" && staticIdentity(Value);
+    default: return false;
+    }
+  }
+
+  bool row(const InitListExpr &E, StringRef Kind, unsigned ID) {
+    if (Kind == "PyMethodDef") return method(E);
+    if (Kind == "PyGetSetDef") return getset(E);
+    if (!inCPythonHeaders(SM, E.getInit(0)->getExprLoc()))
+      return false;
+    if (Kind == "PySlot") return stableModuleSlot(ID, E);
+    if (E.getNumInits() != 2)
+      return false;
+    if (Kind == "PyType_Slot") return legacyTypeSlot(ID, E.getInit(1));
+    if (Kind == "PyModuleDef_Slot")
+      return ID == 2 ? tableCallback(E.getInit(1), Ctx, "inquiry")
+                     : (ID == 3 || ID == 4) && sdkDefinitionConstant(E.getInit(1), SM);
+    return false;
+  }
+
+  bool zero(const Expr *E) const {
+    if (isNullLiteral(E) || isInteger(E, 0) || isa<ImplicitValueInitExpr>(E))
+      return true;
+    const auto *List = dyn_cast<InitListExpr>(E->IgnoreParenImpCasts());
+    return List && llvm::all_of(List->inits(), [&](const Expr *Item) { return zero(Item); });
+  }
+
+public:
+  CPythonTableInitializer(ASTContext &C, llvm::SmallPtrSetImpl<const DeclRefExpr *> &Refs)
+      : Ctx(C), SM(C.getSourceManager()), References(Refs) {}
+
+  bool verify(const VarDecl &Var, const InitListExpr &Init) {
+    QualType Type = Var.getType();
+    const auto *Array = Ctx.getAsConstantArrayType(Type);
+    if (Array)
+      Type = Array->getElementType();
+    const StringRef Kind = sdkRecordName(Type, SM);
+    if (Kind == "PyModuleDef") return !Array && moduleDef(Init);
+    if (Kind == "PyABIInfo")
+      return !Array && inCPythonHeaders(SM, Init.getBeginLoc(), "modsupport.h") &&
+             Init.isCXX11ConstantExpr(Ctx);
+    if (!Array)
+      return Kind == "PyMethodDef" && method(Init);
+    if (Kind.empty() || !Init.getNumInits() || Array->getSize() != Init.getNumInits())
+      return false;
+
+    const bool Numbered = Kind == "PyType_Slot" || Kind == "PyModuleDef_Slot" || Kind == "PySlot";
+    llvm::SmallDenseSet<unsigned, 16> IDs;
+    for (unsigned I = 0; I < Init.getNumInits(); ++I) {
+      const auto *Entry = dyn_cast<InitListExpr>(Init.getInit(I)->IgnoreParenImpCasts());
+      if (!Entry || Entry->getNumInits() == 0)
+        return false;
+      if (I + 1 == Init.getNumInits())
+        return zero(Entry);
+      const auto ID = Numbered ? tableInteger(Entry->getInit(0), Ctx) : std::optional<unsigned>(0);
+      if (!ID || (Numbered && (!*ID || !IDs.insert(*ID).second)) || !row(*Entry, Kind, *ID))
+        return false;
+    }
+    return false;
+  }
+};
+
+bool proveCPythonStaticTable(const VarDecl &Var, llvm::SmallPtrSetImpl<const DeclRefExpr *> &References) {
+  const auto *Init = initializedList(Var);
+  if (!hasMarker(Var, "safe_cxx.cpython.static_table") || !Var.hasGlobalStorage() ||
+      Var.getTLSKind() != VarDecl::TLS_None || !Init || Var.getType().isVolatileQualified())
+    return false;
+  llvm::SmallPtrSet<const DeclRefExpr *, 8> Local;
+  if (!CPythonTableInitializer(Var.getASTContext(), Local).verify(Var, *Init))
+    return false;
+  References.insert(Local.begin(), Local.end());
+  return true;
+}
+
 // These are late checks so forward declarations and slot tables that follow
 // their callback definitions cannot become unverified ABI assumptions.
 class CPythonRegistrationCheck : public RecursiveASTVisitor<CPythonRegistrationCheck> {
@@ -1462,6 +1753,24 @@ class CPythonRegistrationCheck : public RecursiveASTVisitor<CPythonRegistrationC
   llvm::SmallVector<const DeclRefExpr *, 8> GCReferences;
   llvm::SmallVector<const CallExpr *, 8> GCCalls;
   llvm::SmallVector<const MemberExpr *, 8> GCMemberReferences;
+  llvm::SmallPtrSet<const DeclRefExpr *, 32> TableConsumers;
+  llvm::SmallVector<const DeclRefExpr *, 32> TableReferences;
+  llvm::SmallVector<const VarDecl *, 16> Tables;
+  llvm::DenseMap<const VarDecl *, const DeclRefExpr *> SpecSlots;
+  llvm::SmallPtrSet<const DeclRefExpr *, 16> SpecConstructorUses;
+  llvm::SmallVector<const DeclRefExpr *, 16> LocalUses;
+
+  void acceptSDKTableArgument(const Expr *E, StringRef Kind) {
+    const auto *Ref = sdkSlotReference(E);
+    const auto *Var = Ref ? dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
+    if (!Var)
+      return;
+    QualType Type = Var->getType();
+    if (const auto *Array = Var->getASTContext().getAsArrayType(Type))
+      Type = Array->getElementType();
+    if (sdkRecordName(Type, SM) == Kind)
+      TableConsumers.insert(Ref);
+  }
 
 public:
   explicit CPythonRegistrationCheck(const SourceManager &SM) : SM(SM) {}
@@ -1479,8 +1788,29 @@ public:
       StateAccessors.push_back(FD);
     if (hasMarker(*FD, "safe_cxx.cpython.gc_traverse"))
       collectGCOperations(*FD, ForwardedVisits);
-    if (FD->isExternC() && FD->getName().starts_with("PyModExport_"))
+    if (FD->isExternC() && FD->getName().starts_with("PyModExport_")) {
       ModuleExports.push_back(FD);
+      const auto *Body = dyn_cast<CompoundStmt>(FD->getBody());
+      const Expr *Result = Body && !Body->body_empty() ? returnedValue(Body->body_back()) : nullptr;
+      if (Result)
+        acceptSDKTableArgument(Result, "PySlot");
+    }
+    return true;
+  }
+
+  bool VisitVarDecl(VarDecl *Var) {
+    if (hasMarker(*Var, "safe_cxx.cpython.static_table"))
+      Tables.push_back(Var);
+    if (!Var->isLocalVarDecl() || Var->hasGlobalStorage() ||
+        sdkRecordName(Var->getType(), SM) != "PyType_Spec")
+      return true;
+    const auto *Init = initializedList(*Var);
+    if (!Init || Init->getNumInits() != 5)
+      return true;
+    const auto *Ref = sdkSlotReference(Init->getInit(4));
+    const auto *Slot = Ref ? dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
+    if (Slot && hasMarker(*Slot, "safe_cxx.cpython.static_table"))
+      SpecSlots.try_emplace(Var->getCanonicalDecl(), Ref);
     return true;
   }
 
@@ -1523,12 +1853,55 @@ public:
       EntryReferences.push_back(E);
     if (FD && gcParameters(*FD))
       GCReferences.push_back(E);
+    if (const auto *Var = dyn_cast<VarDecl>(E->getDecl())) {
+      if (hasMarker(*Var, "safe_cxx.cpython.static_table"))
+        TableReferences.push_back(E);
+      if (Var->isLocalVarDecl() && sdkRecordName(Var->getType(), SM) == "PyType_Spec")
+        LocalUses.push_back(E);
+    }
+    return true;
+  }
+
+  bool VisitBinaryOperator(BinaryOperator *E) {
+    if (!E->isEqualityOp())
+      return true;
+    const auto *GetDef = directCall(E->getLHS());
+    if (GetDef && fromCPython(*GetDef, GetDef->getDirectCallee()->getASTContext(), "moduleobject.h") &&
+        GetDef->getDirectCallee()->getName() == "PyModule_GetDef")
+      acceptSDKTableArgument(E->getRHS(), "PyModuleDef");
     return true;
   }
 
   bool VisitCallExpr(CallExpr *E) {
-    if (const auto *FD = E->getDirectCallee(); FD && gcParameters(*FD))
+    const auto *FD = E->getDirectCallee();
+    if (!FD)
+      return true;
+    if (gcParameters(*FD))
       GCCalls.push_back(E);
+    if (!fromCPython(*E, FD->getASTContext(), ""))
+      return true;
+    const StringRef Name = FD->getName();
+    if (Name == "PyModuleDef_Init")
+      acceptSDKTableArgument(E->getArg(0), "PyModuleDef");
+    if (Name == "PyType_GetModuleByDef")
+      acceptSDKTableArgument(E->getArg(1), "PyModuleDef");
+    if (Name == "PyCFunction_New" || Name == "PyCFunction_NewEx" || Name == "PyCMethod_New")
+      acceptSDKTableArgument(E->getArg(0), "PyMethodDef");
+    if (Name == "PyDescr_NewMethod" || Name == "PyDescr_NewClassMethod")
+      acceptSDKTableArgument(E->getArg(1), "PyMethodDef");
+
+    unsigned Position;
+    if (Name == "PyType_FromSpec" || Name == "PyType_FromSpecWithBases")
+      Position = 0;
+    else if (Name == "PyType_FromModuleAndSpec")
+      Position = 1;
+    else if (Name == "PyType_FromMetaclass")
+      Position = 2;
+    else
+      return true;
+    const auto *Address = addressExpression(E->getArg(Position));
+    if (const auto *Ref = Address ? sdkSlotReference(Address) : nullptr)
+      SpecConstructorUses.insert(Ref);
     return true;
   }
 
@@ -1555,6 +1928,24 @@ public:
     for (const MemberExpr *Ref : GCMemberReferences)
       if (!CallsWithinTraversal.contains(Ref))
         Invalid.push_back(Ref->getMemberDecl());
+    llvm::SmallPtrSet<const DeclRefExpr *, 32> Allowed(TableConsumers.begin(), TableConsumers.end());
+    llvm::SmallPtrSet<const VarDecl *, 16> Checked;
+    for (const VarDecl *Table : Tables) {
+      if (Checked.insert(Table->getCanonicalDecl()).second &&
+          !proveCPythonStaticTable(*Table, Allowed))
+        Invalid.push_back(Table);
+    }
+    llvm::SmallPtrSet<const VarDecl *, 8> EscapedSpecs;
+    for (const DeclRefExpr *Use : LocalUses)
+      if (!SpecConstructorUses.contains(Use))
+        EscapedSpecs.insert(cast<VarDecl>(Use->getDecl())->getCanonicalDecl());
+    for (const auto &[Spec, SlotUse] : SpecSlots)
+      if (!EscapedSpecs.contains(Spec))
+        Allowed.insert(SlotUse);
+    for (const DeclRefExpr *Ref : TableReferences)
+      if (!Allowed.contains(Ref))
+        Invalid.push_back(Ref->getDecl());
+
     for (const FunctionDecl *Fn : StateAccessors) {
       const auto *Body = dyn_cast<CompoundStmt>(Fn->getBody());
       llvm::SmallPtrSet<const Expr *, 8> Operations;
@@ -1717,6 +2108,15 @@ void collectClosedReferenceOperations(
       Out.insert(Drop);
   }
   proveSequence(Function, Out);
+}
+
+bool declaresCPythonStaticRegistration(const VarDecl &Var) {
+  return hasMarker(Var, "safe_cxx.cpython.static_table");
+}
+
+bool hasProvenCPythonStaticInitializer(const VarDecl &Var) {
+  llvm::SmallPtrSet<const DeclRefExpr *, 8> References;
+  return proveCPythonStaticTable(Var, References);
 }
 
 bool declaresCPythonGCTraversal(const FunctionDecl &Fn) {
