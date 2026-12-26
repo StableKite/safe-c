@@ -246,6 +246,9 @@ jobs:
           cp clang/utils/safe-c/safecc $D/bin/safecc
           ln -s clang $D/bin/clang++
           cp clang/utils/safe-cxx/safec++ $D/bin/safec++
+          # The CMake toolchain file that `safecc -print-cmake-toolchain` names.
+          mkdir -p $D/share/safe-c/cmake
+          cp clang/utils/safe-c/cmake/toolchain.cmake $D/share/safe-c/cmake/
           mkdir -p $D/share/safe-c-std
           cp safe-c-std/*.h $D/share/safe-c-std/
           # Safe C++ support headers (<safe/fd.hpp> ...), passed by safec++ as -isystem.
@@ -297,6 +300,15 @@ jobs:
           $D/bin/safecc $D/try/overflow.c -o overflow || { echo 'safecc did not build try/overflow.c'; exit 1; }
           set +e; ./overflow 2>/dev/null; rc=$?; set -e
           [ $rc = 133 ] || [ $rc = 132 ] || { echo "try/overflow.c exited $rc, not a bounds trap"; exit 1; }
+          # CMake: its probes (compiler identification, find_package(Threads)) are not
+          # Safe C, so CC=safecc left the compiler unidentified. With the toolchain
+          # file CMake identifies Clang, and the project's own files go through safecc.
+          cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE="$($D/bin/safecc -print-cmake-toolchain)" -S clang/utils/safe-c/smoke/cmake -B cmk > cmk.log 2>&1 &&
+            grep -q 'The C compiler identification is Clang' cmk.log && grep -q 'The CXX compiler identification is Clang' cmk.log &&
+            cmake --build cmk >> cmk.log 2>&1 && [ "$(./cmk/good)" = "hello, cmake" ] && [ "$(./cmk/goodxx)" = 3 ] ||
+            { cat cmk.log; echo 'the CMake toolchain file did not configure and build smoke/cmake'; exit 1; }
+          ! cmake --build cmk --target bad > bad.log 2>&1 && grep -q 'is read after it was freed' bad.log ||
+            { cat bad.log; echo 'CMake built smoke/cmake/bad.c: safecc was not in front of the compiler'; exit 1; }
 
       # safec++ as a user gets it: rejects a reference kept across push_back, and builds and runs a
       # program (Linux: with the package's own libc++).

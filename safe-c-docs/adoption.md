@@ -15,6 +15,19 @@
 
 Clang's own annotations (`_Nullable`, `__counted_by`, `_Guarded_by`, `_Noescape`) keep working in any Clang; only Safe C's (`_Owned`, `_Take`, `_View`, ...) depend on this project. Run-time bounds checks need a Safe C build (`safecc`). [Which annotations are which](status.md#which-annotations-mean-something-without-safe-c).
 
+## Build systems
+
+| Build system | How |
+|---|---|
+| Make, a script | `CC=safecc`, `CXX=safec++` |
+| CMake (3.21 or later) | `cmake -DCMAKE_TOOLCHAIN_FILE="$(safecc -print-cmake-toolchain)" ...` |
+| autoconf | `./configure CC=clang`, then `make CC=safecc` |
+
+CMake and autoconf learn about a compiler by building small probe programs, which are ordinary unchecked C
+that `safecc` refuses. So with `CC=safecc`, CMake reports the compiler as unknown and `find_package(Threads)`
+fails. The toolchain file gives CMake the package's own `clang` for its probes and puts `safecc` and `safec++`
+in front of it for your sources and links. Do not set `CC` or `CXX` as well.
+
 ## Same code, any compiler
 
 Safe C does not lock you in. Every annotation comes from one header, `safec.h`:
