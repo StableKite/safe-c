@@ -187,7 +187,7 @@ enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
-  MakeBytes, BytesView, DescriptorSlot, ConstructorError
+  MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -209,6 +209,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::DescriptorSlot;
   if (hasMarker(Function, "safe_cxx.cpython.constructor_error"))
     return AdapterKind::ConstructorError;
+  if (hasMarker(Function, "safe_cxx.cpython.type_module_reference"))
+    return AdapterKind::TypeModuleReference;
   if (hasMarker(Function, "safe_cxx.cpython.set_type_attribute"))
     return AdapterKind::SetTypeAttribute;
   if (hasMarker(Function, "safe_cxx.cpython.get_attribute"))
@@ -2978,7 +2980,7 @@ public:
     const StringRef Name = FD->getName();
     if (Name == "PyModuleDef_Init")
       acceptSDKTableArgument(E->getArg(0), "PyModuleDef");
-    if (Name == "PyType_GetModuleByDef")
+    if (Name == "PyType_GetModuleByDef" || Name == "PyType_GetModuleByToken")
       acceptSDKTableArgument(E->getArg(1), "PyModuleDef");
     if (const auto Position = methodEntryPosition(*E); Position && *Position < E->getNumArgs()) {
       const auto *Argument = E->getArg(*Position);
@@ -3530,6 +3532,60 @@ static bool proveConstructorError(const FunctionDecl &Fn, const CompoundStmt &Bo
   return true;
 }
 
+static bool proveTypeModuleReference(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                     llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  const auto *Owner = Fn.getReturnType()->getAsCXXRecordDecl();
+  if (!Owner || !isProvenOwner(*Owner) || Body.size() != 3 || Fn.getNumParams() != 1)
+    return false;
+  const auto *Type = Fn.getParamDecl(0);
+  auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Guard = dyn_cast<IfStmt>(Items[1]);
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *Empty = Guard ? returnedClaimConstruction(Guard->getThen()) : nullptr;
+  const auto *Init = returnedClaimConstruction(Items[2]);
+  if (!isCPythonPointer(Type->getType(), SM, "_typeobject") || !Attached ||
+      !Test || Test->getOpcode() != BO_EQ || directVariable(Test->getLHS()) != Type ||
+      !isNullLiteral(Test->getRHS()) || !Empty || Empty->getNumArgs() != 1 ||
+      !isNullLiteral(Empty->getArg(0)) || !Ctx.hasSameType(Empty->getType(), Fn.getReturnType()) ||
+      !Init || Init->getNumArgs() != 1 || !Ctx.hasSameType(Init->getType(), Fn.getReturnType()))
+    return false;
+
+  const auto *Claim = directCall(Init->getArg(0));
+  if (!Claim || !isCPythonPointer(Claim->getType(), SM, "_object") ||
+      ownerMethod(*Init->getConstructor(), Claim->getType()) != OwnerMethod::Adopt)
+    return false;
+  const bool Retained = operation(Claim, Ctx) == Operation::RetainNullable;
+  const auto *Lookup = Retained ? directCall(Claim->getArg(0)) : Claim;
+  if (!Lookup || !fromCPython(*Lookup, Ctx, "object.h") ||
+      !isCPythonPointer(Lookup->getType(), SM, "_object") || Lookup->getNumArgs() == 0 ||
+      directVariable(Lookup->getArg(0)) != Type)
+    return false;
+  const StringRef Name = Lookup->getDirectCallee()->getName();
+  if (Lookup->getNumArgs() == 1) {
+    if (!Retained || Name != "PyType_GetModule")
+      return false;
+  } else {
+    if (Lookup->getNumArgs() != 2 || Name != (Retained ? "PyType_GetModuleByDef" : "PyType_GetModuleByToken"))
+      return false;
+    const auto *Address = addressExpression(Lookup->getArg(1));
+    const auto *Definition = Address ? directVariable(Address->getSubExpr()) : nullptr;
+    if (!Definition || !Definition->hasGlobalStorage() || Definition->isLocalVarDecl() ||
+        Definition->getTLSKind() != VarDecl::TLS_None ||
+        !hasMarker(*Definition, "safe_cxx.cpython.static_table") ||
+        !isCPythonPointer(Address->getType(), SM, "PyModuleDef"))
+      return false;
+    Operations.insert(Address);
+  }
+  Operations.insert(Attached);
+  Operations.insert(Lookup);
+  Operations.insert(Claim);
+  Operations.insert(Init);
+  return true;
+}
+
 static const CXXMemberCallExpr *checkedBufferMember(const Expr *Expression, const ParmVarDecl *Input,
                                                    const CXXRecordDecl &View, StringRef Member,
                                                    const SourceManager &SM) {
@@ -3955,6 +4011,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveDescriptorSlot(Function, *Body, Operations);
   if (Kind == AdapterKind::ConstructorError)
     return proveConstructorError(Function, *Body, Operations);
+  if (Kind == AdapterKind::TypeModuleReference)
+    return proveTypeModuleReference(Function, *Body, Operations);
   if (Kind == AdapterKind::ReferenceBorrow)
     return proveReferenceBorrow(Function, *Body, Operations);
   if (Body->size() != 1)
@@ -3986,6 +4044,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::BytesView:
   case AdapterKind::DescriptorSlot:
   case AdapterKind::ConstructorError:
+  case AdapterKind::TypeModuleReference:
   case AdapterKind::ReferenceBorrow:
     // These helpers do not transfer the caller's claim. The ordinary call and
     // lifetime checks still apply to the validated interface.
