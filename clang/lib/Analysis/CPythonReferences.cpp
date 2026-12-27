@@ -2539,6 +2539,64 @@ static bool proveErrorIndicator(const FunctionDecl &Fn, const CompoundStmt &Body
   return true;
 }
 
+static const DeclRefExpr *builtinException(const Expr *Input, const ASTContext &Ctx) {
+  const auto *Reference = dyn_cast<DeclRefExpr>(Input->IgnoreParenImpCasts());
+  const auto *Exception = Reference ? dyn_cast<VarDecl>(Reference->getDecl()) : nullptr;
+  const SourceManager &SM = Ctx.getSourceManager();
+  if (!Exception || !Exception->getIdentifier() || !Exception->hasExternalStorage() ||
+      !isCPythonPointer(Exception->getType(), SM, "_object"))
+    return nullptr;
+  const StringRef Name = Exception->getName();
+  if (Name != "PyExc_AttributeError" && Name != "PyExc_BufferError" &&
+      Name != "PyExc_IndexError" && Name != "PyExc_KeyError" &&
+      Name != "PyExc_NotImplementedError" && Name != "PyExc_OverflowError" &&
+      Name != "PyExc_RuntimeError" && Name != "PyExc_SystemError" &&
+      Name != "PyExc_TypeError" && Name != "PyExc_ValueError")
+    return nullptr;
+  return llvm::all_of(Exception->redecls(), [&](const VarDecl *Decl) {
+    return inCPythonHeaders(SM, Decl->getLocation(), "pyerrors.h");
+  }) ? Reference : nullptr;
+}
+
+class AttachedLiteralErrors : public RecursiveASTVisitor<AttachedLiteralErrors> {
+  const ASTContext &Ctx;
+  llvm::SmallPtrSetImpl<const Expr *> &Operations;
+
+public:
+  AttachedLiteralErrors(const ASTContext &Ctx,
+                        llvm::SmallPtrSetImpl<const Expr *> &Operations)
+      : Ctx(Ctx), Operations(Operations) {}
+
+  bool TraverseLambdaExpr(LambdaExpr *) { return true; }
+
+  bool VisitCompoundStmt(CompoundStmt *Body) {
+    for (auto Item = Body->body_begin(), End = Body->body_end(); Item != End; ++Item) {
+      if (Item + 1 == End)
+        break;
+      const auto *Attached = attachmentCheck(*Item, Ctx);
+      if (!Attached)
+        continue;
+      const auto *Set = directCall(*(Item + 1));
+      if (!Set || !fromCPython(*Set, Ctx, "pyerrors.h") ||
+          Set->getDirectCallee()->getName() != "PyErr_SetString" ||
+          Set->getNumArgs() != 2 || !Set->getType()->isVoidType() ||
+          !Ctx.hasSameType(Set->getArg(1)->getType(),
+                           Ctx.getPointerType(Ctx.CharTy.withConst())))
+        continue;
+      const auto *Message = dyn_cast<StringLiteral>(Set->getArg(1)->IgnoreParenImpCasts());
+      const auto *Exception = builtinException(Set->getArg(0), Ctx);
+      // Neither argument can evaluate arbitrary code between the attachment
+      // check and the SDK call. CPython copies the terminated message.
+      if (!Message || !Message->isOrdinary() || !Exception)
+        continue;
+      Operations.insert(Attached);
+      Operations.insert(Set);
+      Operations.insert(Exception);
+    }
+    return true;
+  }
+};
+
 static bool proveAdapter(const FunctionDecl &Function,
                          llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
@@ -2662,6 +2720,7 @@ void collectClosedReferenceOperations(
   collectGCOperations(Function, Out);
   collectModuleInitialization(Function, Out);
   MethodEntryOperands(Out).TraverseStmt(Function.getBody());
+  AttachedLiteralErrors(Function.getASTContext(), Out).TraverseStmt(Function.getBody());
   if (const auto *Method = dyn_cast<CXXMethodDecl>(&Function)) {
     const FieldDecl *Storage = ownerField(*Method->getParent());
     if (!Storage)
