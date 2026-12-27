@@ -7,6 +7,7 @@
 #include "object.h"
 #include "abstract.h"
 #include "pyerrors.h"
+#include "pystate.h"
 #include "typeslots.h"
 
 //--- sdk/object.h
@@ -17,6 +18,11 @@ using PyObject = _object;
 using PyTypeObject = _typeobject;
 using allocfunc = PyObject *(*)(PyTypeObject *, __PTRDIFF_TYPE__);
 using freefunc = void (*)(void *);
+using setattrofunc = int (*)(PyObject *, PyObject *, PyObject *);
+extern "C" {
+extern PyTypeObject PyType_Type;
+}
+extern "C" int PyType_Check(PyObject *);
 extern "C" void *PyType_GetSlot(PyTypeObject *, int);
 
 //--- sdk/abstract.h
@@ -29,9 +35,15 @@ extern "C" PyObject *PyObject_VectorcallMethod(PyObject *, PyObject *const *, __
 extern "C" PyObject *PyExc_SystemError;
 extern "C" void PyErr_SetString(PyObject *, const char *);
 
+//--- sdk/pystate.h
+#pragma once
+using PyThreadState = struct _ts;
+extern "C" PyThreadState *PyThreadState_Get();
+
 //--- sdk/typeslots.h
 #pragma once
 #define Py_tp_alloc 47
+#define Py_tp_setattro 69
 #define Py_tp_free 74
 
 //--- use.cpp
@@ -41,6 +53,7 @@ extern "C" void PyErr_SetString(PyObject *, const char *);
 #define METHOD [[clang::annotate("safe_cxx.cpython.method_no_args")]]
 #define SLOT [[clang::annotate("safe_cxx.cpython.type_slot")]]
 #define ALLOC [[clang::annotate("safe_cxx.cpython.allocate")]]
+#define SET_TYPE [[clang::annotate("safe_cxx.cpython.set_type_attribute")]]
 
 ONE PyObject *call_one_arg(PyObject *Callable, PyObject *Argument) {
   return PyObject_Vectorcall(Callable, &Argument, 1, nullptr);
@@ -61,6 +74,24 @@ ALLOC PyObject *allocate(PyTypeObject *Type) {
     return nullptr;
   }
   return Allocate(Type, 0);
+}
+
+SLOT setattrofunc attribute_setter_slot(PyTypeObject *Type) {
+  return reinterpret_cast<setattrofunc>(PyType_GetSlot(Type, Py_tp_setattro));
+}
+
+SET_TYPE int set_type_attribute(PyObject *Type, PyObject *Key, PyObject *Value) {
+  (void) PyThreadState_Get();
+  if (!Type || !(PyType_Check)(Type) || !Key) {
+    PyErr_SetString(PyExc_SystemError, "invalid setter arguments");
+    return -1;
+  }
+  const auto Set = attribute_setter_slot(&PyType_Type);
+  if (!Set) {
+    PyErr_SetString(PyExc_SystemError, "missing setter slot");
+    return -1;
+  }
+  return Set(Type, Key, Value);
 }
 
 #ifdef INVALID
@@ -97,5 +128,35 @@ ALLOC PyObject *unchecked_slot_call(PyTypeObject *Type) {
 PyObject *unknown_ownership(PyObject *Callable, PyObject *Argument) {
   // CHECK: [[@LINE+1]]:{{[0-9]+}}: error: {{.*}}without a proven ownership transition
   return call_one_arg(Callable, Argument);
+}
+
+// CHECK: [[@LINE+1]]:{{[0-9]+}}: error: {{.*}}unproven CPython call or slot adapter
+SET_TYPE int unchecked_type(PyObject *Type, PyObject *Key, PyObject *Value) {
+  (void) PyThreadState_Get();
+  if (!Type || (PyType_Check)(Type) || !Key) {
+    PyErr_SetString(PyExc_SystemError, "invalid setter arguments");
+    return -1;
+  }
+  const auto Set = attribute_setter_slot(&PyType_Type);
+  if (!Set) {
+    PyErr_SetString(PyExc_SystemError, "missing setter slot");
+    return -1;
+  }
+  return Set(Type, Key, Value);
+}
+
+// CHECK: [[@LINE+1]]:{{[0-9]+}}: error: {{.*}}unproven CPython call or slot adapter
+SET_TYPE int swapped_setter_arguments(PyObject *Type, PyObject *Key, PyObject *Value) {
+  (void) PyThreadState_Get();
+  if (!Type || !(PyType_Check)(Type) || !Key) {
+    PyErr_SetString(PyExc_SystemError, "invalid setter arguments");
+    return -1;
+  }
+  const auto Set = attribute_setter_slot(&PyType_Type);
+  if (!Set) {
+    PyErr_SetString(PyExc_SystemError, "missing setter slot");
+    return -1;
+  }
+  return Set(Key, Type, Value);
 }
 #endif

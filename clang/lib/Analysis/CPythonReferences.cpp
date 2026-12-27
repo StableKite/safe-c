@@ -185,7 +185,7 @@ bool hasMarker(const Decl &D, StringRef Key) {
 enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
-  ReferenceAdopt, DictionaryReference
+  ReferenceAdopt, DictionaryReference, SetTypeAttribute
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -203,6 +203,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::DictionaryReference;
   if (hasMarker(Function, "safe_cxx.cpython.type_slot"))
     return AdapterKind::TypeSlot;
+  if (hasMarker(Function, "safe_cxx.cpython.set_type_attribute"))
+    return AdapterKind::SetTypeAttribute;
   if (hasMarker(Function, "safe_cxx.cpython.allocate"))
     return AdapterKind::Allocate;
   if (hasMarker(Function, "safe_cxx.cpython.free_instance"))
@@ -1382,18 +1384,33 @@ bool declaresCPythonAdapter(const FunctionDecl &Function) {
   return adapterKind(Function) != AdapterKind::None;
 }
 
-static bool proveMissingAllocator(const IfStmt *Guard, const VarDecl *Slot,
-                                  const ASTContext &Ctx,
-                                  llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+static const Expr *simpleGuardCondition(const IfStmt *Guard) {
   if (!Guard || Guard->getInit() || Guard->getConditionVariable() || Guard->getElse() ||
       Guard->isConstexpr() || Guard->isConsteval())
+    return nullptr;
+  return Guard->getCond()->IgnoreParenImpCasts();
+}
+
+static const Expr *negatedOperand(const Expr *Condition) {
+  const auto *Test = dyn_cast_or_null<UnaryOperator>(Condition);
+  return Test && Test->getOpcode() == UO_LNot ? Test->getSubExpr() : nullptr;
+}
+
+static bool proveSystemErrorReturn(const Stmt *Branch, bool PointerResult,
+                                   const ASTContext &Ctx,
+                                   llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Failure = dyn_cast<CompoundStmt>(Branch);
+  if (!Failure || Failure->size() != 2)
     return false;
-  const auto *Test = dyn_cast<UnaryOperator>(Guard->getCond()->IgnoreParenImpCasts());
-  if (!Test || Test->getOpcode() != UO_LNot || directVariable(Test->getSubExpr()) != Slot)
-    return false;
-  const auto *Failure = dyn_cast<CompoundStmt>(Guard->getThen());
-  if (!Failure || Failure->size() != 2 || !isNullLiteral(returnedValue(Failure->body_begin()[1])))
-    return false;
+  const Expr *Result = returnedValue(Failure->body_back());
+  if (PointerResult) {
+    if (!isNullLiteral(Result))
+      return false;
+  } else {
+    const auto *Negative = Result ? dyn_cast<UnaryOperator>(Result->IgnoreParenImpCasts()) : nullptr;
+    if (!Negative || Negative->getOpcode() != UO_Minus || !isInteger(Negative->getSubExpr(), 1))
+      return false;
+  }
   const CallExpr *Error = directCall(*Failure->body_begin());
   if (!Error || !fromCPython(*Error, Ctx, "pyerrors.h") ||
       Error->getDirectCallee()->getName() != "PyErr_SetString" || Error->getNumArgs() != 2)
@@ -1410,6 +1427,94 @@ static bool proveMissingAllocator(const IfStmt *Guard, const VarDecl *Slot,
       return false;
   Operations.insert(Type);
   Operations.insert(Error);
+  return true;
+}
+
+static bool proveMissingAllocator(const IfStmt *Guard, const VarDecl *Slot,
+                                  const ASTContext &Ctx,
+                                  llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const Expr *Test = negatedOperand(simpleGuardCondition(Guard));
+  return Test && directVariable(Test) == Slot &&
+         proveSystemErrorReturn(Guard->getThen(), true, Ctx, Operations);
+}
+
+static bool proveTypeAttributeSetter(const FunctionDecl &Function, const CompoundStmt &Body,
+                                     llvm::SmallPtrSetImpl<const Expr *> &Out) {
+  const ASTContext &Ctx = Function.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  if (Body.size() != 5 || Function.getNumParams() != 3 ||
+      !Ctx.hasSameType(Function.getReturnType(), Ctx.IntTy))
+    return false;
+  for (const ParmVarDecl *Parameter : Function.parameters())
+    if (!isCPythonPointer(Parameter->getType(), SM, "_object"))
+      return false;
+
+  auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Invalid = dyn_cast<IfStmt>(Items[1]);
+  const auto *Outer = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Invalid));
+  const auto *Inner = Outer ? dyn_cast<BinaryOperator>(Outer->getLHS()->IgnoreParenImpCasts()) : nullptr;
+  const Expr *NoReceiver = Inner ? negatedOperand(Inner->getLHS()->IgnoreParenImpCasts()) : nullptr;
+  const Expr *NoKey = Outer ? negatedOperand(Outer->getRHS()->IgnoreParenImpCasts()) : nullptr;
+  if (!Attached || !Outer || Outer->getOpcode() != BO_LOr || !Inner || Inner->getOpcode() != BO_LOr ||
+      !NoReceiver || directVariable(NoReceiver) != Function.getParamDecl(0) ||
+      !NoKey || directVariable(NoKey) != Function.getParamDecl(1))
+    return false;
+  const auto *Check = directCall(negatedOperand(Inner->getRHS()->IgnoreParenImpCasts()));
+  if (!Check || !fromCPython(*Check, Ctx, "object.h") ||
+      Check->getDirectCallee()->getName() != "PyType_Check" || Check->getNumArgs() != 1 ||
+      directVariable(Check->getArg(0)) != Function.getParamDecl(0) ||
+      !Ctx.hasSameType(Check->getType(), Ctx.IntTy))
+    return false;
+
+  const auto *Declaration = dyn_cast<DeclStmt>(Items[2]);
+  const auto *Slot = Declaration && Declaration->isSingleDecl()
+                         ? dyn_cast<VarDecl>(Declaration->getSingleDecl()) : nullptr;
+  if (!Slot || Slot->hasAttrs() || !Slot->getType().isConstQualified() ||
+      Slot->getType().isVolatileQualified() || Slot->getStorageDuration() != SD_Automatic)
+    return false;
+  const auto *Lookup = directCall(Slot->getInit());
+  const auto *Getter = Lookup ? Lookup->getDirectCallee() : nullptr;
+  if (!Getter || Lookup->getNumArgs() != 1 || adapterKind(*Getter) != AdapterKind::TypeSlot)
+    return false;
+  const auto *Address = dyn_cast<UnaryOperator>(Lookup->getArg(0)->IgnoreParenImpCasts());
+  const auto *Builtin = Address && Address->getOpcode() == UO_AddrOf
+                            ? directVariable(Address->getSubExpr()) : nullptr;
+  if (!Builtin || !Builtin->hasExternalStorage() || !Builtin->getIdentifier() ||
+      Builtin->getName() != "PyType_Type" || !isCPythonPointer(Address->getType(), SM, "_typeobject"))
+    return false;
+  for (const VarDecl *Decl : Builtin->redecls())
+    if (!inCPythonHeaders(SM, Decl->getLocation(), "object.h"))
+      return false;
+  const auto *GetterBody = dyn_cast_or_null<CompoundStmt>(Getter->getBody());
+  const auto *GetterResult = GetterBody && GetterBody->size() == 1
+                                  ? returnedValue(GetterBody->body_front()) : nullptr;
+  llvm::SmallPtrSet<const Expr *, 8> Verified;
+  if (!GetterResult || !proveSlotBody(*Getter, GetterResult, Verified, "setattrofunc"))
+    return false;
+  Verified.clear();
+  const auto *Missing = dyn_cast<IfStmt>(Items[3]);
+  const Expr *MissingTest = negatedOperand(simpleGuardCondition(Missing));
+  if (!MissingTest || directVariable(MissingTest) != Slot ||
+      !proveSystemErrorReturn(Invalid->getThen(), false, Ctx, Verified) ||
+      !proveSystemErrorReturn(Missing->getThen(), false, Ctx, Verified))
+    return false;
+  const auto *Set = directCall(returnedValue(Items[4]));
+  if (!Set || Set->getDirectCallee() || Set->getNumArgs() != 3 || directVariable(Set->getCallee()) != Slot)
+    return false;
+  for (unsigned I = 0; I < 3; ++I)
+    if (directVariable(Set->getArg(I)) != Function.getParamDecl(I))
+      return false;
+
+  // Dispatch uses type's fixed setter after checking the receiver and slot.
+  // The key stays live through the call. A null value requests deletion.
+  Out.insert(Verified.begin(), Verified.end());
+  Out.insert(Attached);
+  Out.insert(Check);
+  Out.insert(Address->getSubExpr()->IgnoreParenImpCasts());
+  Out.insert(Address);
+  Out.insert(Lookup);
+  Out.insert(Set);
   return true;
 }
 
@@ -3186,6 +3291,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveModuleMember(Function, *Body, Operations);
   if (Kind == AdapterKind::DictionaryReference)
     return proveDictionaryReference(Function, *Body, Operations);
+  if (Kind == AdapterKind::SetTypeAttribute)
+    return proveTypeAttributeSetter(Function, *Body, Operations);
   if (Kind == AdapterKind::ReferenceBorrow)
     return proveReferenceBorrow(Function, *Body, Operations);
   if (Body->size() != 1)
@@ -3210,6 +3317,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::ErrorIndicator:
   case AdapterKind::ModuleMember:
   case AdapterKind::DictionaryReference:
+  case AdapterKind::SetTypeAttribute:
   case AdapterKind::ReferenceBorrow:
     // These helpers do not transfer the caller's claim. The ordinary call and
     // lifetime checks still apply to the validated interface.
