@@ -187,7 +187,8 @@ enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
-  MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference
+  MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
+  ObjectModuleReference
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -211,6 +212,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::ConstructorError;
   if (hasMarker(Function, "safe_cxx.cpython.type_module_reference"))
     return AdapterKind::TypeModuleReference;
+  if (hasMarker(Function, "safe_cxx.cpython.object_module_reference"))
+    return AdapterKind::ObjectModuleReference;
   if (hasMarker(Function, "safe_cxx.cpython.set_type_attribute"))
     return AdapterKind::SetTypeAttribute;
   if (hasMarker(Function, "safe_cxx.cpython.get_attribute"))
@@ -3532,6 +3535,15 @@ static bool proveConstructorError(const FunctionDecl &Fn, const CompoundStmt &Bo
   return true;
 }
 
+static const BinaryOperator *emptyReferenceGuard(const Stmt *Item, const FunctionDecl &Fn) {
+  const auto *Guard = dyn_cast<IfStmt>(Item);
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *Empty = Guard ? returnedClaimConstruction(Guard->getThen()) : nullptr;
+  return Test && Test->getOpcode() == BO_EQ && isNullLiteral(Test->getRHS()) && Empty &&
+                 Empty->getNumArgs() == 1 && isNullLiteral(Empty->getArg(0)) &&
+                 Fn.getASTContext().hasSameType(Empty->getType(), Fn.getReturnType()) ? Test : nullptr;
+}
+
 static bool proveTypeModuleReference(const FunctionDecl &Fn, const CompoundStmt &Body,
                                      llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const ASTContext &Ctx = Fn.getASTContext();
@@ -3542,14 +3554,10 @@ static bool proveTypeModuleReference(const FunctionDecl &Fn, const CompoundStmt 
   const auto *Type = Fn.getParamDecl(0);
   auto Items = Body.body_begin();
   const auto *Attached = attachmentCheck(Items[0], Ctx);
-  const auto *Guard = dyn_cast<IfStmt>(Items[1]);
-  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
-  const auto *Empty = Guard ? returnedClaimConstruction(Guard->getThen()) : nullptr;
+  const auto *Test = emptyReferenceGuard(Items[1], Fn);
   const auto *Init = returnedClaimConstruction(Items[2]);
   if (!isCPythonPointer(Type->getType(), SM, "_typeobject") || !Attached ||
-      !Test || Test->getOpcode() != BO_EQ || directVariable(Test->getLHS()) != Type ||
-      !isNullLiteral(Test->getRHS()) || !Empty || Empty->getNumArgs() != 1 ||
-      !isNullLiteral(Empty->getArg(0)) || !Ctx.hasSameType(Empty->getType(), Fn.getReturnType()) ||
+      !Test || directVariable(Test->getLHS()) != Type ||
       !Init || Init->getNumArgs() != 1 || !Ctx.hasSameType(Init->getType(), Fn.getReturnType()))
     return false;
 
@@ -3583,6 +3591,56 @@ static bool proveTypeModuleReference(const FunctionDecl &Fn, const CompoundStmt 
   Operations.insert(Lookup);
   Operations.insert(Claim);
   Operations.insert(Init);
+  return true;
+}
+
+static bool proveObjectModuleReference(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                       llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  const auto *Owner = Fn.getReturnType()->getAsCXXRecordDecl();
+  if (!Owner || !isProvenOwner(*Owner) || Body.size() != 5 || Fn.getNumParams() != 1)
+    return false;
+  auto Items = Body.body_begin();
+  const auto *Object = Fn.getParamDecl(0);
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *MissingObject = emptyReferenceGuard(Items[1], Fn);
+  const auto *Type = localConstant(Items[2]);
+  if (!isCPythonPointer(Object->getType(), SM, "_object") || !Attached || !MissingObject ||
+      directVariable(MissingObject->getLHS()) != Object || !Type ||
+      !Ctx.hasSameUnqualifiedType(Type->getType(), Fn.getReturnType()))
+    return false;
+
+  const auto *Init = dyn_cast<CXXConstructExpr>(Type->getInit()->IgnoreImplicit());
+  const auto *TypeCall = Init && Init->getNumArgs() == 1 ? directCall(Init->getArg(0)) : nullptr;
+  if (!TypeCall || !fromCPython(*TypeCall, Ctx, "abstract.h") ||
+      TypeCall->getDirectCallee()->getName() != "PyObject_Type" || TypeCall->getNumArgs() != 1 ||
+      directVariable(TypeCall->getArg(0)) != Object || !isCPythonPointer(TypeCall->getType(), SM, "_object") ||
+      ownerMethod(*Init->getConstructor(), TypeCall->getType()) != OwnerMethod::Adopt)
+    return false;
+  const auto *MissingType = emptyReferenceGuard(Items[3], Fn);
+  const auto *Test = MissingType ? readOwnedReference(MissingType->getLHS(), Type, Owner, TypeCall->getType()) : nullptr;
+  const auto *Result = returnedValue(Items[4]);
+  const auto *Lookup = Result ? directCall(Result->IgnoreImplicit()) : nullptr;
+  const auto *Callee = Lookup ? Lookup->getDirectCallee() : nullptr;
+  const auto *Cast = Lookup && Lookup->getNumArgs() == 1
+                         ? dyn_cast<CXXReinterpretCastExpr>(Lookup->getArg(0)->IgnoreParenImpCasts()) : nullptr;
+  const auto *Read = Cast ? readOwnedReference(Cast->getSubExpr(), Type, Owner, TypeCall->getType()) : nullptr;
+  if (!Test || !Read || !Callee || !Callee->getDefinition() || Callee->isExternC() ||
+      Callee->getNumParams() != 1 || Callee->isVariadic() ||
+      !isCPythonPointer(Cast->getType(), SM, "_typeobject") ||
+      !Ctx.hasSameType(Callee->getParamDecl(0)->getType(), Cast->getType()) ||
+      !Ctx.hasSameType(Lookup->getType(), Fn.getReturnType()))
+    return false;
+
+  // Only the SDK's type result may be cast. The call using that type still
+  // undergoes the ordinary safety and lifetime checks.
+  Operations.insert(Attached);
+  Operations.insert(TypeCall);
+  Operations.insert(Init);
+  Operations.insert(Test);
+  Operations.insert(Read);
+  Operations.insert(Cast);
   return true;
 }
 
@@ -4013,6 +4071,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveConstructorError(Function, *Body, Operations);
   if (Kind == AdapterKind::TypeModuleReference)
     return proveTypeModuleReference(Function, *Body, Operations);
+  if (Kind == AdapterKind::ObjectModuleReference)
+    return proveObjectModuleReference(Function, *Body, Operations);
   if (Kind == AdapterKind::ReferenceBorrow)
     return proveReferenceBorrow(Function, *Body, Operations);
   if (Body->size() != 1)
@@ -4045,6 +4105,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::DescriptorSlot:
   case AdapterKind::ConstructorError:
   case AdapterKind::TypeModuleReference:
+  case AdapterKind::ObjectModuleReference:
   case AdapterKind::ReferenceBorrow:
     // These helpers do not transfer the caller's claim. The ordinary call and
     // lifetime checks still apply to the validated interface.
