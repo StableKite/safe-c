@@ -4386,7 +4386,10 @@ private:
         else {
           const auto *CAO = cast<CompoundAssignOperator>(BO);
           Term L = Term::var(*X);
-          if (Ctx.hasSameUnqualifiedType(CAO->getComputationLHSType(),
+          // (No type: the right side had an error, already reported.)
+          if (CAO->getComputationLHSType().isNull())
+            ;
+          else if (Ctx.hasSameUnqualifiedType(CAO->getComputationLHSType(),
                                          VD->getType()) ||
               fits(L, CAO->getComputationLHSType()))
             T = binop(BO->getOpcode(), L, evalInt(BO->getRHS()),
@@ -4422,7 +4425,9 @@ private:
           T = evalInt(BO->getRHS());
         } else {
           const auto *CAO = cast<CompoundAssignOperator>(BO);
-          if (Ctx.hasSameUnqualifiedType(CAO->getComputationLHSType(), FT) ||
+          if (CAO->getComputationLHSType().isNull())
+            ;
+          else if (Ctx.hasSameUnqualifiedType(CAO->getComputationLHSType(), FT) ||
               fits(Old, CAO->getComputationLHSType()))
             T = binop(BO->getOpcode(), Old, evalInt(BO->getRHS()),
                       CAO->getComputationResultType(), BO);
