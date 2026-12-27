@@ -42,6 +42,7 @@ bool declaresCPythonAdapter(const FunctionDecl &Function);
 void collectInvalidCPythonRegistrations(const ASTContext &Ctx,
                                        llvm::SmallVectorImpl<const Decl *> &Out);
 bool hasProvenCPythonAdapter(const FunctionDecl &Function);
+bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function);
 bool returnsBorrowedModuleState(const FunctionDecl &Function);
 bool declaresCPythonStaticRegistration(const VarDecl &Var);
 bool hasProvenCPythonStaticInitializer(const VarDecl &Var);

@@ -2548,7 +2548,8 @@ static const DeclRefExpr *builtinException(const Expr *Input, const ASTContext &
     return nullptr;
   const StringRef Name = Exception->getName();
   if (Name != "PyExc_AttributeError" && Name != "PyExc_BufferError" &&
-      Name != "PyExc_IndexError" && Name != "PyExc_KeyError" &&
+      Name != "PyExc_ImportError" && Name != "PyExc_IndexError" &&
+      Name != "PyExc_KeyError" && Name != "PyExc_ReferenceError" &&
       Name != "PyExc_NotImplementedError" && Name != "PyExc_OverflowError" &&
       Name != "PyExc_RuntimeError" && Name != "PyExc_SystemError" &&
       Name != "PyExc_TypeError" && Name != "PyExc_ValueError")
@@ -2628,6 +2629,20 @@ static bool proveAdapter(const FunctionDecl &Function,
 bool hasProvenCPythonAdapter(const FunctionDecl &Function) {
   llvm::SmallPtrSet<const Expr *, 4> Operations;
   return proveAdapter(Function, Operations);
+}
+
+bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
+  switch (adapterKind(Function)) {
+  case AdapterKind::None:
+    return false;
+  case AdapterKind::ModuleState:
+  case AdapterKind::ErrorIndicator:
+    // Neither helper transfers a reference claim. The ordinary call and
+    // lifetime checks still apply to the validated interface.
+    return !hasProvenCPythonAdapter(Function);
+  default:
+    return true;
+  }
 }
 
 bool returnsBorrowedModuleState(const FunctionDecl &Function) {
