@@ -185,7 +185,8 @@ bool hasMarker(const Decl &D, StringRef Key) {
 enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
-  ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError
+  ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
+  MakeBytes
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -209,6 +210,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::GetAttribute;
   if (hasMarker(Function, "safe_cxx.cpython.raise_error"))
     return AdapterKind::RaiseError;
+  if (hasMarker(Function, "safe_cxx.cpython.make_bytes"))
+    return AdapterKind::MakeBytes;
   if (hasMarker(Function, "safe_cxx.cpython.allocate"))
     return AdapterKind::Allocate;
   if (hasMarker(Function, "safe_cxx.cpython.free_instance"))
@@ -3174,6 +3177,16 @@ static const DeclRefExpr *builtinException(const Expr *Input, const ASTContext &
   }) ? Reference : nullptr;
 }
 
+static bool isStandardCharTraits(QualType Type, const ASTContext &Ctx) {
+  const SourceManager &SM = Ctx.getSourceManager();
+  const auto *Traits = dyn_cast_or_null<ClassTemplateSpecializationDecl>(Type->getAsCXXRecordDecl());
+  return Traits && Traits->getIdentifier() && Traits->getName() == "char_traits" &&
+         Traits->isInStdNamespace() && SM.isInSystemHeader(SM.getSpellingLoc(Traits->getLocation())) &&
+         Traits->getTemplateArgs().size() == 1 &&
+         Traits->getTemplateArgs()[0].getKind() == TemplateArgument::Type &&
+         Ctx.hasSameType(Traits->getTemplateArgs()[0].getAsType(), Ctx.CharTy);
+}
+
 static const CXXMemberCallExpr *checkedCString(const Expr *Expression, const ParmVarDecl *Parameter,
                                               const ASTContext &Ctx) {
   const SourceManager &SM = Ctx.getSourceManager();
@@ -3189,16 +3202,10 @@ static const CXXMemberCallExpr *checkedCString(const Expr *Expression, const Par
         return Arg.getKind() == TemplateArgument::Type;
       }) || !Ctx.hasSameType(Args[0].getAsType(), Ctx.CharTy))
     return nullptr;
-  const auto *Traits = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
-      Args[1].getAsType()->getAsCXXRecordDecl());
   const auto *Allocator = systemStdType(Args[2].getAsType(), "allocator", SM);
-  if (!Traits || !Traits->getIdentifier() || Traits->getName() != "char_traits" ||
-      !Traits->isInStdNamespace() || !SM.isInSystemHeader(SM.getSpellingLoc(Traits->getLocation())) ||
-      !Allocator || Traits->getTemplateArgs().size() != 1 ||
+  if (!isStandardCharTraits(Args[1].getAsType(), Ctx) || !Allocator ||
       Allocator->getTemplateArgs().size() != 1 ||
-      Traits->getTemplateArgs()[0].getKind() != TemplateArgument::Type ||
       Allocator->getTemplateArgs()[0].getKind() != TemplateArgument::Type ||
-      !Ctx.hasSameType(Traits->getTemplateArgs()[0].getAsType(), Ctx.CharTy) ||
       !Ctx.hasSameType(Allocator->getTemplateArgs()[0].getAsType(), Ctx.CharTy))
     return nullptr;
   const auto *Call = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Expression));
@@ -3320,6 +3327,101 @@ static bool proveRaiseError(const FunctionDecl &Fn, const CompoundStmt &Body,
   Operations.insert(Exception);
   Operations.insert(Message);
   Operations.insert(Set);
+  return true;
+}
+
+static const VarDecl *localConstant(const Stmt *Item) {
+  const auto *Decl = dyn_cast<DeclStmt>(Item);
+  const auto *Var = Decl && Decl->isSingleDecl() ? dyn_cast<VarDecl>(Decl->getSingleDecl()) : nullptr;
+  return Var && Var->hasLocalStorage() && Var->getInit() && Var->getType().isConstQualified() &&
+                 !Var->getType().isVolatileQualified() ? Var : nullptr;
+}
+
+static const CXXMemberCallExpr *checkedStringViewCall(const Expr *Expression, const ParmVarDecl *Input,
+                                                      const CXXRecordDecl &View, StringRef Member,
+                                                      const SourceManager &SM) {
+  const auto *Call = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Expression));
+  const auto *Method = Call ? Call->getMethodDecl() : nullptr;
+  return Method && Method->getIdentifier() && Method->getName() == Member && Method->isConst() &&
+                 Method->getParent()->getCanonicalDecl() == View.getCanonicalDecl() &&
+                 SM.isInSystemHeader(Method->getLocation()) && Call->getNumArgs() == 0 &&
+                 directVariable(Call->getImplicitObjectArgument()) == Input ? Call : nullptr;
+}
+
+static bool proveMakeBytes(const FunctionDecl &Fn, const CompoundStmt &Body,
+                            llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  if (Fn.getNumParams() != 1 || Body.size() != 5)
+    return false;
+  const auto *Input = Fn.getParamDecl(0);
+  const auto *View = systemStdType(Input->getType(), "basic_string_view", SM);
+  if (!View)
+    return false;
+  const TemplateArgumentList &Args = View->getTemplateArgs();
+  if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type ||
+      Args[1].getKind() != TemplateArgument::Type || !Ctx.hasSameType(Args[0].getAsType(), Ctx.CharTy) ||
+      !isStandardCharTraits(Args[1].getAsType(), Ctx))
+    return false;
+
+  auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Limit = localConstant(Items[1]);
+  const auto *Length = localConstant(Items[2]);
+  const auto *Size = Length ? checkedStringViewCall(Length->getInit(), Input, *View, "size", SM) : nullptr;
+  if (!Attached || !Limit || !Limit->isConstexpr() || !Length || !Size ||
+      !Ctx.hasSameType(Size->getType(), Ctx.getSizeType()) ||
+      !Ctx.hasSameType(Length->getType().getUnqualifiedType(), Ctx.getSizeType()) ||
+      !Ctx.hasSameType(Limit->getType().getUnqualifiedType(), Ctx.getSizeType()))
+    return false;
+
+  const auto *Guard = dyn_cast<IfStmt>(Items[3]);
+  const auto *Compare = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *FailureExpr = Guard ? dyn_cast<Expr>(Guard->getThen()) : nullptr;
+  const auto *Failure = FailureExpr ? dyn_cast<CXXThrowExpr>(FailureExpr->IgnoreImplicit()) : nullptr;
+  if (!Compare || Compare->getOpcode() != BO_GT || directVariable(Compare->getLHS()) != Length ||
+      directVariable(Compare->getRHS()) != Limit || !Failure || !Failure->getSubExpr())
+    return false;
+
+  const auto *Result = returnedValue(Items[4]);
+  const auto *Adopt = Result ? directCall(Result->IgnoreImplicit()) : nullptr;
+  const auto *Adopter = Adopt ? Adopt->getDirectCallee() : nullptr;
+  llvm::SmallPtrSet<const Expr *, 4> Verified;
+  if (!Adopter || Adopt->getNumArgs() != 1 || !Ctx.hasSameType(Adopt->getType(), Fn.getReturnType()) ||
+      adapterKind(*Adopter) != AdapterKind::ReferenceAdopt || !proveReferenceAdopt(*Adopter, Verified))
+    return false;
+  const auto *Copy = directCall(Adopt->getArg(0));
+  if (!Copy || !fromCPython(*Copy, Ctx, "bytesobject.h") ||
+      Copy->getDirectCallee()->getName() != "PyBytes_FromStringAndSize" || Copy->getNumArgs() != 2 ||
+      !isCPythonPointer(Copy->getType(), SM, "_object"))
+    return false;
+
+  QualType SignedSize = Copy->getDirectCallee()->getParamDecl(1)->getType();
+  const auto *Cast = dyn_cast<CXXStaticCastExpr>(Copy->getArg(1)->IgnoreParenImpCasts());
+  Expr::EvalResult Max;
+  if (!SignedSize->isSignedIntegerType() || !Cast || !Ctx.hasSameType(Cast->getType(), SignedSize) ||
+      directVariable(Cast->getSubExpr()) != Length ||
+      !Limit->getInit()->EvaluateAsInt(Max, Ctx) || Max.Val.getInt().isNegative() ||
+      Max.Val.getInt().getActiveBits() >= Ctx.getIntWidth(SignedSize))
+    return false;
+
+  const auto *DataArg = dyn_cast<ConditionalOperator>(Copy->getArg(0)->IgnoreParenImpCasts());
+  const auto *Zero = DataArg ? dyn_cast<BinaryOperator>(DataArg->getCond()->IgnoreParenImpCasts()) : nullptr;
+  const auto *Empty = DataArg ? dyn_cast<StringLiteral>(DataArg->getTrueExpr()->IgnoreParenImpCasts()) : nullptr;
+  const auto *Data = DataArg ? checkedStringViewCall(DataArg->getFalseExpr(), Input, *View, "data", SM) : nullptr;
+  if (!Zero || Zero->getOpcode() != BO_EQ || directVariable(Zero->getLHS()) != Length ||
+      !isInteger(Zero->getRHS(), 0) || !Empty || !Empty->isOrdinary() || Empty->getLength() != 0 || !Data ||
+      !Ctx.hasSameType(Data->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())))
+    return false;
+
+  // The byte count and data come from one view. The conversion fits the SDK
+  // size type, and even an empty view supplies a non-null input to the copy.
+  Operations.insert(Attached);
+  Operations.insert(Size);
+  Operations.insert(Data);
+  Operations.insert(Cast);
+  Operations.insert(Copy);
+  Operations.insert(Adopt);
   return true;
 }
 
@@ -3450,6 +3552,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveGetAttribute(Function, *Body, Operations);
   if (Kind == AdapterKind::RaiseError)
     return proveRaiseError(Function, *Body, Operations);
+  if (Kind == AdapterKind::MakeBytes)
+    return proveMakeBytes(Function, *Body, Operations);
   if (Kind == AdapterKind::ReferenceBorrow)
     return proveReferenceBorrow(Function, *Body, Operations);
   if (Body->size() != 1)
@@ -3477,6 +3581,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::SetTypeAttribute:
   case AdapterKind::GetAttribute:
   case AdapterKind::RaiseError:
+  case AdapterKind::MakeBytes:
   case AdapterKind::ReferenceBorrow:
     // These helpers do not transfer the caller's claim. The ordinary call and
     // lifetime checks still apply to the validated interface.
