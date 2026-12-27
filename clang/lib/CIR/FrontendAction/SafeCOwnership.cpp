@@ -15,6 +15,7 @@
 #include "clang/CIR/FrontendAction/SafeCOwnership.h"
 #include "SafeCOwnershipRules.h"
 #include "mlir/IR/Dominance.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/PassManager.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/SafeCTypes.h"
@@ -107,6 +108,8 @@ struct Node {
   Value Parent;          // Borrow
   bool Capable = false;  // Borrow: may change what the object owns
   std::string Why;       // Dead: what ended it
+  // Dead: ... which was only that the paths into this block disagree on it.
+  mlir::Block *JoinedAt = nullptr;
   // Borrow: exactly this field of what Parent means now. Dropped whenever the
   // node is hung from something else ('n = n->next' makes a field of the old n a
   // part of what n came from, and no one field of that).
@@ -299,6 +302,12 @@ public:
                 const RecordMap &Records)
       : R(R), Gen(Gen), Fn(Fn), FD(FD), Records(Records) {}
   std::optional<Rejected> run();
+  /// After a failure: the block whose paths would each have to be checked on
+  /// their own for this use to have a rule. Null if that would not help.
+  mlir::Block *SplitAt = nullptr;
+  /// This check renamed the pointers of a '_View' in the function itself, so it
+  /// can't be checked a second time.
+  bool NamedViews = false;
 
 private:
   std::optional<Rejected> Failure;
@@ -453,6 +462,8 @@ private:
       fail(SafeCRule::ReadBeforeSet, nameOf(V) + " may be unset here");
     else if (N->K == Node::Dead) {
       bool First = !Failure;
+      if (First)
+        SplitAt = N->JoinedAt;
       fail(SafeCRule::UseAfterEnd,
            ended(V, What.str(), N->Why.empty() ? StringRef("it ended") : StringRef(N->Why)));
       if (First)
@@ -2304,6 +2315,8 @@ void FunctionCheck::flow(mlir::Block *To, mlir::ValueRange Args, State O) {
     case Val::Raw:
     case Val::View:
     case Val::ViewAt:
+      if (!Failure)
+        SplitAt = To;
       return fail(SafeCRule::NoOwnershipRule, "this value flows through '?:', which has no rule");
     }
     if (From && From->K == Node::Static)
@@ -2371,6 +2384,7 @@ void FunctionCheck::flow(mlir::Block *To, mlir::ValueRange Args, State O) {
     Node J;
     if (X.K == Node::Dead || Y->K == Node::Dead) {
       J.Why = X.K == Node::Dead ? X.Why : Y->Why;
+      J.JoinedAt = X.K == Node::Dead ? X.JoinedAt : Y->JoinedAt;
       J.Tell = X.K == Node::Dead ? X.Tell : Y->Tell;
       // Freed on one path and still held on the other.
       J.Leaky = (X.K == Node::Dead && X.Leaky) || (Y->K == Node::Dead && Y->Leaky) ||
@@ -2430,9 +2444,11 @@ void FunctionCheck::flow(mlir::Block *To, mlir::ValueRange Args, State O) {
         // Into a pool's block on both paths ('tail = cl' round a loop).
         J.Block = inBlock(Was, K) && inBlock(O, K);
         J.H = X.H == Y->H ? X.H : Home();
-      } else
+      } else {
         J.Why = "it points to different things on different paths; use it "
                 "inside each branch, before they join";
+        J.JoinedAt = To;
+      }
     } else {
       J.Why = "it was moved on one path";
     }
@@ -2555,6 +2571,10 @@ void FunctionCheck::alloca_(cir::AllocaOp Op) {
     X.Scope = L->second;
   } else if (Parm) {
     X.VD = Parm;
+    // A parameter is last used in the body, so it may point to what the body's
+    // own block declares ('if (!p) p = &fallback;'). FileRules::body numbers
+    // that block first.
+    X.Scope = "/1/";
   }
   if (X.Pointer) {
     if (X.Name == "__retval") {
@@ -5185,9 +5205,11 @@ std::optional<Rejected> FunctionCheck::run() {
     if (viewOf(A.getAllocaType()))
       Views.push_back(A);
   });
+  NamedViews = !Views.empty();
   if (Fn.getNumArguments() == FD->getNumParams())
     for (const ParmVarDecl *P : FD->parameters())
       if (R.changesView(P->getType())) {
+        NamedViews = true;
         Value A = Fn.getArgument(P->getFunctionScopeIndex());
         auto RT = isPtr(A.getType())
                       ? mlir::dyn_cast<cir::RecordType>(pointee(A.getType()))
@@ -5304,6 +5326,7 @@ std::optional<Rejected> FunctionCheck::run() {
     // Not yet what every path into the block agrees on: a block that fails goes
     // no further, and is run again if what reaches it changes.
     Failure.reset();
+    SplitAt = nullptr;
   }
   if (Failed())
     return Failure;
@@ -5323,8 +5346,102 @@ std::optional<Rejected> FunctionCheck::run() {
 }
 
 //===----------------------------------------------------------------------===//
+// Paths checked apart
+//===----------------------------------------------------------------------===//
+
+/// Give every edge into Join but the first a copy of all that can run after it,
+/// so what follows is checked once per path. The function does the same as
+/// before (safe-c-lean/SafeC/CoreSplit.lean, split_sound), so if the copy
+/// passes, the function is safe. False if Join is in a loop, or if the function
+/// would grow past Limit blocks.
+bool splitPaths(cir::FuncOp Fn, mlir::Block *Join, unsigned Limit) {
+  llvm::SetVector<mlir::Block *> After;
+  After.insert(Join);
+  for (unsigned I = 0; I != After.size(); ++I)
+    for (mlir::Block *To : After[I]->getSuccessors()) {
+      if (To == Join)
+        return false;
+      After.insert(To);
+    }
+  // A label's address or a jump table would still name the first copy.
+  for (mlir::Block *B : After)
+    for (mlir::Operation &Op : *B)
+      if (Op.getNumRegions() || mlir::isa<cir::LabelOp, cir::IndirectBrOp>(Op))
+        return false;
+  SmallVector<std::pair<mlir::Operation *, unsigned>, 4> Edges;
+  for (auto P = Join->pred_begin(), E = Join->pred_end(); P != E; ++P)
+    Edges.push_back({(*P)->getTerminator(), P.getSuccessorIndex()});
+  mlir::Region &Body = Fn.getBody();
+  if (Edges.size() < 2 ||
+      Body.getBlocks().size() + (Edges.size() - 1) * After.size() > Limit)
+    return false;
+  auto OnePath = [](mlir::Block *B, mlir::Operation *Br, unsigned Succ) {
+    mlir::SuccessorOperands Args =
+        mlir::cast<mlir::BranchOpInterface>(Br).getSuccessorOperands(Succ);
+    for (unsigned I = B->getNumArguments(); I--;) {
+      if (!Args[I])
+        continue;
+      B->getArgument(I).replaceAllUsesWith(Args[I]);
+      B->eraseArgument(I);
+      Args.erase(I);
+    }
+  };
+  for (auto [Br, Succ] : Edges)
+    if (!mlir::isa<mlir::BranchOpInterface>(Br))
+      return false;
+  for (auto [Br, Succ] : llvm::drop_begin(Edges)) {
+    mlir::IRMapping Map;
+    for (mlir::Block *B : After) {
+      auto *Copy = new mlir::Block;
+      for (mlir::BlockArgument A : B->getArguments())
+        Map.map(A, Copy->addArgument(A.getType(), A.getLoc()));
+      Body.push_back(Copy);
+      Map.map(B, Copy);
+    }
+    // A use can come before its definition in this order: clone, then rename.
+    SmallVector<mlir::Operation *, 32> Copies;
+    for (mlir::Block *B : After)
+      for (mlir::Operation &Op : *B) {
+        mlir::Operation *C = Op.clone(Map);
+        Map.lookup(B)->push_back(C);
+        Copies.push_back(C);
+      }
+    for (mlir::Operation *C : Copies) {
+      for (mlir::OpOperand &O : C->getOpOperands())
+        O.set(Map.lookupOrDefault(O.get()));
+      for (mlir::BlockOperand &B : C->getBlockOperands())
+        B.set(Map.lookupOrDefault(B.get()));
+    }
+    Br->setSuccessor(Map.lookup(Join), Succ);
+    OnePath(Map.lookup(Join), Br, Succ);
+  }
+  OnePath(Join, Edges.front().first, Edges.front().second);
+  return true;
+}
+
+//===----------------------------------------------------------------------===//
 // The whole file
 //===----------------------------------------------------------------------===//
+
+/// Check one function. If the only thing wrong is that a pointer means
+/// different things on different paths, check the paths apart. An error that
+/// this does not clear is reported as the first check worded it.
+std::optional<Rejected> checkPaths(FileRules &R, cir::CIRGenerator &Gen,
+                                   cir::FuncOp F, const FunctionDecl *Def,
+                                   const RecordMap &Records) {
+  std::optional<Rejected> First;
+  const unsigned Limit = F.getBody().getBlocks().size() * 4 + 64;
+  for (unsigned Splits = 0;; ++Splits) {
+    FunctionCheck Check(R, Gen, F, Def, Records);
+    std::optional<Rejected> Bad = Check.run();
+    if (!Bad)
+      return std::nullopt;
+    if (!First)
+      First = Bad;
+    if (Splits == 8 || !Check.SplitAt || Check.NamedViews || !splitPaths(F, Check.SplitAt, Limit))
+      return First;
+  }
+}
 
 class Consumer : public SemaConsumer {
   CompilerInstance &CI;
@@ -5619,8 +5736,7 @@ void Consumer::HandleTranslationUnit(ASTContext &Ctx) {
     if (!Def || !llvm::is_contained(Functions, Def))
       continue;
     Seen.insert(Def);
-    FunctionCheck Check(R, Gen, F, Def, Records);
-    if (std::optional<Rejected> Bad = Check.run()) {
+    if (std::optional<Rejected> Bad = checkPaths(R, Gen, F, Def, Records)) {
       SourceLocation L = sourceOf(Ctx, Bad->Loc, Def);
       for (mlir::Location A : Bad->Around)
         if (L.isInvalid())
