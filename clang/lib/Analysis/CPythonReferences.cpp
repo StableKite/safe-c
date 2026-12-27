@@ -2538,6 +2538,53 @@ public:
   }
 };
 
+static const DeclRefExpr *builtinException(const Expr *Input, const ASTContext &Ctx);
+
+static const CallExpr *errorIndicatorType(const Expr *Input, const ASTContext &Ctx) {
+  const auto *Call = directCall(Input);
+  return Call && fromCPython(*Call, Ctx, "pyerrors.h") &&
+                 Call->getDirectCallee()->getName() == "PyErr_Occurred" &&
+                 Call->getNumArgs() == 0 &&
+                 isCPythonPointer(Call->getType(), Ctx.getSourceManager(), "_object")
+             ? Call
+             : nullptr;
+}
+
+static bool proveErrorMatch(const CompoundStmt &Body, const ASTContext &Ctx,
+                            llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Guard = dyn_cast<IfStmt>(*(Body.body_begin() + 1));
+  if (!Guard || Guard->getInit() || Guard->getConditionVariable() ||
+      Guard->getElse() || Guard->isConstexpr() || Guard->isConsteval())
+    return false;
+  const auto *Empty =
+      dyn_cast<BinaryOperator>(Guard->getCond()->IgnoreParenImpCasts());
+  const auto *ReturnFalse =
+      dyn_cast_or_null<CXXBoolLiteralExpr>(returnedValue(Guard->getThen()));
+  if (!Empty || Empty->getOpcode() != BO_EQ || !isNullLiteral(Empty->getRHS()) ||
+      !ReturnFalse || ReturnFalse->getValue())
+    return false;
+  const auto *Error = errorIndicatorType(Empty->getLHS(), Ctx);
+  const auto *Result = dyn_cast_or_null<BinaryOperator>(returnedValue(Body.body_back()));
+  if (!Error || !Result || Result->getOpcode() != BO_NE ||
+      !isInteger(Result->getRHS(), 0))
+    return false;
+  const auto *Match = directCall(Result->getLHS());
+  if (!Match || !fromCPython(*Match, Ctx, "pyerrors.h") ||
+      Match->getDirectCallee()->getName() != "PyErr_ExceptionMatches" ||
+      Match->getNumArgs() != 1 || !Ctx.hasSameType(Match->getType(), Ctx.IntTy))
+    return false;
+  const auto *Exception = builtinException(Match->getArg(0), Ctx);
+  if (!Exception)
+    return false;
+
+  // A match requires a pending exception. The early return proves it is set
+  // on the remaining path, and loading the SDK exception class runs no code.
+  Operations.insert(Error);
+  Operations.insert(Match);
+  Operations.insert(Exception);
+  return true;
+}
+
 static bool proveErrorIndicator(const FunctionDecl &Fn, const CompoundStmt &Body,
                                 llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   if (Fn.getNumParams() || (Body.size() != 2 && Body.size() != 3))
@@ -2550,17 +2597,20 @@ static bool proveErrorIndicator(const FunctionDecl &Fn, const CompoundStmt &Body
   const QualType Result = Fn.getReturnType();
   const Stmt *Action = *(Body.body_begin() + 1);
   const CallExpr *Call = nullptr;
+  if (Body.size() == 3 && Result->isBooleanType()) {
+    if (!proveErrorMatch(Body, Ctx, Operations))
+      return false;
+    Operations.insert(Attached);
+    return true;
+  }
   if (Body.size() == 2 && Result->isBooleanType()) {
     // The error type is borrowed from the thread state. It may only be
     // compared to null here because clearing the indicator can invalidate it.
     const auto *Check = dyn_cast_or_null<BinaryOperator>(returnedValue(Action));
     if (!Check || Check->getOpcode() != BO_NE || !isNullLiteral(Check->getRHS()))
       return false;
-    Call = directCall(Check->getLHS());
-    if (!Call || !fromCPython(*Call, Ctx, "pyerrors.h") ||
-        Call->getDirectCallee()->getName() != "PyErr_Occurred" ||
-        Call->getNumArgs() ||
-        !isCPythonPointer(Call->getType(), Ctx.getSourceManager(), "_object"))
+    Call = errorIndicatorType(Check->getLHS(), Ctx);
+    if (!Call)
       return false;
   } else if (Body.size() == 2 && Result->isVoidType()) {
     Call = directCall(Action);
@@ -2600,7 +2650,8 @@ static const DeclRefExpr *builtinException(const Expr *Input, const ASTContext &
   const StringRef Name = Exception->getName();
   if (Name != "PyExc_AttributeError" && Name != "PyExc_BufferError" &&
       Name != "PyExc_ImportError" && Name != "PyExc_IndexError" &&
-      Name != "PyExc_KeyError" && Name != "PyExc_ReferenceError" &&
+      Name != "PyExc_KeyError" && Name != "PyExc_MemoryError" &&
+      Name != "PyExc_ReferenceError" && Name != "PyExc_UnicodeEncodeError" &&
       Name != "PyExc_NotImplementedError" && Name != "PyExc_OverflowError" &&
       Name != "PyExc_RuntimeError" && Name != "PyExc_SystemError" &&
       Name != "PyExc_TypeError" && Name != "PyExc_ValueError")
