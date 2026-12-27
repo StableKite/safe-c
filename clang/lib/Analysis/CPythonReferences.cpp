@@ -174,7 +174,7 @@ bool hasMarker(const Decl &D, StringRef Key) {
 
 enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
-  DeallocEntry, ErrorIndicator
+  DeallocEntry, ErrorIndicator, ModuleMember
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -194,6 +194,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::DeallocEntry;
   if (hasMarker(Function, "safe_cxx.cpython.error_indicator"))
     return AdapterKind::ErrorIndicator;
+  if (hasMarker(Function, "safe_cxx.cpython.module_member"))
+    return AdapterKind::ModuleMember;
   return AdapterKind::None;
 }
 
@@ -2700,6 +2702,61 @@ public:
   }
 };
 
+// PyModule_AddObjectRef installs its own claim on success. A const owner
+// lends its value to this call while keeping the original claim on both edges.
+static bool proveModuleMember(const FunctionDecl &Fn, const CompoundStmt &Body,
+                              llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  ASTContext &Ctx = Fn.getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  if (Fn.getNumParams() != 2 || !Ctx.hasSameType(Fn.getReturnType(), Ctx.IntTy) ||
+      Body.size() != 3)
+    return false;
+  const auto *Module = Fn.getParamDecl(0);
+  const auto *Owner = Fn.getParamDecl(1);
+  QualType OwnerReference = Owner->getType();
+  QualType OwnerType = OwnerReference.getNonReferenceType();
+  const auto *Record = OwnerType->getAsCXXRecordDecl();
+  if (!isCPythonPointer(Module->getType(), SM, "_object") ||
+      !OwnerReference->isLValueReferenceType() || !OwnerType.isConstQualified() ||
+      OwnerType.isVolatileQualified() || !Record || !isProvenOwner(*Record))
+    return false;
+  const auto *Attached = attachmentCheck(Body.body_front(), Ctx);
+  const auto *Guard = dyn_cast<IfStmt>(Body.body_begin()[1]);
+  if (!Attached || !Guard || Guard->getInit() || Guard->getConditionVariable() ||
+      Guard->getElse() || Guard->isConstexpr() || Guard->isConsteval())
+    return false;
+  const auto *Test = dyn_cast<BinaryOperator>(Guard->getCond()->IgnoreParenImpCasts());
+  const auto *Failure = returnedValue(Guard->getThen());
+  const auto *Minus = Failure ? dyn_cast<UnaryOperator>(Failure->IgnoreParenImpCasts()) : nullptr;
+  if (!Test || Test->getOpcode() != BO_EQ || directVariable(Test->getLHS()) != Module ||
+      !isNullLiteral(Test->getRHS()) || !Minus || Minus->getOpcode() != UO_Minus ||
+      !isInteger(Minus->getSubExpr(), 1))
+    return false;
+  const auto *Add = directCall(returnedValue(Body.body_back()));
+  if (!Add || !fromCPython(*Add, Ctx, "modsupport.h") || Add->getNumArgs() != 3 ||
+      Add->getDirectCallee()->getName() != "PyModule_AddObjectRef" ||
+      directVariable(Add->getArg(0)) != Module)
+    return false;
+  const auto *API = Add->getDirectCallee();
+  if (!Ctx.hasSameType(API->getReturnType(), Ctx.IntTy) ||
+      !isCPythonPointer(API->getParamDecl(0)->getType(), SM, "_object") ||
+      !Ctx.hasSameType(API->getParamDecl(1)->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())) ||
+      !isCPythonPointer(API->getParamDecl(2)->getType(), SM, "_object"))
+    return false;
+  const auto *Name = dyn_cast<StringLiteral>(Add->getArg(1)->IgnoreParenImpCasts());
+  const auto *Get = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Add->getArg(2)));
+  const auto *Method = Get ? Get->getMethodDecl() : nullptr;
+  if (!Name || !Name->isOrdinary() || !Method ||
+      Method->getParent()->getCanonicalDecl() != Record->getCanonicalDecl() ||
+      !Method->getIdentifier() || Method->getName() != "get" || Get->getNumArgs() ||
+      directVariable(Get->getImplicitObjectArgument()) != Owner)
+    return false;
+  Operations.insert(Attached);
+  Operations.insert(Get);
+  Operations.insert(Add);
+  return true;
+}
+
 static bool proveAdapter(const FunctionDecl &Function,
                          llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
@@ -2719,6 +2776,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveFinalizationAdapter(Function, *Body, Operations);
   if (Kind == AdapterKind::ErrorIndicator)
     return proveErrorIndicator(Function, *Body, Operations);
+  if (Kind == AdapterKind::ModuleMember)
+    return proveModuleMember(Function, *Body, Operations);
   if (Body->size() != 1)
     return false;
   const Expr *Result = returnedValue(*Body->body_begin());
@@ -2739,7 +2798,8 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
     return false;
   case AdapterKind::ModuleState:
   case AdapterKind::ErrorIndicator:
-    // Neither helper transfers a reference claim. The ordinary call and
+  case AdapterKind::ModuleMember:
+    // These helpers do not transfer the caller's claim. The ordinary call and
     // lifetime checks still apply to the validated interface.
     return !hasProvenCPythonAdapter(Function);
   default:
