@@ -7405,7 +7405,15 @@ public:
     checkTrustedTargets(CE, FD, Args);
     if (!ClosedCPythonReferenceOperations.contains(CE)) {
       const auto *Method = dyn_cast<CXXMethodDecl>(FD);
-      if ((Method && safe_cxx::cpython::declaresReferenceOwner(*Method->getParent())) ||
+      const bool CheckedOwnerCall = Method &&
+          ((Method->isCopyAssignmentOperator() &&
+            lifetimes::implicitObjectParamIsLifetimeBound(Method)) ||
+           (Method->getIdentifier() && Method->getName() == "get" &&
+            lifetimes::implicitObjectParamIsLifetimeBound(Method))) &&
+          safe_cxx::cpython::hasProvenScopedReferenceOperations(*Method->getParent()) &&
+          safe_cxx::cpython::isProvenReferenceMember(*Method);
+      if ((Method && safe_cxx::cpython::declaresReferenceOwner(*Method->getParent()) &&
+           !CheckedOwnerCall) ||
           safe_cxx::cpython::declaresOwnedReturn(*FD) ||
           safe_cxx::cpython::requiresCheckedCPythonAdapterCall(*FD))
         ban(S, Rule::NotOnLibraryList, CE->getBeginLoc(),
@@ -7430,7 +7438,10 @@ public:
     if (ClosedCPythonReferenceOperations.contains(CE) ||
         safe_cxx::cpython::isProvenEmptyOwnerInitialization(*CE))
       return true;
-    if (safe_cxx::cpython::declaresReferenceOwner(*Ctor->getParent()))
+    const bool CheckedOwnerCopy = Ctor->isCopyOrMoveConstructor() &&
+        safe_cxx::cpython::hasProvenScopedReferenceOperations(*Ctor->getParent()) &&
+        safe_cxx::cpython::isProvenReferenceMember(*Ctor);
+    if (safe_cxx::cpython::declaresReferenceOwner(*Ctor->getParent()) && !CheckedOwnerCopy)
       ban(S, Rule::NotOnLibraryList, CE->getBeginLoc(),
           "construction of a CPython reference owner without a proven input claim",
           "construct the owner from a verified strong reference or a null value");
@@ -10017,6 +10028,15 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
     if (!Unsafe && !locksFirst(MD) && namesOwnField(MD))
       refuse(S, MD->getLocation(), Rule::MonitorMethodDoesNotLockFirst);
   }
+  const auto *ReferenceMethod = dyn_cast<CXXMethodDecl>(D);
+  const auto *ReferenceCtor = dyn_cast<CXXConstructorDecl>(D);
+  // The verified operation is checked while other inline bodies are still
+  // being parsed. Only this operation's own parameter and result can use
+  // its local proof. Callers must still prove the complete owner class.
+  const bool CheckedReferenceSpecialMember = ReferenceMethod &&
+      (ReferenceMethod->isCopyAssignmentOperator() ||
+       (ReferenceCtor && ReferenceCtor->isCopyOrMoveConstructor())) &&
+      safe_cxx::cpython::isProvenReferenceMember(*ReferenceMethod);
   if (const auto *FD = dyn_cast<FunctionDecl>(D)) {
     checkLifetimeBoundSignature(S, FD);
     // The caller destroys a by-value parameter after the callee's locals and
@@ -10034,6 +10054,7 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
     // rest of it.
     if (const auto *MD = dyn_cast<CXXMethodDecl>(FD);
         MD && MD->isUserProvided() &&
+        !CheckedReferenceSpecialMember &&
         !((lifetimes::isSafeCXXOwnerClass(MD->getParent()) ||
            isTrustedClass(MD->getParent())) &&
           isSuppressed(MD)) &&
@@ -10130,7 +10151,7 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
     // (the lifetime checker holds it to that), and callers take it to
     // borrow those arguments.
     for (const ParmVarDecl *P : FD->parameters())
-      if (isMutableBorrowRef(P->getType()) &&
+      if (!CheckedReferenceSpecialMember && isMutableBorrowRef(P->getType()) &&
           !isUnchangedForwardingRef(S, FD, P) &&
           !lifetimes::isSafeCXXOutParam(FD, P))
         refuse(S, P->getLocation(), Rule::ParamRepointsCallerView,
@@ -10152,14 +10173,15 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
       bool Callable = (PRD && PRD->isLambda()) ||
                       stdRecordName(PObj) == "function" ||
                       stdRecordName(PObj) == "move_only_function";
-      if (!Callable && ((containsBorrow(PT) && !isTrackedBorrow(PT)) ||
+      if (!CheckedReferenceSpecialMember && !Callable &&
+          ((containsBorrow(PT) && !isTrackedBorrow(PT)) ||
                         (PT->isReferenceType() && containsBorrow(PObj) &&
                          !isTrackedBorrow(PObj))))
         refuse(S, P->getLocation(), Rule::ParameterWhoseTypeHoldsBorrowInside,
                {PT.getNonReferenceType().getUnqualifiedType().getAsString(
                    S.getPrintingPolicy())});
     }
-    if (isMutableBorrowRef(FD->getReturnType()))
+    if (!CheckedReferenceSpecialMember && isMutableBorrowRef(FD->getReturnType()))
       refuse(S, FD->getLocation(), Rule::ReturningNonConstReferenceReferencePointer);
     for (const ParmVarDecl *P : FD->parameters())
       if (P->hasDefaultArg() && !P->hasUnparsedDefaultArg() &&

@@ -315,7 +315,11 @@ bool proveSlotBody(const FunctionDecl &Function, const Expr *Returned,
   return true;
 }
 
-enum class OwnerMethod { Invalid, Adopt, Drop, Get, Reset, Release, Deleted };
+enum class OwnerMethod { Invalid, Adopt, Drop, Get, Reset, Release, Copy, Move, Assign, Deleted };
+
+bool declaresCopyableOwner(const CXXRecordDecl &Record) {
+  return hasMarker(Record, "safe_cxx.cpython.copyable_reference");
+}
 
 OwnerMethod ownerMethod(const CXXMethodDecl &Method, QualType Pointer) {
   if (Method.isImplicit() || Method.isVirtual() || Method.isStatic() ||
@@ -333,6 +337,20 @@ OwnerMethod ownerMethod(const CXXMethodDecl &Method, QualType Pointer) {
       Method.getRefQualifier() != RQ_None || Method.isVolatile())
     return OwnerMethod::Invalid;
   ASTContext &Ctx = Method.getASTContext();
+  if (declaresCopyableOwner(*Method.getParent()) && Method.getNumParams() == 1) {
+    QualType RecordType = Ctx.getCanonicalTagType(Method.getParent());
+    QualType Input = Method.getParamDecl(0)->getType();
+    if (Ctor && Ctor->isCopyConstructor() &&
+        Ctx.hasSameType(Input, Ctx.getLValueReferenceType(RecordType.withConst())))
+      return OwnerMethod::Copy;
+    if (Ctor && Ctor->isMoveConstructor() &&
+        Ctx.hasSameType(Input, Ctx.getRValueReferenceType(RecordType)))
+      return OwnerMethod::Move;
+    if (Method.isCopyAssignmentOperator() && !Method.isConst() &&
+        Ctx.hasSameType(Input, RecordType) &&
+        Ctx.hasSameType(Method.getReturnType(), Ctx.getLValueReferenceType(RecordType)))
+      return OwnerMethod::Assign;
+  }
   bool AcceptsPointer = Method.getNumParams() == 1 &&
       Ctx.hasSameType(Method.getParamDecl(0)->getType(), Pointer);
   if (Ctor)
@@ -359,7 +377,8 @@ OwnerMethod ownerMethod(const CXXMethodDecl &Method, QualType Pointer) {
 const FieldDecl *ownerField(const CXXRecordDecl &Record,
                            bool VerifyInitializer = true) {
   const CXXRecordDecl *Definition = Record.getDefinition();
-  if (!Definition || !hasMarker(*Definition, "safe_cxx.cpython.reference") ||
+  if (!Definition || (!hasMarker(*Definition, "safe_cxx.cpython.reference") &&
+                      !declaresCopyableOwner(*Definition)) ||
       !Definition->hasAttr<FinalAttr>() || Definition->isUnion() ||
       Definition->getNumBases() || Definition->isDependentType() ||
       Definition->friend_begin() != Definition->friend_end())
@@ -390,8 +409,9 @@ const FieldDecl *ownerField(const CXXRecordDecl &Record,
       return nullptr;
     Seen[Index] = true;
   }
+  const auto Last = declaresCopyableOwner(*Definition) ? OwnerMethod::Deleted : OwnerMethod::Copy;
   for (unsigned Index = static_cast<unsigned>(OwnerMethod::Adopt);
-       Index < static_cast<unsigned>(OwnerMethod::Deleted); ++Index)
+       Index < static_cast<unsigned>(Last); ++Index)
     if (!Seen[Index])
       return nullptr;
   if (Definition->hasSimpleCopyConstructor() || Definition->hasSimpleMoveConstructor() ||
@@ -406,6 +426,21 @@ bool namesStorage(const Expr *Value, const FieldDecl &Storage) {
   const auto *Member = dyn_cast<MemberExpr>(Value->IgnoreParenImpCasts());
   return Member && Member->getMemberDecl() == &Storage &&
          isa<CXXThisExpr>(Member->getBase()->IgnoreParenImpCasts());
+}
+
+bool namesParameterStorage(const Expr *Value, const FieldDecl &Storage,
+                           const ParmVarDecl *Parameter) {
+  const auto *Member = Value ? dyn_cast<MemberExpr>(Value->IgnoreParenImpCasts()) : nullptr;
+  return Member && Member->getMemberDecl() == &Storage &&
+         directVariable(Member->getBase()) == Parameter;
+}
+
+const Expr *assignedParameterStorage(const Stmt *Item, const FieldDecl &Storage,
+                                     const ParmVarDecl *Parameter) {
+  const auto *Assign = dyn_cast<BinaryOperator>(Item);
+  return Assign && Assign->getOpcode() == BO_Assign &&
+                 namesParameterStorage(Assign->getLHS(), Storage, Parameter)
+             ? Assign->getRHS() : nullptr;
 }
 
 const Expr *assignedStorage(const Stmt *Item, const FieldDecl &Storage) {
@@ -434,12 +469,64 @@ const VarDecl *saveStorage(const Stmt *Item, const FieldDecl &Storage) {
 }
 
 bool proveOwnerMethod(const CXXMethodDecl &Method, const FieldDecl &Storage,
-                      const Expr *&Drop) {
+                      llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Method.getBody());
   if (!Body)
     return false;
   OwnerMethod Kind = ownerMethod(Method, Storage.getType());
   auto Items = Body->body_begin();
+  if (Kind == OwnerMethod::Copy) {
+    // Both the empty path and the checked retain must leave one valid claim
+    // in the destination. The source remains an owner on either path.
+    if (Body->size() != 3 || !Storage.hasInClassInitializer() ||
+        !isNullLiteral(Storage.getInClassInitializer()))
+      return false;
+    const auto &Ctor = cast<CXXConstructorDecl>(Method);
+    if (Ctor.getNumCtorInitializers() != 1 || (*Ctor.init_begin())->isWritten())
+      return false;
+    const auto *Source = Method.getParamDecl(0);
+    const auto *Guard = dyn_cast<IfStmt>(Items[0]);
+    const auto *Compare = Guard ? dyn_cast<BinaryOperator>(Guard->getCond()) : nullptr;
+    const auto *Return = Guard ? dyn_cast<ReturnStmt>(Guard->getThen()) : nullptr;
+    const auto *Attached = attachmentCheck(Items[1], Method.getASTContext());
+    const auto *Retain = directCall(assignedStorage(Items[2], Storage));
+    if (!Guard || Guard->getInit() || Guard->getConditionVariable() || Guard->getElse() ||
+        !Compare || Compare->getOpcode() != BO_EQ || !isNullLiteral(Compare->getRHS()) ||
+        !namesParameterStorage(Compare->getLHS(), Storage, Source) || !Return ||
+        Return->getRetValue() || !Attached || !Retain ||
+        operation(Retain, Method.getASTContext()) != Operation::Retain ||
+        !namesParameterStorage(Retain->getArg(0), Storage, Source))
+      return false;
+    Operations.insert(Attached);
+    Operations.insert(Retain);
+    return true;
+  }
+  if (Kind == OwnerMethod::Move) {
+    const auto &Ctor = cast<CXXConstructorDecl>(Method);
+    if (Body->size() != 1 || Ctor.getNumCtorInitializers() != 1)
+      return false;
+    const auto *Init = *Ctor.init_begin();
+    const auto *Source = Method.getParamDecl(0);
+    return Init->getMember() == &Storage &&
+           namesParameterStorage(Init->getInit(), Storage, Source) &&
+           isNullLiteral(assignedParameterStorage(Items[0], Storage, Source));
+  }
+  if (Kind == OwnerMethod::Assign) {
+    // The source is already a separate owner, including in self-assignment.
+    // Move the displaced claim to the parameter for ordinary destruction.
+    if (Body->size() != 4)
+      return false;
+    const auto *Source = Method.getParamDecl(0);
+    const auto *Previous = saveStorage(Items[0], Storage);
+    const auto *Replacement = assignedStorage(Items[1], Storage);
+    const auto *Displaced = assignedParameterStorage(Items[2], Storage, Source);
+    const auto *Result = returnedValue(Items[3]);
+    const auto *Self = Result ? dyn_cast<UnaryOperator>(Result->IgnoreParenImpCasts()) : nullptr;
+    return Previous && Displaced && directVariable(Displaced) == Previous &&
+           namesParameterStorage(Replacement, Storage, Source) && Self &&
+           Self->getOpcode() == UO_Deref &&
+           isa<CXXThisExpr>(Self->getSubExpr()->IgnoreParenImpCasts());
+  }
   if (Kind == OwnerMethod::Adopt) {
     const auto &Ctor = cast<CXXConstructorDecl>(Method);
     if (!Body->body_empty() || Ctor.getNumCtorInitializers() != 1)
@@ -458,7 +545,7 @@ bool proveOwnerMethod(const CXXMethodDecl &Method, const FieldDecl &Storage,
     if (!Call || operation(Call, Method.getASTContext()) != Operation::Consume ||
         !namesStorage(Call->getArg(0), Storage))
       return false;
-    Drop = Call;
+    Operations.insert(Call);
     return true;
   }
   if ((Kind != OwnerMethod::Release && Kind != OwnerMethod::Reset) || Body->size() != 3)
@@ -476,7 +563,7 @@ bool proveOwnerMethod(const CXXMethodDecl &Method, const FieldDecl &Storage,
       operation(Call, Method.getASTContext()) != Operation::Consume ||
       directVariable(Call->getArg(0)) != Previous)
     return false;
-  Drop = Call;
+  Operations.insert(Call);
   return true;
 }
 
@@ -532,8 +619,8 @@ bool isProvenOwner(const CXXRecordDecl &Record) {
   for (const CXXMethodDecl *Method : Record.getDefinition()->methods()) {
     if (Method->isImplicit() || Method->isDeleted())
       continue;
-    const Expr *Drop = nullptr;
-    if (!proveOwnerMethod(*Method, *Storage, Drop))
+    llvm::SmallPtrSet<const Expr *, 4> Operations;
+    if (!proveOwnerMethod(*Method, *Storage, Operations))
       return false;
   }
   return true;
@@ -930,8 +1017,9 @@ namespace clang::safe_cxx::cpython {
 
 bool declaresReferenceOwner(const CXXRecordDecl &Record) {
   const CXXRecordDecl *Definition = Record.getDefinition();
-  const Decl &D = Definition ? *Definition : Record;
+  const CXXRecordDecl &D = Definition ? *Definition : Record;
   return hasMarker(D, "safe_cxx.cpython.reference") ||
+         declaresCopyableOwner(D) ||
          hasMarker(D, "safe_cxx.cpython.module_reference");
 }
 
@@ -972,8 +1060,8 @@ bool hasProvenModuleReferenceOperations(const CXXRecordDecl &Record) {
     if (Method->isImplicit() || Method->isDeleted() ||
         (isa<CXXConstructorDecl>(Method) && Method->isDefaulted()))
       continue;
-    const Expr *Drop = nullptr;
-    if (!proveOwnerMethod(*Method, *Storage, Drop))
+    llvm::SmallPtrSet<const Expr *, 4> Operations;
+    if (!proveOwnerMethod(*Method, *Storage, Operations))
       return false;
   }
   return true;
@@ -984,8 +1072,8 @@ bool isProvenReferenceMember(const CXXMethodDecl &Method) {
   const FieldDecl *Storage = ownerField(Record);
   if (!Storage)
     Storage = moduleReferenceField(Record);
-  const Expr *Drop = nullptr;
-  return Storage && proveOwnerMethod(Method, *Storage, Drop);
+  llvm::SmallPtrSet<const Expr *, 4> Operations;
+  return Storage && proveOwnerMethod(Method, *Storage, Operations);
 }
 
 bool declaresOwnedReturn(const FunctionDecl &Function) {
@@ -2919,9 +3007,9 @@ void collectClosedReferenceOperations(
     const FieldDecl *Storage = ownerField(*Method->getParent());
     if (!Storage)
       Storage = moduleReferenceField(*Method->getParent());
-    const Expr *Drop = nullptr;
-    if (Storage && proveOwnerMethod(*Method, *Storage, Drop) && Drop)
-      Out.insert(Drop);
+    llvm::SmallPtrSet<const Expr *, 4> Operations;
+    if (Storage && proveOwnerMethod(*Method, *Storage, Operations))
+      Out.insert(Operations.begin(), Operations.end());
   }
   proveSequence(Function, Out);
 }
