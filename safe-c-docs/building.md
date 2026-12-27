@@ -31,11 +31,15 @@ from source there, with the commands below and CMake 3.26 or newer.
 
 ```sh
 cmake -G Ninja -S llvm -B build -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON \
+  -DCMAKE_CXX_COMPILE_OPTIONS_INSTANTIATE_TEMPLATES_PCH=-fpch-instantiate-templates \
   -DLLVM_ENABLE_PROJECTS=clang -DCLANG_ENABLE_CIR=ON -DLLVM_TARGETS_TO_BUILD=AArch64
 ninja -C build clang
 build/bin/clang -fsafe-c -isysroot $(xcrun --show-sdk-path) example.c
 build/bin/clang++ -fsafe-cxx -std=c++20 -isysroot $(xcrun --show-sdk-path) example.cpp
 ```
+
+The second line is for Apple's Clang, where CMake leaves this flag off. It cuts compile work by about a third. Leave it out
+when building with GCC.
 
 ## What `-fsafe-c` turns on
 

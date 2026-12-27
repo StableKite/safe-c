@@ -67,9 +67,13 @@ New Safe C++ errors go in `clang/include/clang/Sema/SafeCXXErrors.def` and are i
 
 ```sh
 cmake -G Ninja -S llvm -B build.noindex -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON \
+  -DCMAKE_CXX_COMPILE_OPTIONS_INSTANTIATE_TEMPLATES_PCH=-fpch-instantiate-templates \
   -DLLVM_ENABLE_PROJECTS=clang -DCLANG_ENABLE_CIR=ON -DLLVM_TARGETS_TO_BUILD="AArch64;X86"
-ninja -C build.noindex clang opt FileCheck count not split-file   # llvm-lit is in build.noindex/bin already; two lit tests run opt
+ninja -C build.noindex clang opt FileCheck count not split-file llvm-config   # llvm-lit is in build.noindex/bin already; two lit tests run opt
 ```
+
+The second line is for Apple's Clang, where CMake leaves this flag off. It cuts compile work by about a third. Leave it out
+when building with GCC.
 
 `-DCLANG_ENABLE_CIR=ON` is required: without it there is no ownership checker. The first build takes an hour or more; after that,
 a change to `SemaSafeC.cpp` or `SafeCOwnership.cpp` rebuilds in under a minute. macOS (arm64) with Apple's SDK is where everything
