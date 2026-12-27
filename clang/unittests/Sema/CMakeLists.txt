@@ -8,6 +8,7 @@ add_distinct_clang_unittest(SemaTests
   HeuristicResolverTest.cpp
   GslOwnerPointerInference.cpp
   LifetimeBoundImplicitThisTest.cpp
+  SafeCBoundsFactsTest.cpp
   SemaLookupTest.cpp
   SemaModuleTest.cpp
   SemaNoloadLookupTest.cpp

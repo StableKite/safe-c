@@ -22,6 +22,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "SafeCBoundsFacts.h"
 #include "SemaSafeCBounds.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
@@ -64,10 +65,9 @@ static llvm::cl::opt<bool> SafeCBoundsDropProofs(
 
 namespace {
 
-using VarId = unsigned;
-constexpr VarId Zero = 0;
-// Facts beyond this magnitude are dropped, so sums of two never overflow.
-constexpr int64_t Big = int64_t(1) << 61;
+using VarId = safec::DiffFacts::VarId;
+constexpr VarId Zero = safec::DiffFacts::Zero;
+constexpr int64_t Big = safec::DiffFacts::Big;
 
 /// S * V + C, or C alone when V is Zero. S > 0.
 struct Term {
@@ -81,7 +81,7 @@ struct Term {
 };
 
 static bool addOv(int64_t A, int64_t B, int64_t &R) {
-  return llvm::AddOverflow(A, B, R) || R > Big || R < -Big;
+  return safec::DiffFacts::addOv(A, B, R);
 }
 static bool mulOv(int64_t A, int64_t B, int64_t &R) {
   return llvm::MulOverflow(A, B, R) || R > Big || R < -Big;
@@ -120,10 +120,10 @@ static Term negConst(Term A) {
   return Term::cst(-A.C);
 }
 
-/// A closed set of difference constraints: D[(x, y)] = c means x - y <= c.
+/// What is known at one point of the function.
 struct State {
   bool Live = false;
-  llvm::DenseMap<uint64_t, int64_t> D;
+  safec::DiffFacts D;
   /// Local pointers whose ghost offset and count are known, with the bytes one
   /// ghost step stands for.
   llvm::DenseMap<const VarDecl *, int64_t> Unit;
@@ -155,61 +155,17 @@ struct State {
   /// hold a terminator within their bounds ('s.p[s.len - 1] == 0').
   llvm::SmallVector<std::pair<std::string, const VarDecl *>, 1> TermPaths;
 
-  static uint64_t key(VarId X, VarId Y) { return (uint64_t(X) << 32) | Y; }
-  static VarId fst(uint64_t K) { return VarId(K >> 32); }
-  static VarId snd(uint64_t K) { return VarId(K & 0xffffffff); }
-
-  std::optional<int64_t> get(VarId X, VarId Y) const {
-    if (X == Y)
-      return 0;
-    auto It = D.find(key(X, Y));
-    if (It == D.end())
-      return std::nullopt;
-    return It->second;
-  }
+  std::optional<int64_t> get(VarId X, VarId Y) const { return D.get(X, Y); }
 
   /// Adds x - y <= c and closes the set again.
   void addLE(VarId X, VarId Y, int64_t C) {
     if (!Live || C > Big || C < -Big)
       return;
-    if (X == Y) {
-      if (C < 0)
-        Live = false;
-      return;
-    }
-    if (auto Old = get(X, Y); Old && *Old <= C)
-      return;
-    llvm::SmallVector<std::pair<VarId, int64_t>, 8> In{{X, 0}}, Out{{Y, 0}};
-    for (auto &[K, V] : D) {
-      if (snd(K) == X)
-        In.push_back({fst(K), V});
-      if (fst(K) == Y)
-        Out.push_back({snd(K), V});
-    }
-    for (auto [U, A] : In)
-      for (auto [W, B] : Out) {
-        int64_t T, R;
-        if (addOv(A, C, T) || addOv(T, B, R))
-          continue;
-        if (U == W) {
-          if (R < 0) {
-            Live = false;
-            return;
-          }
-          continue;
-        }
-        auto [It, New] = D.try_emplace(key(U, W), R);
-        if (!New)
-          It->second = std::min(It->second, R);
-      }
+    if (X == Y ? C < 0 : !D.add(X, Y, C))
+      Live = false;
   }
   void kill(VarId X) {
-    llvm::SmallVector<uint64_t, 8> Del;
-    for (auto &[K, V] : D)
-      if (fst(K) == X || snd(K) == X)
-        Del.push_back(K);
-    for (uint64_t K : Del)
-      D.erase(K);
+    D.drop(X);
     if (Deps)
       if (auto It = Deps->find(X); It != Deps->end())
         for (auto [Dv, C] : It->second)
@@ -217,25 +173,7 @@ struct State {
   }
   /// x becomes x + k.
   void shift(VarId X, int64_t K) {
-    llvm::SmallVector<std::pair<uint64_t, int64_t>, 8> New;
-    llvm::SmallVector<uint64_t, 8> Del;
-    for (auto &[Key, V] : D) {
-      int64_t R = V;
-      if (fst(Key) == X && addOv(V, K, R)) {
-        Del.push_back(Key);
-        continue;
-      }
-      if (snd(Key) == X && addOv(V, -K, R)) {
-        Del.push_back(Key);
-        continue;
-      }
-      if (fst(Key) == X || snd(Key) == X)
-        New.push_back({Key, R});
-    }
-    for (uint64_t Key : Del)
-      D.erase(Key);
-    for (auto [Key, R] : New)
-      D[Key] = R;
+    D.shift(X, K);
     if (Deps)
       if (auto It = Deps->find(X); It != Deps->end())
         for (auto [Dv, C] : It->second)
@@ -265,16 +203,7 @@ static void joinInto(State &A, const State &B) {
     A = B;
     return;
   }
-  llvm::SmallVector<uint64_t, 8> Del;
-  for (auto &[K, V] : A.D) {
-    auto It = B.D.find(K);
-    if (It == B.D.end())
-      Del.push_back(K);
-    else
-      V = std::max(V, It->second);
-  }
-  for (uint64_t K : Del)
-    A.D.erase(K);
+  A.D.join(B.D);
   llvm::SmallVector<const VarDecl *, 4> DelU;
   for (auto &[VD, U] : A.Unit) {
     auto It = B.Unit.find(VD);
@@ -291,14 +220,7 @@ static void joinInto(State &A, const State &B) {
 static void widen(State &New, const State &Old) {
   if (!Old.Live || !New.Live)
     return;
-  llvm::SmallVector<uint64_t, 8> Del;
-  for (auto &[K, V] : New.D) {
-    auto It = Old.D.find(K);
-    if (It == Old.D.end() || V > It->second)
-      Del.push_back(K);
-  }
-  for (uint64_t K : Del)
-    New.D.erase(K);
+  New.D.widen(Old.D);
   New.keepNonTermOf(Old);
 }
 
@@ -1766,21 +1688,22 @@ private:
     // bound, expanded, in its place. Bounding a positive term from above (a
     // negative one from below) keeps L an upper bound.
     if (Subst < 2)
-      for (auto [V, KV] : L.T)
-        for (auto &[Key, C] : St->D) {
-          VarId Lo = State::fst(Key), Hi = State::snd(Key);
-          VarId W = KV > 0 ? Hi : Lo;
-          if ((KV > 0 ? Lo : Hi) != V || W == Zero || !DerivedOf.count(W) ||
-              L.coef(W) || dependsOn(W, V))
-            continue;
+      for (auto [Var, Coef] : L.T) {
+        VarId V = Var;
+        int64_t KV = Coef;
+        auto Try = [&](VarId W, int64_t C) {
+          if (W == Zero || !DerivedOf.count(W) || L.coef(W) || dependsOn(W, V))
+            return false;
           Lin R = L;
           int64_t KC;
           if (mulOv(C, KV > 0 ? KV : -KV, KC) || addOv(R.C, KC, R.C) ||
               !linVar(R, V, -KV, false) || !linVar(R, W, KV, true))
-            continue;
-          if (provePairs(R, Subst + 1))
-            return true;
-        }
+            return false;
+          return provePairs(R, Subst + 1);
+        };
+        if (KV > 0 ? St->D.anyFrom(V, Try) : St->D.anyTo(V, Try))
+          return true;
+      }
     auto [X, A] = L.T[0];
     Lin R = L;
     R.T.erase(R.T.begin());
@@ -1837,18 +1760,20 @@ private:
     if (Depth > 1)
       return false;
     // A variable equal to a derived one ('w == len - old'): its sum instead.
-    // Only at the top: each step scans every fact.
-    for (auto [V, KV] : Depth == 0 ? L.T : decltype(L.T)())
-      for (auto &[Key, C] : St->D) {
-        VarId W = State::snd(Key);
-        if (C != 0 || State::fst(Key) != V || !DerivedOf.count(W) ||
-            St->get(W, V) != 0 || dependsOn(W, V))
-          continue;
-        Lin R = L;
-        if (linVar(R, V, -KV, false) && linVar(R, W, KV, true) &&
-            proveLin(R, Depth + 1))
-          return true;
-      }
+    // Only at the top: each step looks at every fact on the variable.
+    for (auto [Var, Coef] : Depth == 0 ? L.T : decltype(L.T)()) {
+      VarId V = Var;
+      int64_t KV = Coef;
+      if (St->D.anyFrom(V, [&](VarId W, int64_t C) {
+            if (C != 0 || !DerivedOf.count(W) || St->get(W, V) != 0 ||
+                dependsOn(W, V))
+              return false;
+            Lin R = L;
+            return linVar(R, V, -KV, false) && linVar(R, W, KV, true) &&
+                   proveLin(R, Depth + 1);
+          }))
+        return true;
+    }
     // Put a derived variable back for two of the terms.
     if (L.T.size() < 3)
       return false;
@@ -2681,10 +2606,9 @@ private:
     if (St->ub(T.V))
       return true;
     llvm::SmallVector<VarId, 16> Above;
-    for (auto &[K, C] : St->D) {
-      if (State::fst(K) != T.V || State::snd(K) == Zero)
-        continue;
-      VarId Y = State::snd(K);
+    if (St->D.anyFrom(T.V, [&](VarId Y, int64_t C) {
+      if (Y == Zero)
+        return false;
       int64_t R;
       if (!Vars[Y].Ty.isNull() && maxFits(Vars[Y].Ty, Ty)) {
         if (!addOv(C, T.C, R) && R <= 0)
@@ -2698,7 +2622,9 @@ private:
       if (!addOv(C, T.C, R))
         if (auto U = St->ub(Y); U && !addOv(*U, R, M))
           return true;
-    }
+      return false;
+    }))
+      return true;
     // 'off + 4' after 'n - off >= 8': at most n, through the difference.
     return llvm::any_of(
         Above, [&](VarId Y) { return proveLE(T, Term::var(Y), 0); });
@@ -2762,9 +2688,10 @@ private:
     for (auto [V, K] : F.T)
       if (K > 0) {
         Push(V);
-        for (auto &[Key, C] : St->D)
-          if (State::fst(Key) == V)
-            Push(State::snd(Key));
+        St->D.anyFrom(V, [&](VarId W, int64_t) {
+          Push(W);
+          return false;
+        });
       }
     for (VarId V : Cand) {
       QualType VT = Vars[V].Ty;
@@ -4206,12 +4133,12 @@ private:
     auto It = Deps.find(X);
     if (It != Deps.end() && St->Live) {
       VarId E = Zero;
-      for (auto &[K, C] : St->D)
-        if (C == 0 && State::fst(K) == X && State::snd(K) != Zero &&
-            St->get(State::snd(K), X) == 0 && !dependsOn(State::snd(K), X)) {
-          E = State::snd(K);
-          break;
-        }
+      St->D.anyFrom(X, [&](VarId Y, int64_t C) {
+        if (C != 0 || Y == Zero || St->get(Y, X) != 0 || dependsOn(Y, X))
+          return false;
+        E = Y;
+        return true;
+      });
       if (E != Zero) {
         auto Ds = It->second;
         for (auto [Dv, C] : Ds) {
@@ -4459,7 +4386,10 @@ private:
         else {
           const auto *CAO = cast<CompoundAssignOperator>(BO);
           Term L = Term::var(*X);
-          if (Ctx.hasSameUnqualifiedType(CAO->getComputationLHSType(),
+          // (No type: the right side had an error, already reported.)
+          if (CAO->getComputationLHSType().isNull())
+            ;
+          else if (Ctx.hasSameUnqualifiedType(CAO->getComputationLHSType(),
                                          VD->getType()) ||
               fits(L, CAO->getComputationLHSType()))
             T = binop(BO->getOpcode(), L, evalInt(BO->getRHS()),
@@ -4495,7 +4425,9 @@ private:
           T = evalInt(BO->getRHS());
         } else {
           const auto *CAO = cast<CompoundAssignOperator>(BO);
-          if (Ctx.hasSameUnqualifiedType(CAO->getComputationLHSType(), FT) ||
+          if (CAO->getComputationLHSType().isNull())
+            ;
+          else if (Ctx.hasSameUnqualifiedType(CAO->getComputationLHSType(), FT) ||
               fits(Old, CAO->getComputationLHSType()))
             T = binop(BO->getOpcode(), Old, evalInt(BO->getRHS()),
                       CAO->getComputationResultType(), BO);
