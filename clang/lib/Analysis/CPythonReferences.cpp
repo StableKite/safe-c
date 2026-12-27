@@ -1974,6 +1974,186 @@ void collectModuleInitialization(const FunctionDecl &Fn,
   Operations.insert(Init);
 }
 
+const ClassTemplateSpecializationDecl *methodSpan(QualType T, const SourceManager &SM) {
+  if (T.isNull()) return nullptr;
+  const auto *Span = systemStdType(T.getNonReferenceType(), "span", SM);
+  if (!Span || Span->getTemplateArgs().size() != 2)
+    return nullptr;
+  const TemplateArgument &Element = Span->getTemplateArgs()[0];
+  return Element.getKind() == TemplateArgument::Type &&
+                 sdkRecordName(Element.getAsType(), SM) == "PyMethodDef"
+             ? Span
+             : nullptr;
+}
+
+const Expr *spanValue(const Expr *E, const SourceManager &SM) {
+  for (;;) {
+    E = E ? E->IgnoreParenImpCasts() : nullptr;
+    if (const auto *Cleanup = dyn_cast_or_null<ExprWithCleanups>(E))
+      E = Cleanup->getSubExpr();
+    else if (const auto *Temporary = dyn_cast_or_null<MaterializeTemporaryExpr>(E))
+      E = Temporary->getSubExpr();
+    else if (const auto *Conversion = dyn_cast_or_null<CXXFunctionalCastExpr>(E)) {
+      if (!methodSpan(Conversion->getType(), SM) ||
+          Conversion->getCastKind() != CK_ConstructorConversion)
+        break;
+      E = Conversion->getSubExpr();
+    } else {
+      break;
+    }
+  }
+  return E;
+}
+
+const DeclRefExpr *staticMethodProjection(const Expr *E, ASTContext &Ctx) {
+  const auto &SM = Ctx.getSourceManager();
+  const auto *Projection = directCall(spanValue(E, SM));
+  const auto *Fn = Projection ? Projection->getDirectCallee() : nullptr;
+  if (!Fn || Fn->getNumParams() != 1 || Projection->getNumArgs() != 1 ||
+      !methodSpan(Fn->getReturnType(), SM) || !Fn->hasBody())
+    return nullptr;
+  const auto *Array = Ctx.getAsConstantArrayType(Fn->getParamDecl(0)->getType().getNonReferenceType());
+  if (!Array || Array->getSize().isZero() ||
+      sdkRecordName(Array->getElementType(), SM) != "PyMethodDef")
+    return nullptr;
+  const auto *Table = directVariable(Projection->getArg(0));
+  const auto *Body = dyn_cast<CompoundStmt>(Fn->getBody());
+  if (!Table || !tableDeclaration(*Table) || !Body || Body->size() != 1)
+    return nullptr;
+  const Expr *Result = spanValue(returnedValue(Body->body_front()), SM);
+  // A libc++ span converting constructor copies the pointer and count.
+  if (const auto *Convert = dyn_cast_or_null<CXXConstructExpr>(Result)) {
+    if (Convert->getNumArgs() != 1 || !methodSpan(Convert->getType(), SM) ||
+        !methodSpan(Convert->getArg(0)->getType(), SM) ||
+        !SM.isInSystemHeader(SM.getSpellingLoc(Convert->getConstructor()->getLocation())))
+      return nullptr;
+    Result = spanValue(Convert->getArg(0), SM);
+  }
+  const auto *First = dyn_cast_or_null<CXXMemberCallExpr>(Result);
+  const auto *Method = First ? First->getMethodDecl() : nullptr;
+  const auto *Args = Method ? Method->getTemplateSpecializationArgs() : nullptr;
+  if (!Method || !Method->getIdentifier() || Method->getName() != "first" ||
+      First->getNumArgs() || !Args || Args->size() != 1 ||
+      !SM.isInSystemHeader(SM.getSpellingLoc(Method->getLocation())) ||
+      Args->get(0).getKind() != TemplateArgument::Integral ||
+      Args->get(0).getAsIntegral().getLimitedValue() + 1 != Array->getSize().getLimitedValue())
+    return nullptr;
+  const auto *Original = dyn_cast_or_null<CXXConstructExpr>(
+      spanValue(First->getImplicitObjectArgument(), SM));
+  if (!Original || Original->getNumArgs() != 1 || !methodSpan(Original->getType(), SM) ||
+      !SM.isInSystemHeader(SM.getSpellingLoc(Original->getConstructor()->getLocation())) ||
+      directVariable(Original->getArg(0)) != Fn->getParamDecl(0))
+    return nullptr;
+  return sdkSlotReference(Projection->getArg(0));
+}
+
+class MethodTableReadCheck : public RecursiveASTVisitor<MethodTableReadCheck> {
+  const ParmVarDecl &Param;
+  const SourceManager &SM;
+  llvm::SmallPtrSetImpl<const ParmVarDecl *> &Active;
+  llvm::SmallPtrSet<const VarDecl *, 4> Elements;
+  llvm::SmallPtrSet<const DeclRefExpr *, 8> Reads;
+  llvm::SmallVector<const DeclRefExpr *, 8> Uses;
+  unsigned LambdaDepth = 0;
+
+  void accept(const Expr *E, const VarDecl *Decl) {
+    const auto *Ref = sdkSlotReference(E);
+    if (Ref && Ref->getDecl() == Decl)
+      Reads.insert(Ref);
+  }
+
+public:
+  MethodTableReadCheck(const ParmVarDecl &Param,
+                      llvm::SmallPtrSetImpl<const ParmVarDecl *> &Active)
+      : Param(Param), SM(Param.getASTContext().getSourceManager()), Active(Active) {}
+
+  bool TraverseLambdaExpr(LambdaExpr *E) {
+    ++LambdaDepth;
+    const bool Result = RecursiveASTVisitor::TraverseLambdaExpr(E);
+    --LambdaDepth;
+    return Result;
+  }
+
+  bool VisitCXXForRangeStmt(CXXForRangeStmt *E) {
+    const VarDecl *Element = E->getLoopVariable();
+    if (!LambdaDepth && directVariable(E->getRangeInit()) == &Param &&
+        Element->getType()->isLValueReferenceType() &&
+        sdkRecordName(Element->getType().getNonReferenceType(), SM) == "PyMethodDef") {
+      Elements.insert(Element);
+      accept(E->getRangeInit(), &Param);
+    }
+    return true;
+  }
+
+  bool VisitDeclRefExpr(DeclRefExpr *E) {
+    const auto *Var = dyn_cast<VarDecl>(E->getDecl());
+    if (Var && (Var == &Param || Elements.contains(Var)))
+      Uses.push_back(E);
+    return true;
+  }
+
+  bool VisitImplicitCastExpr(ImplicitCastExpr *E) {
+    const auto *Member = dyn_cast<MemberExpr>(E->getSubExpr()->IgnoreParens());
+    const auto *Element = Member ? directVariable(Member->getBase()) : nullptr;
+    if (!LambdaDepth && E->getCastKind() == CK_LValueToRValue && Element &&
+        Elements.contains(Element) && Member->getMemberDecl()->getName() == "ml_name")
+      accept(Member->getBase(), Element);
+    return true;
+  }
+
+  bool VisitCallExpr(CallExpr *E) {
+    const auto *Target = E->getDirectCallee();
+    if (LambdaDepth || !Target)
+      return true;
+    if (const auto *Member = dyn_cast<CXXMemberCallExpr>(E)) {
+      const auto *Method = Member->getMethodDecl();
+      if (Method && Method->getIdentifier() && Method->getName() == "empty" &&
+          !Member->getNumArgs() && Method->isConst() &&
+          SM.isInSystemHeader(SM.getSpellingLoc(Method->getLocation())))
+        accept(Member->getImplicitObjectArgument(), &Param);
+    }
+    if (fromCPython(*E, Target->getASTContext(), "")) {
+      const StringRef Name = Target->getName();
+      const Expr *Argument = Name == "PyCFunction_NewEx" ? E->getArg(0)
+                           : Name == "PyDescr_NewMethod" ? E->getArg(1) : nullptr;
+      if (const auto *Address = Argument ? addressExpression(Argument) : nullptr) {
+        const auto *Element = directVariable(Address->getSubExpr());
+        if (Element && Elements.contains(Element))
+          accept(Address, Element);
+      }
+    }
+    for (unsigned I = 0; I < E->getNumArgs() && I < Target->getNumParams(); ++I) {
+      const Expr *Argument = spanValue(E->getArg(I), SM);
+      if (const auto *Copy = dyn_cast_or_null<CXXConstructExpr>(Argument)) {
+        if (Copy->getNumArgs() == 1 && methodSpan(Copy->getType(), SM) &&
+            Copy->getConstructor()->isCopyConstructor() &&
+            SM.isInSystemHeader(SM.getSpellingLoc(Copy->getConstructor()->getLocation())))
+          Argument = spanValue(Copy->getArg(0), SM);
+      }
+      if (Argument && directVariable(Argument) == &Param && verifies(*Target, I, Active))
+        accept(Argument, &Param);
+    }
+    return true;
+  }
+
+  static bool verifies(const FunctionDecl &Fn, unsigned Position,
+                       llvm::SmallPtrSetImpl<const ParmVarDecl *> &Active) {
+    const auto *Def = Fn.getDefinition();
+    if (!Def || Position >= Def->getNumParams() || Active.size() == 8)
+      return false;
+    const ParmVarDecl *Parameter = Def->getParamDecl(Position);
+    if (!methodSpan(Parameter->getType(), Fn.getASTContext().getSourceManager()) ||
+        !Active.insert(Parameter).second)
+      return false;
+    MethodTableReadCheck Scan(*Parameter, Active);
+    Scan.TraverseStmt(Def->getBody());
+    Active.erase(Parameter);
+    return llvm::all_of(Scan.Uses, [&](const DeclRefExpr *Use) {
+      return Scan.Reads.contains(Use);
+    });
+  }
+};
+
 // These are late checks so forward declarations and slot tables that follow
 // their callback definitions cannot become unverified ABI assumptions.
 class CPythonRegistrationCheck : public RecursiveASTVisitor<CPythonRegistrationCheck> {
@@ -2117,6 +2297,14 @@ public:
     if (gcParameters(*FD))
       GCCalls.push_back(E);
     for (unsigned I = 0; I < E->getNumArgs() && I < FD->getNumParams(); ++I) {
+      if (methodSpan(FD->getParamDecl(I)->getType(), SM)) {
+        if (const auto *Projection =
+                staticMethodProjection(E->getArg(I), FD->getASTContext())) {
+          llvm::SmallPtrSet<const ParmVarDecl *, 8> Active;
+          if (MethodTableReadCheck::verifies(*FD, I, Active))
+            TableConsumers.insert(Projection);
+        }
+      }
       if (!matchesTypeSpec(*FD->getParamDecl(I))) continue;
       const auto *Ref = typeSpecValueReference(E->getArg(I));
       const auto *Spec = Ref ? dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
