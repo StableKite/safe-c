@@ -66,7 +66,7 @@ async function verdict(name: string, opt = "-O0"): Promise<V> {
   const err = await new Response(p.stderr).text();
   const code = await p.exited;
   if (p.signalCode || /Assertion|PLEASE submit|UNREACHABLE/.test(err)) return "CRASH";
-  if (code !== 0 && here_ && /^[^\n]*error: (.* file not found|call to undeclared function|#error|"|unknown type name '__)/m.test(err.split("\n").find((l) => l.includes("error:")) ?? ""))
+  if (code !== 0 && here_ && /^[^\n]*error: (.* file not found|call to undeclared (library )?function|#error|"|unknown type name '__)/m.test(err.split("\n").find((l) => l.includes("error:")) ?? ""))
     return "ABSENT";
   return code === 0 ? "ACCEPT" : "REJECT";
 }
