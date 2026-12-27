@@ -537,6 +537,41 @@ bool isProvenOwner(const CXXRecordDecl &Record) {
   return true;
 }
 
+class OwnerPresenceChecks : public RecursiveASTVisitor<OwnerPresenceChecks> {
+  llvm::SmallPtrSetImpl<const Expr *> &Operations;
+
+  void check(const Expr *Input) {
+    const auto *Call = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Input));
+    const auto *Method = Call ? Call->getMethodDecl() : nullptr;
+    if (!Method || !Method->getIdentifier() || Method->getName() != "get")
+      return;
+    const CXXRecordDecl &Owner = *Method->getParent();
+    if (isProvenOwner(Owner) ||
+        clang::safe_cxx::cpython::hasProvenModuleReferenceOperations(Owner))
+      Operations.insert(Call);
+  }
+
+public:
+  explicit OwnerPresenceChecks(llvm::SmallPtrSetImpl<const Expr *> &Operations)
+      : Operations(Operations) {}
+
+  bool VisitImplicitCastExpr(ImplicitCastExpr *Cast) {
+    if (Cast->getCastKind() == CK_PointerToBoolean)
+      check(Cast->getSubExpr());
+    return true;
+  }
+
+  bool VisitBinaryOperator(BinaryOperator *Compare) {
+    if (!Compare->isEqualityOp())
+      return true;
+    if (isNullLiteral(Compare->getLHS()))
+      check(Compare->getRHS());
+    if (isNullLiteral(Compare->getRHS()))
+      check(Compare->getLHS());
+    return true;
+  }
+};
+
 bool isReferenceOwner(QualType Type, const ASTContext &Ctx) {
   if (const auto *Record = Type->getAsCXXRecordDecl(); Record && isProvenOwner(*Record))
     return true;
@@ -2750,6 +2785,7 @@ void collectClosedReferenceOperations(
   }
   collectGCOperations(Function, Out);
   collectModuleInitialization(Function, Out);
+  OwnerPresenceChecks(Out).TraverseStmt(Function.getBody());
   MethodEntryOperands(Out).TraverseStmt(Function.getBody());
   AttachedLiteralErrors(Function.getASTContext(), Out).TraverseStmt(Function.getBody());
   if (const auto *Method = dyn_cast<CXXMethodDecl>(&Function)) {

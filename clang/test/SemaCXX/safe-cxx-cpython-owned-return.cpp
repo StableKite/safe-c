@@ -39,7 +39,21 @@ extern "C" OWNED_RETURN PyObject *make_object(PyObject *, PyObject *) {
   return Result.release();
 }
 
+bool compares_presence(const Reference &Owner) {
+  return Owner.get() != nullptr && nullptr != Owner.get();
+}
+
+bool as_condition(const Reference &Owner) {
+  if (Owner.get())
+    return true;
+  return !Owner.get();
+}
+
 #ifdef INVALID
+PyObject *escapes_from_check(const Reference &Owner) {
+  // CHECK: [[@LINE+1]]:{{[0-9]+}}: error: {{.*}}without a proven ownership transition
+  return Owner.get() ? Owner.get() : nullptr;
+}
 // CHECK: [[@LINE+1]]:{{[0-9]+}}: error: {{.*}}unproven CPython owned return
 extern "C" OWNED_RETURN PyObject *borrowed_result(PyObject *, PyObject *Borrowed) {
   return Borrowed;
