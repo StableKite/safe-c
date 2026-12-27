@@ -33,7 +33,7 @@ class, so it can't tell what the call keeps, changes or frees. What to do depend
 To see the other errors first, filter these out. Clang stops after 20 errors unless you raise the limit:
 
 ```console
-$ safec++ -fsyntax-only -ferror-limit=0 file.cpp 2>&1 | grep 'error:' | grep -v SCX0028
+$ safec++ -fsyntax-only -fsafe-c-bounds=proven -ferror-limit=0 file.cpp 2>&1 | grep 'error:' | grep -v SCX0028
 ```
 
 ## Next
