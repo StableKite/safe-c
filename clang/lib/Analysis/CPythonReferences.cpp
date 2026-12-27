@@ -187,7 +187,7 @@ enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
-  MakeBytes, BytesView
+  MakeBytes, BytesView, DescriptorSlot
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -205,6 +205,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::DictionaryReference;
   if (hasMarker(Function, "safe_cxx.cpython.type_slot"))
     return AdapterKind::TypeSlot;
+  if (hasMarker(Function, "safe_cxx.cpython.descriptor_slot"))
+    return AdapterKind::DescriptorSlot;
   if (hasMarker(Function, "safe_cxx.cpython.set_type_attribute"))
     return AdapterKind::SetTypeAttribute;
   if (hasMarker(Function, "safe_cxx.cpython.get_attribute"))
@@ -308,34 +310,45 @@ StringRef slotTypeName(unsigned Id) {
   }
 }
 
+static StringRef cpythonSlotType(const CallExpr &Call, const ASTContext &Ctx) {
+  if (!fromCPython(Call, Ctx, "object.h") ||
+      Call.getDirectCallee()->getName() != "PyType_GetSlot" ||
+      Call.getNumArgs() != 2 || !Ctx.hasSameType(Call.getType(), Ctx.VoidPtrTy) ||
+      !isCPythonPointer(Call.getArg(0)->getType(), Ctx.getSourceManager(), "_typeobject"))
+    return {};
+  const SourceManager &SM = Ctx.getSourceManager();
+  const auto *Id = dyn_cast<IntegerLiteral>(Call.getArg(1)->IgnoreParenImpCasts());
+  if (!Id || Id->getValue().getActiveBits() > 8 ||
+      !(inCPythonHeaders(SM, Id->getLocation(), "typeslots.h") ||
+        inCPythonHeaders(SM, Id->getLocation(), "slots_generated.h")))
+    return {};
+  return slotTypeName(Id->getValue().getZExtValue());
+}
+
 bool proveSlotBody(const FunctionDecl &Function, const Expr *Returned,
                    llvm::SmallPtrSetImpl<const Expr *> &Out,
-                   StringRef RequiredType = {}) {
+                   StringRef RequiredType = {}, const Expr *ProvenDescriptorType = nullptr) {
   ASTContext &Ctx = Function.getASTContext();
   const SourceManager &SM = Ctx.getSourceManager();
   if (Function.getNumParams() != 1 || !Function.getReturnType()->isFunctionPointerType() ||
-      !isCPythonPointer(Function.getParamDecl(0)->getType(), SM, "_typeobject"))
+      (!ProvenDescriptorType && !isCPythonPointer(Function.getParamDecl(0)->getType(), SM, "_typeobject")))
     return false;
   const auto *Cast = dyn_cast<CXXReinterpretCastExpr>(Returned->IgnoreParenImpCasts());
   if (!Cast || !Cast->getTypeInfoAsWritten() || !Ctx.hasSameType(Cast->getType(), Function.getReturnType()))
     return false;
   const auto *Call = directCall(Cast->getSubExpr());
-  if (!Call || !fromCPython(*Call, Ctx, "object.h") ||
-      Call->getDirectCallee()->getName() != "PyType_GetSlot" ||
-      Call->getNumArgs() != 2 ||
-      directVariable(Call->getArg(0)) != Function.getParamDecl(0) ||
-      !Ctx.hasSameType(Call->getType(), Ctx.VoidPtrTy))
+  StringRef Expected = Call ? cpythonSlotType(*Call, Ctx) : StringRef();
+  if (Expected.empty())
     return false;
-  const auto *Id = dyn_cast<IntegerLiteral>(Call->getArg(1)->IgnoreParenImpCasts());
-  if (!Id || Id->getValue().getActiveBits() > 8 ||
-      !(inCPythonHeaders(SM, Id->getLocation(), "typeslots.h") ||
-        inCPythonHeaders(SM, Id->getLocation(), "slots_generated.h")))
+  const Expr *Receiver = Call->getArg(0)->IgnoreParenImpCasts();
+  if (ProvenDescriptorType ? Receiver != ProvenDescriptorType
+                           : directVariable(Receiver) != Function.getParamDecl(0))
     return false;
   TypeLoc Written = Cast->getTypeInfoAsWritten()->getTypeLoc();
   auto Alias = Written.getAs<TypedefTypeLoc>();
   const auto *Decl = Alias ? Alias.getDecl() : nullptr;
-  StringRef Expected = slotTypeName(Id->getValue().getZExtValue());
-  if (Expected.empty() || (!RequiredType.empty() && Expected != RequiredType) ||
+  if ((!RequiredType.empty() && Expected != RequiredType) ||
+      (ProvenDescriptorType && Expected != "descrgetfunc" && Expected != "descrsetfunc") ||
       !Decl || Decl->getName() != Expected || !inCPythonHeaders(SM, Decl->getLocation(), "object.h"))
     return false;
   // The stable ABI specifies the slot identity and its exact function type.
@@ -3345,6 +3358,65 @@ static const VarDecl *localConstant(const Stmt *Item) {
                  !Var->getType().isVolatileQualified() ? Var : nullptr;
 }
 
+static const CXXMemberCallExpr *readDescriptorType(const Expr *Expression, const VarDecl *Owner,
+                                                    const CXXRecordDecl *Record, QualType Claim) {
+  const auto *Read = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Expression));
+  const auto *Getter = Read ? Read->getMethodDecl() : nullptr;
+  return Getter && Getter->getParent()->getCanonicalDecl() == Record->getCanonicalDecl() &&
+                 ownerMethod(*Getter, Claim) == OwnerMethod::Get && Read->getNumArgs() == 0 &&
+                 directVariable(Read->getImplicitObjectArgument()) == Owner ? Read : nullptr;
+}
+
+static bool proveDescriptorSlot(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  if (Fn.getNumParams() != 1 || Body.size() != 5)
+    return false;
+  const ASTContext &Ctx = Fn.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  const auto *Descriptor = Fn.getParamDecl(0);
+  if (!isCPythonPointer(Descriptor->getType(), SM, "_object"))
+    return false;
+  auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *MissingDescriptor = nullReturnGuard(Items[1], BO_EQ);
+  const auto *TypeOwner = localConstant(Items[2]);
+  const auto *TypeRecord = TypeOwner ? TypeOwner->getType()->getAsCXXRecordDecl() : nullptr;
+  if (!Attached || !MissingDescriptor || directVariable(MissingDescriptor->getLHS()) != Descriptor ||
+      !isNullLiteral(MissingDescriptor->getRHS()) || !TypeRecord || !isProvenOwner(*TypeRecord))
+    return false;
+
+  const auto *Init = dyn_cast<CXXConstructExpr>(TypeOwner->getInit()->IgnoreImplicit());
+  const auto *TypeCall = Init && Init->getNumArgs() == 1 ? directCall(Init->getArg(0)) : nullptr;
+  if (!TypeCall || !fromCPython(*TypeCall, Ctx, "abstract.h") ||
+      TypeCall->getDirectCallee()->getName() != "PyObject_Type" || TypeCall->getNumArgs() != 1 ||
+      directVariable(TypeCall->getArg(0)) != Descriptor || !isCPythonPointer(TypeCall->getType(), SM, "_object") ||
+      ownerMethod(*Init->getConstructor(), TypeCall->getType()) != OwnerMethod::Adopt)
+    return false;
+
+  const auto *MissingType = nullReturnGuard(Items[3], BO_EQ);
+  const auto *Test = MissingType ? readDescriptorType(MissingType->getLHS(), TypeOwner, TypeRecord, TypeCall->getType()) : nullptr;
+  const auto *Result = returnedValue(Items[4]);
+  const auto *SlotCast = Result ? dyn_cast<CXXReinterpretCastExpr>(Result->IgnoreParenImpCasts()) : nullptr;
+  const auto *Lookup = SlotCast ? directCall(SlotCast->getSubExpr()) : nullptr;
+  const auto *TypeCast = Lookup && Lookup->getNumArgs() == 2
+                             ? dyn_cast<CXXReinterpretCastExpr>(Lookup->getArg(0)->IgnoreParenImpCasts()) : nullptr;
+  const auto *Read = TypeCast ? readDescriptorType(TypeCast->getSubExpr(), TypeOwner, TypeRecord, TypeCall->getType()) : nullptr;
+  if (!Test || !isNullLiteral(MissingType->getRHS()) || !Read ||
+      !isCPythonPointer(TypeCast->getType(), SM, "_typeobject") ||
+      !proveSlotBody(Fn, Result, Operations, {}, TypeCast))
+    return false;
+
+  // The actual type stays owned until the SDK returns its function pointer.
+  // No borrowed PyTypeObject leaves the sequence, and this permits no dispatch.
+  Operations.insert(Attached);
+  Operations.insert(TypeCall);
+  Operations.insert(Init);
+  Operations.insert(Test);
+  Operations.insert(Read);
+  Operations.insert(TypeCast);
+  return true;
+}
+
 static const CXXMemberCallExpr *checkedBufferMember(const Expr *Expression, const ParmVarDecl *Input,
                                                    const CXXRecordDecl &View, StringRef Member,
                                                    const SourceManager &SM) {
@@ -3766,6 +3838,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveMakeBytes(Function, *Body, Operations);
   if (Kind == AdapterKind::BytesView)
     return proveBytesView(Function, *Body, Operations);
+  if (Kind == AdapterKind::DescriptorSlot)
+    return proveDescriptorSlot(Function, *Body, Operations);
   if (Kind == AdapterKind::ReferenceBorrow)
     return proveReferenceBorrow(Function, *Body, Operations);
   if (Body->size() != 1)
@@ -3795,6 +3869,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::RaiseError:
   case AdapterKind::MakeBytes:
   case AdapterKind::BytesView:
+  case AdapterKind::DescriptorSlot:
   case AdapterKind::ReferenceBorrow:
     // These helpers do not transfer the caller's claim. The ordinary call and
     // lifetime checks still apply to the validated interface.
@@ -3854,7 +3929,14 @@ bool hasIndependentClaimResult(const CallExpr &Call) {
   const FunctionDecl *Callee = Call.getDirectCallee();
   if (!Callee)
     return false;
-  switch (operation(&Call, Callee->getASTContext())) {
+  const ASTContext &Ctx = Callee->getASTContext();
+  // These SDK slot IDs yield code addresses, independent of the storage used
+  // to look them up. The slot proof separately tracks the owner's lifetime,
+  // the exact function type and whether an eventual dispatch is permitted.
+  StringRef Slot = cpythonSlotType(Call, Ctx);
+  if (Slot == "descrgetfunc" || Slot == "descrsetfunc")
+    return true;
+  switch (operation(&Call, Ctx)) {
     case Operation::Scalar:
     case Operation::Unicode:
     case Operation::Retain:
@@ -3882,6 +3964,11 @@ bool provesIndependentClaimResult(const FunctionDecl &Function,
   if (!hasIndependentClaimResult(Call))
     return false;
   llvm::SmallPtrSet<const Expr *, 8> Operations;
+  if (adapterKind(Function) == AdapterKind::DescriptorSlot) {
+    const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
+    return Body && proveDescriptorSlot(Function, *Body, Operations) &&
+           Operations.contains(&Call);
+  }
   proveSequence(Function, Operations);
   return Operations.contains(&Call);
 }
