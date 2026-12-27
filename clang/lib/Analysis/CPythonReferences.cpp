@@ -907,6 +907,18 @@ bool hasProvenScopedReferenceOperations(const CXXRecordDecl &Record) {
   return isProvenOwner(Record);
 }
 
+bool isProvenEmptyOwnerInitialization(const CXXConstructExpr &Init) {
+  const auto *Ctor = Init.getConstructor();
+  if (!Ctor || Ctor->isCopyOrMoveConstructor() || Init.getNumArgs() != 1)
+    return false;
+  const Expr *Input = Init.getArg(0);
+  if (const auto *Default = dyn_cast<CXXDefaultArgExpr>(Input))
+    Input = Default->getExpr();
+  // The checked adopter stores null directly. No existing claim is
+  // consumed and there is no C API call during this construction.
+  return isNullLiteral(Input) && isProvenOwner(*Ctor->getParent());
+}
+
 const FieldDecl *referenceStorage(const CXXRecordDecl &Record) {
   // The field's definition is visited before delayed initializers are parsed.
   // Method and call proofs still require the actual null initializer.

@@ -19,6 +19,7 @@ template <typename PtrType> class SmallPtrSetImpl;
 
 namespace clang {
 class CallExpr;
+class CXXConstructExpr;
 class CXXMethodDecl;
 class CXXRecordDecl;
 class Expr;
@@ -36,6 +37,7 @@ const FieldDecl *referenceStorage(const CXXRecordDecl &Record);
 bool declaresReferenceOwner(const CXXRecordDecl &Record);
 bool isModuleReferenceStorage(const FieldDecl &Field);
 bool hasProvenScopedReferenceOperations(const CXXRecordDecl &Record);
+bool isProvenEmptyOwnerInitialization(const CXXConstructExpr &Init);
 bool hasProvenModuleReferenceOperations(const CXXRecordDecl &Record);
 bool isProvenReferenceMember(const CXXMethodDecl &Method);
 bool declaresOwnedReturn(const FunctionDecl &Function);

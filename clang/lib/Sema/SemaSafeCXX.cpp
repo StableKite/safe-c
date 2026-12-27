@@ -7427,7 +7427,8 @@ public:
     checkUnsafeBufferUsageCallee(Ctor, CE->getBeginLoc());
     if (!SeenConstructs.insert(CE).second)
       return true;
-    if (ClosedCPythonReferenceOperations.contains(CE))
+    if (ClosedCPythonReferenceOperations.contains(CE) ||
+        safe_cxx::cpython::isProvenEmptyOwnerInitialization(*CE))
       return true;
     if (safe_cxx::cpython::declaresReferenceOwner(*Ctor->getParent()))
       ban(S, Rule::NotOnLibraryList, CE->getBeginLoc(),
