@@ -8,6 +8,7 @@
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DDISCARD_RELEASE %s 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DADOPT_LOAN %s 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DADOPT_CALLBACK %s 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DTEMPLATE_ADOPT_WITHOUT_STATE %s 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DCARRIER_NO_TRANSFER %s 2>&1 | FileCheck %s --check-prefix=ASSIGNMENT
 
 // CHECK: error: an unproven CPython reference owner operation
@@ -152,6 +153,24 @@ Reference from_callback() {
     return take(PyFloat_FromDouble(get_number()));
 }
 #endif
+
+template <int Tag> class TemplateClaimCarrier {
+    explicit TemplateClaimCarrier(Reference value) : value_(static_cast<Reference &&>(value)) {}
+    Reference value_;
+
+public:
+    [[clang::annotate("safe_cxx.cpython.reference_adopt")]]
+    static TemplateClaimCarrier adopt(PyObject *object) {
+        return TemplateClaimCarrier(take(object));
+    }
+};
+
+TemplateClaimCarrier<0> from_implicit_template(double value) {
+#ifndef TEMPLATE_ADOPT_WITHOUT_STATE
+    (void) PyThreadState_Get();
+#endif
+    return TemplateClaimCarrier<0>::adopt(PyFloat_FromDouble(value));
+}
 
 class ClaimCarrier {
     explicit ClaimCarrier(Reference value) : value_(static_cast<Reference &&>(value)) {}

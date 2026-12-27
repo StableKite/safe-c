@@ -9965,6 +9965,54 @@ void clang::SafeCXXCheckFileScopeAsm(Sema &S, SourceLocation Loc) {
             "before it"});
 }
 
+namespace {
+bool declaresCPythonReferenceAdoption(const FunctionDecl &Function) {
+  const auto *Member = dyn_cast<CXXMethodDecl>(&Function);
+  if (!Member || !Member->isStatic())
+    return false;
+  for (const auto *Attr : Member->specific_attrs<AnnotateAttr>())
+    if (Attr->getAnnotation() == "safe_cxx.cpython.reference_adopt" &&
+        Attr->args_size() == 0)
+      return true;
+  return false;
+}
+
+class CPythonAdoptionDefinitions
+    : public RecursiveASTVisitor<CPythonAdoptionDefinitions> {
+  Sema &S;
+  const FunctionDecl &Function;
+
+  void instantiate(FunctionDecl &Callee, SourceLocation UseLoc) {
+    if (&Callee == &Function || Callee.isInvalidDecl() || Callee.hasBody() ||
+        Callee.isDependentContext() ||
+        Callee.getTemplateSpecializationKindForInstantiation() !=
+            TSK_ImplicitInstantiation)
+      return;
+    if (const auto *Pattern = Callee.getTemplateInstantiationPattern();
+        Pattern && Pattern->hasBody())
+      S.InstantiateFunctionDefinition(UseLoc, &Callee);
+  }
+
+public:
+  CPythonAdoptionDefinitions(Sema &S, const FunctionDecl &Function)
+      : S(S), Function(Function) {}
+
+  bool VisitCallExpr(CallExpr *Call) {
+    if (auto *Callee = Call->getDirectCallee();
+        Callee && declaresCPythonReferenceAdoption(*Callee))
+      instantiate(*Callee, Call->getExprLoc());
+    return true;
+  }
+
+  bool VisitCXXConstructExpr(CXXConstructExpr *Construction) {
+    if (declaresCPythonReferenceAdoption(Function) &&
+        S.Context.hasSameType(Construction->getType(), Function.getReturnType()))
+      instantiate(*Construction->getConstructor(), Construction->getExprLoc());
+    return true;
+  }
+};
+} // namespace
+
 void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
                                  AnalysisDeclContext &AC) {
   // Its body is only asm, so nothing makes it return.
@@ -10248,6 +10296,10 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
   BanVisitor V(S);
   V.Fn = dyn_cast<FunctionDecl>(D);
   if (V.Fn) {
+    // The reference proof must inspect the real specialization's body,
+    // including the constructor that consumes the reference.
+    CPythonAdoptionDefinitions(S, *V.Fn)
+        .TraverseStmt(const_cast<Stmt *>(V.Fn->getBody()));
     if (safe_cxx::cpython::declaresCPythonGCTraversal(*V.Fn) &&
         !safe_cxx::cpython::hasProvenCPythonGCTraversal(*V.Fn))
       ban(S, Rule::NotOnLibraryList, V.Fn->getLocation(),
