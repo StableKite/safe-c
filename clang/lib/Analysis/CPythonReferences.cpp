@@ -22,6 +22,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Path.h"
+#include <iterator>
 #include <optional>
 
 using namespace clang;
@@ -174,7 +175,8 @@ bool hasMarker(const Decl &D, StringRef Key) {
 
 enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
-  DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease
+  DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
+  ReferenceAdopt
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -186,6 +188,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::ReferenceBorrow;
   if (hasMarker(Function, "safe_cxx.cpython.reference_release"))
     return AdapterKind::ReferenceRelease;
+  if (hasMarker(Function, "safe_cxx.cpython.reference_adopt"))
+    return AdapterKind::ReferenceAdopt;
   if (hasMarker(Function, "safe_cxx.cpython.type_slot"))
     return AdapterKind::TypeSlot;
   if (hasMarker(Function, "safe_cxx.cpython.allocate"))
@@ -631,6 +635,24 @@ bool isProvenOwner(const CXXRecordDecl &Record) {
   return true;
 }
 
+bool nullClaimThrows(const Stmt *Item, const ParmVarDecl *Source) {
+  const auto *Guard = dyn_cast<IfStmt>(Item);
+  const auto *Compare = Guard ? dyn_cast_or_null<BinaryOperator>(Guard->getCond()) : nullptr;
+  const auto *FailureExpr = Guard ? dyn_cast<Expr>(Guard->getThen()) : nullptr;
+  const auto *Failure = FailureExpr ? dyn_cast<CXXThrowExpr>(FailureExpr->IgnoreImplicit()) : nullptr;
+  return Guard && !Guard->getInit() && !Guard->getConditionVariable() && !Guard->getElse() &&
+         !Guard->isConstexpr() && !Guard->isConsteval() && Compare && Compare->getOpcode() == BO_EQ &&
+         isNullLiteral(Compare->getRHS()) && directVariable(Compare->getLHS()) == Source &&
+         Failure && Failure->getSubExpr();
+}
+
+const CXXConstructExpr *returnedClaimConstruction(const Stmt *Item) {
+  const auto *Result = returnedValue(Item);
+  const auto *Cast = Result ? dyn_cast<CXXFunctionalCastExpr>(Result->IgnoreImplicit()) : nullptr;
+  return Cast && Cast->getCastKind() == CK_ConstructorConversion
+             ? dyn_cast<CXXConstructExpr>(Cast->getSubExpr()->IgnoreImplicit()) : nullptr;
+}
+
 bool proveReferenceBorrow(const FunctionDecl &Fn, const CompoundStmt &Body,
                           llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto &Ctx = Fn.getASTContext();
@@ -638,25 +660,11 @@ bool proveReferenceBorrow(const FunctionDecl &Fn, const CompoundStmt &Body,
   if (!Owner || !isProvenOwner(*Owner) || Body.size() != 3 || Fn.getNumParams() != 1)
     return false;
   const auto *Source = Fn.getParamDecl(0);
-  if (!isCPythonPointer(Source->getType(), Ctx.getSourceManager(), "_object"))
-    return false;
-
   auto Items = Body.body_begin();
-  const auto *Guard = dyn_cast<IfStmt>(Items[0]);
-  const auto *Compare = Guard ? dyn_cast_or_null<BinaryOperator>(Guard->getCond()) : nullptr;
-  const auto *FailureExpr = Guard ? dyn_cast<Expr>(Guard->getThen()) : nullptr;
-  const auto *Failure = FailureExpr ? dyn_cast<CXXThrowExpr>(FailureExpr->IgnoreImplicit()) : nullptr;
   const auto *Attached = attachmentCheck(Items[1], Ctx);
-  if (!Guard || Guard->getInit() || Guard->getConditionVariable() || Guard->getElse() ||
-      Guard->isConstexpr() || Guard->isConsteval() || !Compare || Compare->getOpcode() != BO_EQ ||
-      !isNullLiteral(Compare->getRHS()) || directVariable(Compare->getLHS()) != Source ||
-      !Failure || !Failure->getSubExpr() || !Attached)
-    return false;
-
-  const auto *Result = returnedValue(Items[2]);
-  const auto *Cast = Result ? dyn_cast<CXXFunctionalCastExpr>(Result->IgnoreImplicit()) : nullptr;
-  const auto *Init = Cast ? dyn_cast<CXXConstructExpr>(Cast->getSubExpr()->IgnoreImplicit()) : nullptr;
-  if (!Init || Init->getNumArgs() != 1 ||
+  const auto *Init = returnedClaimConstruction(Items[2]);
+  if (!isCPythonPointer(Source->getType(), Ctx.getSourceManager(), "_object") ||
+      !nullClaimThrows(Items[0], Source) || !Attached || !Init || Init->getNumArgs() != 1 ||
       !Ctx.hasSameType(Init->getType(), Fn.getReturnType()) ||
       ownerMethod(*Init->getConstructor(), Source->getType()) != OwnerMethod::Adopt)
     return false;
@@ -669,6 +677,96 @@ bool proveReferenceBorrow(const FunctionDecl &Fn, const CompoundStmt &Body,
   Operations.insert(Retain);
   Operations.insert(Init);
   return true;
+}
+
+bool movesClaimIntoField(const CXXConstructorDecl &Ctor) {
+  const auto *Definition = Ctor.getParent()->getDefinition();
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Ctor.getBody());
+  if (!Definition || Definition->isUnion() || Definition->getNumBases() ||
+      !Body || !Body->body_empty() || Ctor.getNumCtorInitializers() != 1 ||
+      Ctor.getNumParams() != 1 || Ctor.getParamDecl(0)->getType()->isLValueReferenceType())
+    return false;
+  const auto *Destructor = Definition->getDestructor();
+  if (!Destructor || (!Destructor->isImplicit() && !Destructor->isDefaulted()))
+    return false;
+  const auto It = Definition->field_begin();
+  const auto *Init = *Ctor.init_begin();
+  const auto *Field = Init->getMember();
+  if (!Field || It == Definition->field_end() || *It != Field ||
+      std::next(It) != Definition->field_end() || Field->isMutable() ||
+      Field->getAccess() != AS_private || Field->getType().hasQualifiers() ||
+      !Ctor.getASTContext().hasSameType(Field->getType(), Ctor.getParamDecl(0)->getType().getNonReferenceType()))
+    return false;
+  const auto *Owner = Field->getType()->getAsCXXRecordDecl();
+  const auto *Move = dyn_cast<CXXConstructExpr>(Init->getInit()->IgnoreImplicit());
+  const auto *MoveArg = Move && Move->getNumArgs() == 1
+                           ? dyn_cast<CXXStaticCastExpr>(Move->getArg(0)->IgnoreParenImpCasts()) : nullptr;
+  return Owner && isProvenOwner(*Owner) && Move && Move->getConstructor()->isMoveConstructor() &&
+         Move->getConstructor()->getParent()->getCanonicalDecl() == Owner->getCanonicalDecl() &&
+         MoveArg && MoveArg->getCastKind() == CK_NoOp && MoveArg->isXValue() &&
+         MoveArg->getTypeInfoAsWritten()->getType()->isRValueReferenceType() &&
+         directVariable(MoveArg->getSubExpr()) == Ctor.getParamDecl(0);
+}
+
+bool proveReferenceAdopt(const FunctionDecl &Fn,
+                         llvm::SmallPtrSetImpl<const Expr *> &Operations,
+                         unsigned Depth = 0) {
+  const auto &Ctx = Fn.getASTContext();
+  const auto *Owner = Fn.getReturnType()->getAsCXXRecordDecl();
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Fn.getBody());
+  if (Depth == 8 || !Owner || !Body || Body->body_empty() || Fn.getNumParams() != 1 ||
+      Fn.isCXXInstanceMember() || Fn.isVariadic() || Fn.isExternC())
+    return false;
+  const auto *Source = Fn.getParamDecl(0);
+  const auto *Init = returnedClaimConstruction(Body->body_back());
+  if (!isCPythonPointer(Source->getType(), Ctx.getSourceManager(), "_object") ||
+      !Init || Init->getNumArgs() != 1 || !Ctx.hasSameType(Init->getType(), Fn.getReturnType()))
+    return false;
+  if (isProvenOwner(*Owner)) {
+    if (Body->size() != 2 || !nullClaimThrows(Body->body_front(), Source) ||
+        ownerMethod(*Init->getConstructor(), Source->getType()) != OwnerMethod::Adopt ||
+        directVariable(Init->getArg(0)) != Source)
+      return false;
+    Operations.insert(Init);
+    return true;
+  }
+  const auto *Argument = Init->getArg(0)->IgnoreImplicit();
+  if (const auto *Temporary = dyn_cast<MaterializeTemporaryExpr>(Argument))
+    Argument = Temporary->getSubExpr()->IgnoreImplicit();
+  const auto *Transfer = directCall(Argument);
+  const auto *Callee = Transfer ? Transfer->getDirectCallee() : nullptr;
+  llvm::SmallPtrSet<const Expr *, 4> Contents;
+  if (Body->size() != 1 || !movesClaimIntoField(*Init->getConstructor()) ||
+      !Callee || Transfer->getNumArgs() != 1 || directVariable(Transfer->getArg(0)) != Source ||
+      adapterKind(*Callee) != AdapterKind::ReferenceAdopt ||
+      !proveReferenceAdopt(*Callee, Contents, Depth + 1))
+    return false;
+  Operations.insert(Transfer);
+  return true;
+}
+
+void proveReturningAdoption(const FunctionDecl &Fn,
+                           llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Fn.getBody());
+  if (!Body || Body->size() != 2)
+    return;
+  auto Items = Body->body_begin();
+  const auto &Ctx = Fn.getASTContext();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Result = returnedValue(Items[1]);
+  const auto *Adopt = Result ? directCall(Result->IgnoreImplicit()) : nullptr;
+  const auto *Callee = Adopt ? Adopt->getDirectCallee() : nullptr;
+  llvm::SmallPtrSet<const Expr *, 4> Contents;
+  if (!Attached || !Callee || Adopt->getNumArgs() != 1 ||
+      !Ctx.hasSameType(Adopt->getType(), Fn.getReturnType()) ||
+      adapterKind(*Callee) != AdapterKind::ReferenceAdopt || !proveReferenceAdopt(*Callee, Contents))
+    return;
+  const auto *Acquire = directCall(Adopt->getArg(0));
+  if (!Acquire || operation(Acquire, Ctx) != Operation::Long || !scalarInput(Acquire->getArg(0)))
+    return;
+  Operations.insert(Attached);
+  Operations.insert(Acquire);
+  Operations.insert(Adopt);
 }
 
 bool proveReferenceRelease(const FunctionDecl &Fn,
@@ -2951,6 +3049,8 @@ static bool proveAdapter(const FunctionDecl &Function,
   AdapterKind Kind = adapterKind(Function);
   if (Kind == AdapterKind::ReferenceRelease)
     return proveReferenceRelease(Function, Operations);
+  if (Kind == AdapterKind::ReferenceAdopt)
+    return proveReferenceAdopt(Function, Operations);
   if (Kind == AdapterKind::None || !Body || Function.isCXXInstanceMember() ||
       Function.isVariadic() || Function.isExternC() ||
       (Kind != AdapterKind::DeallocEntry &&
@@ -3093,6 +3193,7 @@ void collectClosedReferenceOperations(
   OwnerPresenceChecks(Out).TraverseStmt(Function.getBody());
   MethodEntryOperands(Out).TraverseStmt(Function.getBody());
   AttachedLiteralErrors(Function.getASTContext(), Out).TraverseStmt(Function.getBody());
+  proveReturningAdoption(Function, Out);
   if (const auto *Method = dyn_cast<CXXMethodDecl>(&Function)) {
     const FieldDecl *Storage = ownerField(*Method->getParent());
     if (!Storage)

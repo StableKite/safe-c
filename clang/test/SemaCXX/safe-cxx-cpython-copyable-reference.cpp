@@ -6,6 +6,7 @@
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DNO_BORROW_RETAIN %s 2>&1 | FileCheck %s --check-prefix=ADAPTER
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DRELEASE_WITHOUT_TRANSFER %s 2>&1 | FileCheck %s --check-prefix=ADAPTER
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DDISCARD_RELEASE %s 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DADOPT_LOAN %s 2>&1 | FileCheck %s --check-prefix=TRANSFER
 
 // CHECK: error: an unproven CPython reference owner operation
 // ESCAPE: stack memory associated with local variable
@@ -108,6 +109,37 @@ struct Transfer {
 
 #ifdef DISCARD_RELEASE
 void leak(Transfer &value) { value.release(); }
+#endif
+
+[[clang::annotate("safe_cxx.cpython.reference_adopt")]]
+Reference take(PyObject *object) {
+    if (object == nullptr) throw UnexpectedNull();
+    return Reference(object);
+}
+
+Reference from_number(long number) {
+    (void) PyThreadState_Get();
+    return take(PyLong_FromLong(number));
+}
+
+class ClaimCarrier {
+    explicit ClaimCarrier(Reference value) : value_(static_cast<Reference &&>(value)) {}
+    Reference value_;
+
+public:
+    ~ClaimCarrier() = default;
+
+    [[clang::annotate("safe_cxx.cpython.reference_adopt")]]
+    static ClaimCarrier adopt(PyObject *object) { return ClaimCarrier(take(object)); }
+};
+
+ClaimCarrier carrier_from_number(long number) {
+    (void) PyThreadState_Get();
+    return ClaimCarrier::adopt(PyLong_FromLong(number));
+}
+
+#ifdef ADOPT_LOAN
+Reference invalid_adoption(PyObject *object) { return take(object); }
 #endif
 
 #ifdef BORROW_ESCAPE
