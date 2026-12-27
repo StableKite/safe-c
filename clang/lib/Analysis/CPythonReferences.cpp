@@ -2186,6 +2186,28 @@ class CPythonRegistrationCheck : public RecursiveASTVisitor<CPythonRegistrationC
       TableConsumers.insert(Ref);
   }
 
+  void acceptSDKMethodEntry(const Expr *E) {
+    acceptSDKTableArgument(E, "PyMethodDef");
+    const auto *Address = addressExpression(E);
+    const auto *Entry = Address ? dyn_cast<ArraySubscriptExpr>(
+                                      Address->getSubExpr()->IgnoreParenImpCasts())
+                                : nullptr;
+    if (!Entry)
+      return;
+    const auto *Ref = dyn_cast<DeclRefExpr>(Entry->getBase()->IgnoreParenImpCasts());
+    const auto *Table = Ref ? dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
+    const auto *Index = dyn_cast<IntegerLiteral>(Entry->getIdx()->IgnoreParenImpCasts());
+    if (!Table || !tableDeclaration(*Table) || !Index)
+      return;
+    const auto *Array = Table->getASTContext().getAsConstantArrayType(Table->getType());
+    if (!Array || sdkRecordName(Array->getElementType(), SM) != "PyMethodDef")
+      return;
+    const auto Count = Array->getSize().getLimitedValue();
+    // The final row is the CPython sentinel and cannot describe a method.
+    if (Count > 1 && Index->getValue().getLimitedValue() < Count - 1)
+      TableConsumers.insert(Ref);
+  }
+
 public:
   explicit CPythonRegistrationCheck(const SourceManager &SM) : SM(SM) {}
 
@@ -2322,9 +2344,9 @@ public:
     if (Name == "PyType_GetModuleByDef")
       acceptSDKTableArgument(E->getArg(1), "PyModuleDef");
     if (Name == "PyCFunction_New" || Name == "PyCFunction_NewEx" || Name == "PyCMethod_New")
-      acceptSDKTableArgument(E->getArg(0), "PyMethodDef");
+      acceptSDKMethodEntry(E->getArg(0));
     if (Name == "PyDescr_NewMethod" || Name == "PyDescr_NewClassMethod")
-      acceptSDKTableArgument(E->getArg(1), "PyMethodDef");
+      acceptSDKMethodEntry(E->getArg(1));
 
     if (const auto Position = typeSpecAPIPosition(*E)) {
       const auto *Address = addressExpression(E->getArg(*Position));
