@@ -187,7 +187,7 @@ enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
-  MakeBytes, BytesView, DescriptorSlot
+  MakeBytes, BytesView, DescriptorSlot, ConstructorError
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -207,6 +207,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::TypeSlot;
   if (hasMarker(Function, "safe_cxx.cpython.descriptor_slot"))
     return AdapterKind::DescriptorSlot;
+  if (hasMarker(Function, "safe_cxx.cpython.constructor_error"))
+    return AdapterKind::ConstructorError;
   if (hasMarker(Function, "safe_cxx.cpython.set_type_attribute"))
     return AdapterKind::SetTypeAttribute;
   if (hasMarker(Function, "safe_cxx.cpython.get_attribute"))
@@ -3358,7 +3360,7 @@ static const VarDecl *localConstant(const Stmt *Item) {
                  !Var->getType().isVolatileQualified() ? Var : nullptr;
 }
 
-static const CXXMemberCallExpr *readDescriptorType(const Expr *Expression, const VarDecl *Owner,
+static const CXXMemberCallExpr *readOwnedReference(const Expr *Expression, const VarDecl *Owner,
                                                     const CXXRecordDecl *Record, QualType Claim) {
   const auto *Read = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Expression));
   const auto *Getter = Read ? Read->getMethodDecl() : nullptr;
@@ -3394,13 +3396,13 @@ static bool proveDescriptorSlot(const FunctionDecl &Fn, const CompoundStmt &Body
     return false;
 
   const auto *MissingType = nullReturnGuard(Items[3], BO_EQ);
-  const auto *Test = MissingType ? readDescriptorType(MissingType->getLHS(), TypeOwner, TypeRecord, TypeCall->getType()) : nullptr;
+  const auto *Test = MissingType ? readOwnedReference(MissingType->getLHS(), TypeOwner, TypeRecord, TypeCall->getType()) : nullptr;
   const auto *Result = returnedValue(Items[4]);
   const auto *SlotCast = Result ? dyn_cast<CXXReinterpretCastExpr>(Result->IgnoreParenImpCasts()) : nullptr;
   const auto *Lookup = SlotCast ? directCall(SlotCast->getSubExpr()) : nullptr;
   const auto *TypeCast = Lookup && Lookup->getNumArgs() == 2
                              ? dyn_cast<CXXReinterpretCastExpr>(Lookup->getArg(0)->IgnoreParenImpCasts()) : nullptr;
-  const auto *Read = TypeCast ? readDescriptorType(TypeCast->getSubExpr(), TypeOwner, TypeRecord, TypeCall->getType()) : nullptr;
+  const auto *Read = TypeCast ? readOwnedReference(TypeCast->getSubExpr(), TypeOwner, TypeRecord, TypeCall->getType()) : nullptr;
   if (!Test || !isNullLiteral(MissingType->getRHS()) || !Read ||
       !isCPythonPointer(TypeCast->getType(), SM, "_typeobject") ||
       !proveSlotBody(Fn, Result, Operations, {}, TypeCast))
@@ -3414,6 +3416,117 @@ static bool proveDescriptorSlot(const FunctionDecl &Fn, const CompoundStmt &Body
   Operations.insert(Test);
   Operations.insert(Read);
   Operations.insert(TypeCast);
+  return true;
+}
+
+static bool fixedFormatCall(const CallExpr &Call, const ASTContext &Ctx, StringRef Header,
+                            StringRef Name, unsigned FixedArgs, unsigned TotalArgs) {
+  const auto *API = Call.getDirectCallee();
+  if (!API || !API->getIdentifier() || API->getName() != Name || !API->isVariadic() ||
+      API->isInvalidDecl() || API->getNumParams() != FixedArgs || Call.getNumArgs() != TotalArgs ||
+      !API->getDeclContext()->getRedeclContext()->isTranslationUnit() ||
+      !isCPythonPointer(Call.getType(), Ctx.getSourceManager(), "_object"))
+    return false;
+  for (const FunctionDecl *Decl : API->redecls())
+    if (!inCPythonHeaders(Ctx.getSourceManager(), Decl->getLocation(), Header))
+      return false;
+  return true;
+}
+
+static bool isLiteralText(const Expr *Expression, StringRef Text) {
+  const auto *Value = dyn_cast<StringLiteral>(Expression->IgnoreParenImpCasts());
+  return Value && Value->isOrdinary() && Value->getString() == Text;
+}
+
+static bool proveConstructorTypeName(const CallExpr &Name, const ParmVarDecl &Type,
+                                    const ASTContext &Ctx,
+                                    llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  if (fromCPython(Name, Ctx, "object.h") && Name.getDirectCallee()->getName() == "PyType_GetQualName" &&
+      Name.getNumArgs() == 1 && directVariable(Name.getArg(0)) == &Type)
+    return true;
+  if (!fixedFormatCall(Name, Ctx, "unicodeobject.h", "PyUnicode_FromFormat", 1, 2) ||
+      !isLiteralText(Name.getArg(0), "%s"))
+    return false;
+  const auto *Read = dyn_cast<MemberExpr>(Name.getArg(1)->IgnoreParenImpCasts());
+  const auto *Field = Read ? dyn_cast<FieldDecl>(Read->getMemberDecl()) : nullptr;
+  if (!Field || !Field->getIdentifier() || Field->getName() != "tp_name" || !Read->isArrow() ||
+      directVariable(Read->getBase()) != &Type ||
+      !inCPythonHeaders(Ctx.getSourceManager(), Field->getLocation(), "object.h") ||
+      !Ctx.hasSameType(Read->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())))
+    return false;
+  Operations.insert(Read);
+  return true;
+}
+
+static bool proveConstructorError(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                  llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  if (!Fn.getReturnType()->isVoidType() || Fn.getNumParams() != 2 || Body.size() != 6)
+    return false;
+  const auto *Type = Fn.getParamDecl(0);
+  const auto *Reason = Fn.getParamDecl(1);
+  if (!isCPythonPointer(Type->getType(), SM, "_typeobject") || !Ctx.hasSameType(Reason->getType(), Ctx.BoolTy))
+    return false;
+
+  auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Guard = dyn_cast<IfStmt>(Items[1]);
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *EmptyReturn = Guard ? dyn_cast<ReturnStmt>(Guard->getThen()) : nullptr;
+  const auto *Owner = localConstant(Items[2]);
+  const auto *Record = Owner ? Owner->getType()->getAsCXXRecordDecl() : nullptr;
+  if (!Attached || !Test || Test->getOpcode() != BO_EQ || directVariable(Test->getLHS()) != Type ||
+      !isNullLiteral(Test->getRHS()) || !EmptyReturn || EmptyReturn->getRetValue() ||
+      !Record || !isProvenOwner(*Record))
+    return false;
+
+  const auto *Init = dyn_cast<CXXConstructExpr>(Owner->getInit()->IgnoreImplicit());
+  const auto *Name = Init && Init->getNumArgs() == 1 ? directCall(Init->getArg(0)) : nullptr;
+  if (!Name || !isCPythonPointer(Name->getType(), SM, "_object") ||
+      ownerMethod(*Init->getConstructor(), Name->getType()) != OwnerMethod::Adopt)
+    return false;
+  llvm::SmallPtrSet<const Expr *, 8> Verified;
+  if (!proveConstructorTypeName(*Name, *Type, Ctx, Verified))
+    return false;
+
+  const auto *NameGuard = dyn_cast<IfStmt>(Items[3]);
+  const auto *NameTest = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(NameGuard));
+  const auto *NameReturn = NameGuard ? dyn_cast<ReturnStmt>(NameGuard->getThen()) : nullptr;
+  const auto *FirstRead = NameTest ? readOwnedReference(NameTest->getLHS(), Owner, Record, Name->getType()) : nullptr;
+  if (!NameTest || NameTest->getOpcode() != BO_EQ || !FirstRead || !isNullLiteral(NameTest->getRHS()) ||
+      !NameReturn || NameReturn->getRetValue())
+    return false;
+
+  const auto *Suffix = localConstant(Items[4]);
+  const auto *Choice = Suffix ? dyn_cast<ConditionalOperator>(Suffix->getInit()->IgnoreParenImpCasts()) : nullptr;
+  if (!Choice || directVariable(Choice->getCond()) != Reason ||
+      !isLiteralText(Choice->getTrueExpr(), "() takes no arguments") ||
+      !isLiteralText(Choice->getFalseExpr(), " cannot be constructed"))
+    return false;
+
+  const auto *Discard = dyn_cast<CStyleCastExpr>(Items[5]);
+  const auto *Format = Discard && Discard->getCastKind() == CK_ToVoid ? directCall(Discard->getSubExpr()) : nullptr;
+  if (!Format || !fixedFormatCall(*Format, Ctx, "pyerrors.h", "PyErr_Format", 2, 4) ||
+      !isLiteralText(Format->getArg(1), "%U%s") || directVariable(Format->getArg(3)) != Suffix)
+    return false;
+  const auto *Exception = directVariable(Format->getArg(0));
+  const auto *SecondRead = readOwnedReference(Format->getArg(2), Owner, Record, Name->getType());
+  if (!Exception || !Exception->getIdentifier() || Exception->getName() != "PyExc_TypeError" ||
+      !Exception->hasExternalStorage() || !SecondRead)
+    return false;
+  for (const VarDecl *Decl : Exception->redecls())
+    if (!inCPythonHeaders(SM, Decl->getLocation(), "pyerrors.h"))
+      return false;
+
+  Operations.insert(Verified.begin(), Verified.end());
+  Operations.insert(Attached);
+  Operations.insert(Name);
+  Operations.insert(Init);
+  Operations.insert(FirstRead);
+  Operations.insert(SecondRead);
+  Operations.insert(Format->getArg(0)->IgnoreParenImpCasts());
+  Operations.insert(Format);
   return true;
 }
 
@@ -3840,6 +3953,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveBytesView(Function, *Body, Operations);
   if (Kind == AdapterKind::DescriptorSlot)
     return proveDescriptorSlot(Function, *Body, Operations);
+  if (Kind == AdapterKind::ConstructorError)
+    return proveConstructorError(Function, *Body, Operations);
   if (Kind == AdapterKind::ReferenceBorrow)
     return proveReferenceBorrow(Function, *Body, Operations);
   if (Body->size() != 1)
@@ -3870,6 +3985,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::MakeBytes:
   case AdapterKind::BytesView:
   case AdapterKind::DescriptorSlot:
+  case AdapterKind::ConstructorError:
   case AdapterKind::ReferenceBorrow:
     // These helpers do not transfer the caller's claim. The ordinary call and
     // lifetime checks still apply to the validated interface.
