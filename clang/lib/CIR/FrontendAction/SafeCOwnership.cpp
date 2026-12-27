@@ -202,11 +202,37 @@ struct Fields {
   }
 };
 
+/// A fact that copies of a state share until one of them changes it. Every
+/// branch copies the state, and few statements change more than a fact or two.
+template <class T> class Shared {
+  struct Box : llvm::RefCountedBase<Box> {
+    T V;
+    Box(T V) : V(std::move(V)) {}
+  };
+  llvm::IntrusiveRefCntPtr<Box> P;
+
+public:
+  Shared() = default;
+  Shared(T V) : P(llvm::makeIntrusiveRefCnt<Box>(std::move(V))) {}
+  const T &operator*() const { return P->V; }
+  const T *operator->() const { return &P->V; }
+  /// To change it: this state's own copy.
+  T &edit() {
+    if (!P)
+      P = llvm::makeIntrusiveRefCnt<Box>(T());
+    else if (P->UseCount() != 1)
+      P = llvm::makeIntrusiveRefCnt<Box>(P->V);
+    return P->V;
+  }
+  /// The very same fact, not only an equal one.
+  bool is(const Shared &O) const { return P == O.P; }
+};
+
 struct State {
-  llvm::MapVector<Value, Node> N;
+  llvm::MapVector<Value, Shared<Node>> N;
   // Absent: the variable is not declared on this path. Fields() with nothing
   // empty: nothing known.
-  llvm::DenseMap<Value, Fields> F;
+  llvm::DenseMap<Value, Shared<Fields>> F;
   // The global locks held on this path (canonical declarations, in source
   // order so that equal sets compare equal). Every path into a block must
   // hold the same ones: the lock set is not joined, a difference is an error.
@@ -386,13 +412,15 @@ private:
                                                         : "'" + It->second.Name + "'";
   }
 
-  Node *node(Value V) {
+  const Node *node(Value V) const { return node(*S, V); }
+  /// To change it. Ends what a pointer from node() to the same fact points to.
+  Node *edit(Value V) {
     auto It = S->N.find(V);
-    return It == S->N.end() ? nullptr : &It->second;
+    return It == S->N.end() ? nullptr : &It->second.edit();
   }
   static const Node *node(const State &St, Value V) {
     auto It = St.N.find(V);
-    return It == St.N.end() ? nullptr : &It->second;
+    return It == St.N.end() ? nullptr : &*It->second;
   }
   static bool isAncestor(const State &St, Value A, Value Of) {
     // A chain without a cycle has no more links than there are nodes.
@@ -456,8 +484,8 @@ private:
     return (Name.empty() ? "this pointer" : "'" + Name + "'") + " is " + Is.str() +
            " after " + (Verb ? "it was " : "") + Why.str();
   }
-  Node *live(Value V, const Twine &What) {
-    Node *N = node(V);
+  const Node *live(Value V, const Twine &What) {
+    const Node *N = node(V);
     if (!N)
       fail(SafeCRule::ReadBeforeSet, nameOf(V) + " may be unset here");
     else if (N->K == Node::Dead) {
@@ -496,7 +524,7 @@ private:
   /// when it ends V by changing what V's root owns.
   void kill(Value V, const Twine &Why, StringRef Note = "", StringRef After = "",
             Value From = Value()) {
-    Node *N = node(V);
+    const Node *N = node(V);
     if (!N || N->K == Node::Static)
       return;
     Node::Story T;
@@ -508,21 +536,22 @@ private:
       T.EndAt = Cur->getLoc();
     T.Note = Note.str();
     T.After = After.str();
-    *N = Node();
-    N->Why = Why.str();
-    N->Tell = std::move(T);
+    Node D;
+    D.Why = Why.str();
+    D.Tell = std::move(T);
+    S->N[V] = std::move(D);
   }
   template <class Pred>
   void killIf(Pred P, const Twine &Why, StringRef Note = "", StringRef After = "") {
     SmallVector<Value, 8> Out;
     for (auto &KV : S->N)
-      if (KV.second.K == Node::Borrow && P(KV.first))
+      if (KV.second->K == Node::Borrow && P(KV.first))
         Out.push_back(KV.first);
     // What hangs off one that ends ends too: cut off from its root, nothing
     // could end it later.
     llvm::DenseSet<Value> Ended(Out.begin(), Out.end());
     for (auto &KV : S->N)
-      if (KV.second.K == Node::Borrow && !Ended.contains(KV.first))
+      if (KV.second->K == Node::Borrow && !Ended.contains(KV.first))
         for (Value A : ancestors(*S, KV.first))
           if (Ended.contains(A)) {
             Out.push_back(KV.first);
@@ -563,7 +592,7 @@ private:
   /// Res is the address of a field of the struct Of points to.
   void markField(Value Res, mlir::Operation *Op) {
     auto M = mlir::dyn_cast<cir::GetMemberOp>(Op);
-    Node *N = node(Res);
+    Node *N = edit(Res);
     if (!M || !N || N->K != Node::Borrow)
       return;
     auto RT = mlir::dyn_cast<cir::RecordType>(pointee(M.getAddr().getType()));
@@ -668,7 +697,7 @@ private:
     for (Fields::Path L : leaves(RD)) {
       Fields::Path Full(Prefix.begin(), Prefix.end());
       Full.append(L.begin(), L.end());
-      if (It == S->F.end() || !It->second.empty(Full))
+      if (It == S->F.end() || !It->second->empty(Full))
         return Full;
     }
     return std::nullopt;
@@ -678,13 +707,13 @@ private:
     if (Prefix.empty()) {
       if (Empty) {
         S->F[Root] = Fields();
-        S->F[Root].AllEmpty = true;
+        S->F[Root].edit().AllEmpty = true;
       } else {
         S->F[Root] = Fields();
       }
       return;
     }
-    Fields &Fs = S->F[Root];
+    Fields &Fs = S->F[Root].edit();
     for (Fields::Path L : leaves(placeRecord(Root, Prefix))) {
       Fields::Path Full(Prefix.begin(), Prefix.end());
       Full.append(L.begin(), L.end());
@@ -737,7 +766,7 @@ private:
   /// The owners a return would lose: variables, and results never kept.
   void leaks() {
     for (auto &KV : S->N) {
-      if (!holds(KV.second))
+      if (!holds(*KV.second))
         continue;
       auto VIt = Vars.find(KV.first);
       bool Var = VIt != Vars.end() && VIt->second.Owned && !VIt->second.Name.empty();
@@ -746,13 +775,13 @@ private:
       bool Result = !Var && X && X->K == Val::Owner && !(X->Took && KV.first.use_empty());
       if (Var && lost(KV.first, "when the function returns"))
         return;
-      if (Result && holds(KV.second) && KV.second.Awaits)
+      if (Result && holds(*KV.second) && KV.second->Awaits)
         return fail(SafeCRule::MayLeak,
                     "if 'realloc' fails, the block it was given is still "
                     "allocated and nothing holds it; put the block in an "
                     "'_Owned' variable first, and free that where the result is "
                     "null");
-      if (Result && holds(KV.second))
+      if (Result && holds(*KV.second))
         return fail(SafeCRule::MayLeak,
                     "this call's result owns memory that is never freed; keep it in an "
                     "'_Owned' variable and free it, or cast it to (void) only if it "
@@ -852,7 +881,7 @@ private:
   /// pool handed out lives on; a borrow of the pool's own fields still ends.
   void mutate(Value V, const Twine &Why, StringRef Act, StringRef After,
               bool KeepBlocks = false) {
-    Node *N = live(V, "change");
+    const Node *N = live(V, "change");
     if (!N)
       return;
     if (N->K == Node::Static)
@@ -1099,28 +1128,28 @@ private:
   /// names another pool now.
   void forgetHomes(Value A) {
     for (auto &KV : S->N)
-      if (KV.second.H.Root == A)
-        KV.second.H = Home();
+      if (KV.second->H.Root == A)
+        KV.second.edit().H = Home();
   }
   /// V is about to mean something else: its borrows now hang off its parent.
   void reparent(Value V) {
-    Node *N = node(V);
+    const Node *N = node(V);
     Value P = N ? N->Parent : Value();
     // (What was made from a block is still inside it.)
     bool Blk = inBlock(V);
     for (auto &KV : S->N)
-      if (KV.second.Parent == V) {
+      if (KV.second->Parent == V) {
         if (P) {
-          KV.second.hang(P);
-          KV.second.Block |= Blk;
+          KV.second.edit().hang(P);
+          KV.second.edit().Block |= Blk;
         } else {
           KV.second = Node();
-          KV.second.Why = "its source was reassigned";
+          KV.second.edit().Why = "its source was reassigned";
         }
       }
   }
   void moveOwner(Value V, const Twine &Why) {
-    Node *N = live(V, Why);
+    const Node *N = live(V, Why);
     if (!N)
       return;
     if (N->K != Node::Own)
@@ -1137,10 +1166,10 @@ private:
     }
     killDescendants(V, W, Note);
     S->N[V] = Node();
-    S->N[V].Why = W;
+    S->N[V].edit().Why = W;
     if (Cur && !Note.empty()) {
-      S->N[V].Tell.EndAt = Cur->getLoc();
-      S->N[V].Tell.Note = Note;
+      S->N[V].edit().Tell.EndAt = Cur->getLoc();
+      S->N[V].edit().Tell.Note = Note;
     }
   }
   /// written(), and a parameter by its name: a root is often the parameter
@@ -1420,7 +1449,7 @@ private:
     if (X->K == Val::Null)
       return;
     if (X->K == Val::Owner) {
-      Node *N = node(V);
+      const Node *N = node(V);
       if (!N || N->K != Node::Own)
         return fail(SafeCRule::UseAfterEnd, Why + ": it has already moved");
       return moveOwner(V, Why);
@@ -1928,7 +1957,7 @@ private:
     return true;
   }
   void assignPart(Value A, Value From) {
-    Node *N = live(From, "copied");
+    const Node *N = live(From, "copied");
     if (!N)
       return;
     if (N->K == Node::Static) {
@@ -2329,9 +2358,9 @@ void FunctionCheck::flow(mlir::Block *To, mlir::ValueRange Args, State O) {
     }
     Vals[Arg] = NV;
     for (auto &KV : O.N)
-      if (KV.second.Parent == Arg) {
+      if (KV.second->Parent == Arg) {
         KV.second = Node();
-        KV.second.Why = "the loop went round";
+        KV.second.edit().Why = "the loop went round";
       }
     O.N[Arg] = NN;
   }
@@ -2342,7 +2371,7 @@ void FunctionCheck::flow(mlir::Block *To, mlir::ValueRange Args, State O) {
   for (auto &KV : O.F)
     if (const Node *N = node(O, KV.first); N && N->K == Node::Own && N->Null) {
       KV.second = Fields();
-      KV.second.AllEmpty = true;
+      KV.second.edit().AllEmpty = true;
     }
   auto It = In.find(To);
   if (It == In.end()) {
@@ -2362,8 +2391,11 @@ void FunctionCheck::flow(mlir::Block *To, mlir::ValueRange Args, State O) {
   bool Changed = false;
   for (auto &KV : Was.N) {
     Value K = KV.first;
-    const Node &X = KV.second;
-    const Node *Y = node(O, K);
+    const Node &X = *KV.second;
+    auto At = O.N.find(K);
+    if (At != O.N.end() && At->second.is(KV.second))
+      continue; // the same on both paths, so the same after them
+    const Node *Y = At == O.N.end() ? nullptr : &*At->second;
     if (!Y) {
       // (An owner that holds memory on the other path: remembered, so a
       // loop that declares it again reports what the last pass kept.)
@@ -2371,7 +2403,7 @@ void FunctionCheck::flow(mlir::Block *To, mlir::ValueRange Args, State O) {
         Node J;
         J.Why = "it is not set on every path";
         J.Leaky = true;
-        if (!J.sameAs(Old.N[K])) {
+        if (!J.sameAs(*Old.N[K])) {
           Old.N[K] = J;
           Changed = true;
         }
@@ -2456,15 +2488,15 @@ void FunctionCheck::flow(mlir::Block *To, mlir::ValueRange Args, State O) {
       J.Untested = true;
       J.UntestedBy = X.Untested ? X.UntestedBy : Y->UntestedBy;
     }
-    Node &Cur = Old.N[K];
+    const Node &Cur = *Old.N[K];
     if (!J.sameAs(Cur) || J.Capable != Cur.Capable || J.Untested != Cur.Untested ||
         J.Block != Cur.Block || J.H != Cur.H || J.OnlyNull != Cur.OnlyNull) {
-      Cur = J;
+      Old.N[K] = std::move(J);
       Changed = true;
     }
   }
   for (auto &KV : O.N)
-    if (!node(Was, KV.first) && holds(KV.second)) {
+    if (!node(Was, KV.first) && holds(*KV.second)) {
       Node J;
       J.Why = "it is not set on every path";
       J.Leaky = true;
@@ -2473,9 +2505,12 @@ void FunctionCheck::flow(mlir::Block *To, mlir::ValueRange Args, State O) {
     }
   // A parent only one side knows: the nearest ancestor both know, or none.
   for (auto &KV : Old.N) {
-    Node &N = KV.second;
-    if (!N.Parent)
+    Value Parent = KV.second->Parent;
+    if (!Parent)
       continue;
+    if (const Node *P = node(Old, Parent); P && P->K != Node::Dead)
+      continue;
+    Node &N = KV.second.edit();
     if (!node(Old, N.Parent)) {
       const Node *WN = node(Was, KV.first), *ON = node(O, KV.first);
       const State *From = WN && WN->Parent == N.Parent   ? &Was
@@ -2510,11 +2545,11 @@ void FunctionCheck::flow(mlir::Block *To, mlir::ValueRange Args, State O) {
   }
   // Fields: only what every path says is empty.
   {
-    llvm::DenseMap<Value, Fields> J;
+    llvm::DenseMap<Value, Shared<Fields>> J;
     // (A variable declared on one path only keeps what that path knows.)
     for (auto &KV : Was.F)
       if (auto It = O.F.find(KV.first); It != O.F.end())
-        J[KV.first] = Fields::join(KV.second, It->second);
+        J[KV.first] = It->second.is(KV.second) ? KV.second : Fields::join(*KV.second, *It->second);
       else
         J[KV.first] = KV.second;
     for (auto &KV : O.F)
@@ -2524,7 +2559,7 @@ void FunctionCheck::flow(mlir::Block *To, mlir::ValueRange Args, State O) {
       Changed = true;
     else
       for (auto &KV : J)
-        if (auto It = Old.F.find(KV.first); It == Old.F.end() || !(It->second == KV.second))
+        if (auto It = Old.F.find(KV.first); It == Old.F.end() || !(It->second.is(KV.second) || *It->second == *KV.second))
           Changed = true;
     Old.F = std::move(J);
   }
@@ -2550,14 +2585,14 @@ void FunctionCheck::alloca_(cir::AllocaOp Op) {
   // A struct variable starts empty: its pointers are set before they are read.
   if (const RecordDecl *RD = recordOf(T); RD && !leaves(RD).empty()) {
     S->F[V] = Fields();
-    S->F[V].AllEmpty = true;
+    S->F[V].edit().AllEmpty = true;
   } else {
     S->F.erase(V);
   }
   for (auto &KV : S->N)
-    if (KV.second.Parent == V) {
+    if (KV.second->Parent == V) {
       KV.second = Node();
-      KV.second.Why = "its variable's scope ended";
+      KV.second.edit().Why = "its variable's scope ended";
     }
   Var X;
   // CIR marks the return value slot with return_slot and leaves it unnamed;
@@ -2800,7 +2835,7 @@ void FunctionCheck::cast(cir::CastOp Op) {
     return;
   }
   auto Rename = [&](Val N) {
-    if (Node *Old = node(Src)) {
+    if (const Node *Old = node(Src)) {
       Node Copy = *Old;
       S->N.erase(Src);
       S->N[Res] = Copy;
@@ -3042,7 +3077,7 @@ void FunctionCheck::load(cir::LoadOp Op) {
       return;
     }
     reparent(Res);
-    Node *N = node(A);
+    const Node *N = node(A);
     if (!N)
       return fail(SafeCRule::ReadBeforeSet, nameOf(A) + " may be unset here");
     if (markedUnchecked(A)) {
@@ -3052,7 +3087,7 @@ void FunctionCheck::load(cir::LoadOp Op) {
     if (N->K == Node::Static) {
       bool OnlyNull = N->OnlyNull;
       S->N[Res] = plain(Node::Static);
-      S->N[Res].OnlyNull = OnlyNull;
+      S->N[Res].edit().OnlyNull = OnlyNull;
       Vals[Res] = mk(Val::Pointer, Res);
       return;
     }
@@ -3082,12 +3117,12 @@ void FunctionCheck::load(cir::LoadOp Op) {
         killDescendants(A, "'_Take'" + here());
         reparent(Res);
         S->N[Res] = plain(Node::Own);
-        S->N[Res].Null = Null;
-        S->N[Res].Made = Made;
+        S->N[Res].edit().Null = Null;
+        S->N[Res].edit().Made = Made;
         S->N[A] = plain(Node::Own);
-        S->N[A].Null = true;
-        S->N[A].Untested = Untested;
-        S->N[A].UntestedBy = UntestedBy;
+        S->N[A].edit().Null = true;
+        S->N[A].edit().Untested = Untested;
+        S->N[A].edit().UntestedBy = UntestedBy;
         Val V = mk(Val::Owner);
         V.Typed = true;
         V.Took = true;
@@ -3191,7 +3226,7 @@ void FunctionCheck::load(cir::LoadOp Op) {
     if (Failed())
       return;
     setNode(Res, plain(Node::Own));
-    S->N[Res].Made = declaredMaker(declaredType(Addr));
+    S->N[Res].edit().Made = declaredMaker(declaredType(Addr));
     Val N = mk(Val::Owner);
     N.Typed = true;
     N.Took = true;
@@ -3210,7 +3245,7 @@ void FunctionCheck::load(cir::LoadOp Op) {
     if (const Node *AN = node(*B); AN && AN->K == Node::Borrow && AN->Parent)
       From = AN->Parent;
   setNode(Res, borrow(From, Cap));
-  if (Node *N = node(Res); N && N->K == Node::Borrow)
+  if (Node *N = edit(Res); N && N->K == Node::Borrow)
     N->H = H;
   Vals[Res] = mk(Val::Pointer, Res);
 }
@@ -3226,7 +3261,7 @@ void FunctionCheck::assignBorrow(Value A, Value P, bool Cap) {
   mlir::Type Record;
   bool Blk = false;
   while (P) {
-    Node *N = node(P);
+    const Node *N = node(P);
     bool Temp = !Vars.count(P) && N && N->K == Node::Borrow && N->Parent;
     if (P != A && !Temp)
       break;
@@ -3259,10 +3294,10 @@ void FunctionCheck::assignBorrow(Value A, Value P, bool Cap) {
                       nameOf(Root) + " in the same block or an outer one");
   }
   S->N[A] = borrow(P, Cap);
-  if (S->N[A].K == Node::Borrow) {
-    S->N[A].Field = Field;
-    S->N[A].Record = Record;
-    S->N[A].Block = Blk;
+  if (S->N[A].edit().K == Node::Borrow) {
+    S->N[A].edit().Field = Field;
+    S->N[A].edit().Record = Record;
+    S->N[A].edit().Block = Blk;
   }
 }
 
@@ -3311,14 +3346,14 @@ void FunctionCheck::store(cir::StoreOp Op) {
         S->N[A] = plain(Node::Static);
         return;
       }
-      Node *N = node(V);
+      const Node *N = node(V);
       if (!N)
         return fail(SafeCRule::NoOwnershipRule, "this parameter has no ownership rule");
       S->F[A] = Fields();
       if (X.Owned) {
         S->N.erase(V);
         S->N[A] = plain(Node::Own);
-        S->N[A].Made = declaredMaker(X.VD ? X.VD->getType() : QualType());
+        S->N[A].edit().Made = declaredMaker(X.VD ? X.VD->getType() : QualType());
       } else if (markedUnchecked(A)) {
         S->N[A] = plain(Node::Static);
       } else if (N->K == Node::Static) {
@@ -3326,7 +3361,7 @@ void FunctionCheck::store(cir::StoreOp Op) {
       } else {
         bool Cap = N->Capable;
         S->N[A] = borrow(V, Cap);
-        S->N[A].H = Home{V, {}};
+        S->N[A].edit().H = Home{V, {}};
         // '_In_pool_of(p)': a block of the pool of parameter 'p', or, when 'p' is
         // a block, of the pool 'p' is in: the home the chain of tags ends at.
         if (const auto *P = dyn_cast_or_null<ParmVarDecl>(X.VD)) {
@@ -3335,8 +3370,8 @@ void FunctionCheck::store(cir::StoreOp Op) {
             return fail(SafeCRule::NoOwnershipRule,
                         "this function's parameters have no ownership rule");
           if (K >= 0) {
-            S->N[A].H = Home{Fn.getArgument(K), {}};
-            S->N[A].Block = true;
+            S->N[A].edit().H = Home{Fn.getArgument(K), {}};
+            S->N[A].edit().Block = true;
           }
         }
       }
@@ -3399,11 +3434,11 @@ void FunctionCheck::store(cir::StoreOp Op) {
       bool Untested = Null && node(A) && node(A)->Untested;
       std::string UntestedBy = Untested ? node(A)->UntestedBy : "";
       S->N[A] = plain(Node::Own);
-      S->N[A].Null = Null;
-      S->N[A].Made = Made;
-      S->N[A].Grew = Grew;
-      S->N[A].Untested = Untested;
-      S->N[A].UntestedBy = UntestedBy;
+      S->N[A].edit().Null = Null;
+      S->N[A].edit().Made = Made;
+      S->N[A].edit().Grew = Grew;
+      S->N[A].edit().Untested = Untested;
+      S->N[A].edit().UntestedBy = UntestedBy;
       return;
     }
     if (SV.K == Val::Static && SV.ThreadLocal)
@@ -3413,7 +3448,7 @@ void FunctionCheck::store(cir::StoreOp Op) {
     if (SV.K == Val::Null || SV.K == Val::Static) {
       reparent(A);
       S->N[A] = plain(Node::Static);
-      S->N[A].OnlyNull = SV.K == Val::Null;
+      S->N[A].edit().OnlyNull = SV.K == Val::Null;
       return;
     }
     if (SV.K == Val::Function)
@@ -3443,7 +3478,7 @@ void FunctionCheck::store(cir::StoreOp Op) {
     bool Cap = capable(node(*B)) && X.Capable;
     Value P = SV.K == Val::OwnerOf ? SV.Of : *B;
     assignBorrow(A, P, Cap);
-    if (Node *N = node(A); N && N->K == Node::Borrow && !Failed())
+    if (Node *N = edit(A); N && N->K == Node::Borrow && !Failed())
       N->H = H;
     return;
   }
@@ -3564,7 +3599,7 @@ void FunctionCheck::store(cir::StoreOp Op) {
         Val *LV = val(L.getResult());
         if (LV && LV->K == Val::Owner) {
           if (auto Pl = place(D))
-            S->F[Pl->first].set(Pl->second, true);
+            S->F[Pl->first].edit().set(Pl->second, true);
           return;
         }
         break;
@@ -3577,12 +3612,12 @@ void FunctionCheck::store(cir::StoreOp Op) {
     auto FIt = S->F.find(Pl->first);
     if (((fieldOf(D) && pointerKind(fieldOf(D)->getType()) == "owned") ||
          (ownerOutValue(D) && Pl->second.empty())) &&
-        (FIt == S->F.end() || !FIt->second.empty(Pl->second)))
+        (FIt == S->F.end() || !FIt->second->empty(Pl->second)))
       return fail(SafeCRule::MayLeak,
                   pathName(Pl->first, Pl->second) +
                       " may still own memory when it is given another value; free it "
                       "first (free(_Take(...))), or move it out with '_Take'");
-    S->F[Pl->first].set(Pl->second, XV && XV->K == Val::Null);
+    S->F[Pl->first].edit().set(Pl->second, XV && XV->K == Val::Null);
   }
   if (forgetsMaker(V, declaredType(D), "the place it is stored in"))
     return;
@@ -3590,7 +3625,7 @@ void FunctionCheck::store(cir::StoreOp Op) {
   if (Failed())
     return;
   if (ownerOutValue(D))
-    if (Node *N = node(D.getDefiningOp<cir::LoadOp>().getAddr()))
+    if (Node *N = edit(D.getDefiningOp<cir::LoadOp>().getAddr()))
       N->Untested = false;
   std::optional<Value> B = base(D, "write");
   if (!B)
@@ -3926,18 +3961,18 @@ void FunctionCheck::call(cir::CallOp Op) {
         return;
       // The last time round a loop: that call's result is not this one's.
       for (auto &KV : S->N) {
-        if (KV.second.Grew == Res)
-          KV.second.Grew = Value();
-        if (KV.second.Awaits == Res)
-          KV.second.Awaits = Value();
+        if (KV.second->Grew == Res)
+          KV.second.edit().Grew = Value();
+        if (KV.second->Awaits == Res)
+          KV.second.edit().Awaits = Value();
       }
       NewOwner(false, false);
       // Only realloc's own null means that the block was left alone: it is
       // emitted with a size of at least 1 (CGExpr.cpp), since glibc's frees
       // the block and returns null for 0.
       if (Owner && Name == "realloc") {
-        S->N[Res].Grew = Res;
-        Node &D = S->N[Old];
+        S->N[Res].edit().Grew = Res;
+        Node &D = S->N[Old].edit();
         D.Leaky = Holds;
         D.Awaits = Res;
         D.Before = Before;
@@ -4330,7 +4365,7 @@ void FunctionCheck::call(cir::CallOp Op) {
     // 'take(p, drop(&p))': p was read before the call freed or replaced it.
     // (mutate ends what p's object owns; here p itself has a new value.)
     killDescendants(Slot, "'" + Name + "' may have freed or replaced it" + here());
-    Node *N = node(Slot);
+    Node *N = edit(Slot);
     if (!N)
       continue;
     // Null after this says nothing of an earlier 'realloc'.
@@ -4467,14 +4502,14 @@ void FunctionCheck::call(cir::CallOp Op) {
   Vals[Res] = mk(ResView ? Val::View : Val::Pointer, Res);
   if (Alloc && !ResView) {
     Home H = unsigned(First) < Args.size() ? handleHome(Args[First]) : Home();
-    if (Node *N = node(Res); N && N->K == Node::Borrow) {
+    if (Node *N = edit(Res); N && N->K == Node::Borrow) {
       N->Block = true;
       N->H = H;
     }
     Vals[Res].Fresh = true;
     Vals[Res].Zeroed = FileRules::annotated(Callee, "safec_zeroed");
   } else if (ResPool >= 0 && !ResView) {
-    if (Node *N = node(Res); N && N->K == Node::Borrow) {
+    if (Node *N = edit(Res); N && N->K == Node::Borrow) {
       N->Block = true;
       N->H = handleHome(Args[ResPool]);
     }
@@ -4523,7 +4558,7 @@ void FunctionCheck::ret(cir::ReturnOp Op) {
       if (!K)
         return fail(SafeCRule::ViewUse, "copy this '_View' into a variable first");
     }
-    Node *N = live(K, "returned");
+    const Node *N = live(K, "returned");
     if (!N)
       return;
     if (N->K != Node::Static &&
@@ -4883,7 +4918,7 @@ void FunctionCheck::operation(mlir::Operation *Op) {
                         }));
     setNode(Res, borrow(InView ? Value() : *B, Cap));
     markField(Res, Op);
-    if (Node *N = node(Res); N && N->K == Node::Borrow)
+    if (Node *N = edit(Res); N && N->K == Node::Borrow)
       N->H = H;
     Vals[Res] = mk(Val::Address, Res);
     return;
@@ -4918,15 +4953,17 @@ void FunctionCheck::operation(mlir::Operation *Op) {
                        ? T->first.getDefiningOp<cir::LoadOp>().getAddr()
                        : Value();
         if (auto It = Of ? E.N.find(Of) : E.N.end(); It != E.N.end())
-          It->second.Untested = false;
+          It->second.edit().Untested = false;
       }
       // A 'realloc' result that is tested: null, the old block is still there;
       // not null, it is gone.
       if (auto It = Vars.count(T->first) ? E.N.find(T->first) : E.N.end();
-          It != E.N.end() && It->second.K == Node::Own && It->second.Grew) {
-        Value Call = It->second.Grew;
+          It != E.N.end() && It->second->K == Node::Own && It->second->Grew) {
+        Value Call = It->second->Grew;
         for (auto &KV : E.N) {
-          Node &N = KV.second;
+          if (KV.second->Grew != Call && KV.second->Awaits != Call)
+            continue;
+          Node &N = KV.second.edit();
           if (N.Grew == Call)
             N.Grew = Value();
           if (N.Awaits != Call || N.K != Node::Dead)
@@ -4945,11 +4982,11 @@ void FunctionCheck::operation(mlir::Operation *Op) {
       }
       if (Taken == T->second) {
         if (Vars.count(T->first)) {
-          if (auto It = E.N.find(T->first); It != E.N.end() && It->second.K == Node::Own)
-            It->second.Null = true;
+          if (auto It = E.N.find(T->first); It != E.N.end() && It->second->K == Node::Own)
+            It->second.edit().Null = true;
         } else if (auto Pl = place(T->first)) {
           // 'if (!n->next)': on this branch the field holds nothing.
-          E.F[Pl->first].set(Pl->second, true);
+          E.F[Pl->first].edit().set(Pl->second, true);
         }
       }
       flow(To, Ops, E);
@@ -5305,7 +5342,7 @@ std::optional<Rejected> FunctionCheck::run() {
     }
     if (isOwned(T)) {
       St.N[A] = plain(Node::Own);
-      St.N[A].Made = declaredMaker(T);
+      St.N[A].edit().Made = declaredMaker(T);
     } else {
       if (FirstBorrow < 0)
         FirstBorrow = I;
