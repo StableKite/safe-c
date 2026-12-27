@@ -172,7 +172,10 @@ bool hasMarker(const Decl &D, StringRef Key) {
   return false;
 }
 
-enum class AdapterKind { None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState, DeallocEntry };
+enum class AdapterKind {
+  None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
+  DeallocEntry, ErrorIndicator
+};
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
   if (hasMarker(Function, "safe_cxx.cpython.call_one"))
@@ -189,6 +192,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::ModuleState;
   if (hasMarker(Function, "safe_cxx.cpython.dealloc_entry"))
     return AdapterKind::DeallocEntry;
+  if (hasMarker(Function, "safe_cxx.cpython.error_indicator"))
+    return AdapterKind::ErrorIndicator;
   return AdapterKind::None;
 }
 
@@ -2482,6 +2487,58 @@ public:
   }
 };
 
+static bool proveErrorIndicator(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  if (Fn.getNumParams() || (Body.size() != 2 && Body.size() != 3))
+    return false;
+  const ASTContext &Ctx = Fn.getASTContext();
+  const auto *Attached = attachmentCheck(Body.body_front(), Ctx);
+  if (!Attached)
+    return false;
+
+  const QualType Result = Fn.getReturnType();
+  const Stmt *Action = *(Body.body_begin() + 1);
+  const CallExpr *Call = nullptr;
+  if (Body.size() == 2 && Result->isBooleanType()) {
+    // The error type is borrowed from the thread state. It may only be
+    // compared to null here because clearing the indicator can invalidate it.
+    const auto *Check = dyn_cast_or_null<BinaryOperator>(returnedValue(Action));
+    if (!Check || Check->getOpcode() != BO_NE || !isNullLiteral(Check->getRHS()))
+      return false;
+    Call = directCall(Check->getLHS());
+    if (!Call || !fromCPython(*Call, Ctx, "pyerrors.h") ||
+        Call->getDirectCallee()->getName() != "PyErr_Occurred" ||
+        Call->getNumArgs() ||
+        !isCPythonPointer(Call->getType(), Ctx.getSourceManager(), "_object"))
+      return false;
+  } else if (Body.size() == 2 && Result->isVoidType()) {
+    Call = directCall(Action);
+    if (!Call || !fromCPython(*Call, Ctx, "pyerrors.h") ||
+        Call->getDirectCallee()->getName() != "PyErr_Clear" ||
+        Call->getNumArgs() || !Call->getType()->isVoidType())
+      return false;
+  } else if (Body.size() == 3 &&
+             isCPythonPointer(Result, Ctx.getSourceManager(), "_object")) {
+    // CPython always returns null here. Discard its result and return the
+    // sentinel explicitly so this adapter cannot introduce a strong claim.
+    const auto *Discard = dyn_cast<CStyleCastExpr>(Action);
+    if (!Discard || Discard->getCastKind() != CK_ToVoid ||
+        !isNullLiteral(returnedValue(Body.body_back())))
+      return false;
+    Call = directCall(Discard->getSubExpr());
+    if (!Call || !fromCPython(*Call, Ctx, "pyerrors.h") ||
+        Call->getDirectCallee()->getName() != "PyErr_NoMemory" ||
+        Call->getNumArgs() ||
+        !isCPythonPointer(Call->getType(), Ctx.getSourceManager(), "_object"))
+      return false;
+  } else {
+    return false;
+  }
+  Operations.insert(Attached);
+  Operations.insert(Call);
+  return true;
+}
+
 static bool proveAdapter(const FunctionDecl &Function,
                          llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
@@ -2499,6 +2556,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveAllocationAdapter(Function, *Body, Operations);
   if (Kind == AdapterKind::Finalize)
     return proveFinalizationAdapter(Function, *Body, Operations);
+  if (Kind == AdapterKind::ErrorIndicator)
+    return proveErrorIndicator(Function, *Body, Operations);
   if (Body->size() != 1)
     return false;
   const Expr *Result = returnedValue(*Body->body_begin());
