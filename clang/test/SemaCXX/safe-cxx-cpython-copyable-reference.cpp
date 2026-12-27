@@ -7,6 +7,7 @@
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DRELEASE_WITHOUT_TRANSFER %s 2>&1 | FileCheck %s --check-prefix=ADAPTER
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DDISCARD_RELEASE %s 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DADOPT_LOAN %s 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DADOPT_CALLBACK %s 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DCARRIER_NO_TRANSFER %s 2>&1 | FileCheck %s --check-prefix=ASSIGNMENT
 
 // CHECK: error: an unproven CPython reference owner operation
@@ -123,6 +124,34 @@ Reference from_number(long number) {
     (void) PyThreadState_Get();
     return take(PyLong_FromLong(number));
 }
+
+Reference from_signed(long long value) {
+    (void) PyThreadState_Get();
+    return take(PyLong_FromLongLong(value));
+}
+
+Reference from_unsigned(unsigned long long value) {
+    (void) PyThreadState_Get();
+    return take(PyLong_FromUnsignedLongLong(value));
+}
+
+Reference from_boolean(bool value) {
+    (void) PyThreadState_Get();
+    return take(PyBool_FromLong(value));
+}
+
+Reference from_float(double value) {
+    (void) PyThreadState_Get();
+    return take(PyFloat_FromDouble(value));
+}
+
+#ifdef ADOPT_CALLBACK
+double get_number();
+Reference from_callback() {
+    (void) PyThreadState_Get();
+    return take(PyFloat_FromDouble(get_number()));
+}
+#endif
 
 class ClaimCarrier {
     explicit ClaimCarrier(Reference value) : value_(static_cast<Reference &&>(value)) {}

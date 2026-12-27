@@ -59,7 +59,7 @@ bool isCPythonPointer(QualType Type, const SourceManager &SM, StringRef Tag) {
 enum class Operation {
   Unknown,
   AttachCheck,
-  Long,
+  Scalar,
   Unicode,
   Retain,
   RetainNullable,
@@ -84,11 +84,20 @@ Operation operation(const FunctionDecl *FD, const ASTContext &Ctx) {
       inCPythonHeaders(SM, Loc, "pystate.h") &&
       isCPythonPointer(Result, SM, "_ts"))
     return Operation::AttachCheck;
-  if (Name == "PyLong_FromLong" && Arity == 1 &&
-      inCPythonHeaders(SM, Loc, "longobject.h") &&
-      Ctx.hasSameUnqualifiedType(FD->getParamDecl(0)->getType(), Ctx.LongTy) &&
-      isCPythonPointer(Result, SM, "_object"))
-    return Operation::Long;
+  if (Arity == 1 && isCPythonPointer(Result, SM, "_object")) {
+    QualType Input = FD->getParamDecl(0)->getType();
+    if (inCPythonHeaders(SM, Loc, "longobject.h") &&
+        ((Name == "PyLong_FromLong" && Ctx.hasSameType(Input, Ctx.LongTy)) ||
+         (Name == "PyLong_FromLongLong" && Ctx.hasSameType(Input, Ctx.LongLongTy)) ||
+         (Name == "PyLong_FromUnsignedLongLong" && Ctx.hasSameType(Input, Ctx.UnsignedLongLongTy))))
+      return Operation::Scalar;
+    if (Name == "PyBool_FromLong" && Ctx.hasSameType(Input, Ctx.LongTy) &&
+        inCPythonHeaders(SM, Loc, "boolobject.h"))
+      return Operation::Scalar;
+    if (Name == "PyFloat_FromDouble" && Ctx.hasSameType(Input, Ctx.DoubleTy) &&
+        inCPythonHeaders(SM, Loc, "floatobject.h"))
+      return Operation::Scalar;
+  }
   if (Name == "PyUnicode_FromString" && Arity == 1 &&
       inCPythonHeaders(SM, Loc, "unicodeobject.h") &&
       Ctx.hasSameType(FD->getParamDecl(0)->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())) &&
@@ -145,12 +154,12 @@ bool isNullLiteral(const Expr *E) {
 
 bool scalarInput(const Expr *E) {
   // Do not admit expressions that can call other code while a claim is
-  // outstanding. The argument conversion is integral and has no callbacks.
+  // outstanding. A builtin arithmetic argument has no callbacks.
   E = E->IgnoreParenImpCasts();
-  if (isa<IntegerLiteral>(E))
+  if (isa<IntegerLiteral, FloatingLiteral, CXXBoolLiteralExpr>(E))
     return true;
   const auto *Param = dyn_cast_or_null<ParmVarDecl>(directVariable(E));
-  return Param && Param->getType().getCanonicalType()->isIntegerType() &&
+  return Param && Param->getType().getCanonicalType()->isArithmeticType() &&
          !Param->getType().isVolatileQualified();
 }
 
@@ -807,7 +816,7 @@ void proveReturningAdoption(const FunctionDecl &Fn,
       adapterKind(*Callee) != AdapterKind::ReferenceAdopt || !proveReferenceAdopt(*Callee, Contents))
     return;
   const auto *Acquire = directCall(Adopt->getArg(0));
-  if (!Acquire || operation(Acquire, Ctx) != Operation::Long || !scalarInput(Acquire->getArg(0)))
+  if (!Acquire || operation(Acquire, Ctx) != Operation::Scalar || !scalarInput(Acquire->getArg(0)))
     return;
   Operations.insert(Attached);
   Operations.insert(Acquire);
@@ -975,7 +984,7 @@ class ClosedSequence {
         return false;
       break;
     }
-    case Operation::Long:
+    case Operation::Scalar:
       if (!scalarInput(Call->getArg(0)) ||
           State.acquire(Destination, /*MayBeNull=*/true) != Error::None)
         return false;
@@ -3198,7 +3207,7 @@ bool hasIndependentClaimResult(const CallExpr &Call) {
   if (!Callee)
     return false;
   switch (operation(&Call, Callee->getASTContext())) {
-    case Operation::Long:
+    case Operation::Scalar:
     case Operation::Unicode:
     case Operation::Retain:
     case Operation::RetainNullable:
