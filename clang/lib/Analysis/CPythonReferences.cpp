@@ -17,6 +17,7 @@
 #include "clang/Basic/TargetInfo.h"
 #include "clang/AST/TypeLoc.h"
 #include "clang/Basic/SourceManager.h"
+#include "clang/Lex/Lexer.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -186,7 +187,7 @@ enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
-  MakeBytes
+  MakeBytes, BytesView
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -212,6 +213,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::RaiseError;
   if (hasMarker(Function, "safe_cxx.cpython.make_bytes"))
     return AdapterKind::MakeBytes;
+  if (hasMarker(Function, "safe_cxx.cpython.bytes_view"))
+    return AdapterKind::BytesView;
   if (hasMarker(Function, "safe_cxx.cpython.allocate"))
     return AdapterKind::Allocate;
   if (hasMarker(Function, "safe_cxx.cpython.free_instance"))
@@ -3330,16 +3333,21 @@ static bool proveRaiseError(const FunctionDecl &Fn, const CompoundStmt &Body,
   return true;
 }
 
-static const VarDecl *localConstant(const Stmt *Item) {
+static const VarDecl *localVariable(const Stmt *Item) {
   const auto *Decl = dyn_cast<DeclStmt>(Item);
   const auto *Var = Decl && Decl->isSingleDecl() ? dyn_cast<VarDecl>(Decl->getSingleDecl()) : nullptr;
-  return Var && Var->hasLocalStorage() && Var->getInit() && Var->getType().isConstQualified() &&
+  return Var && Var->hasLocalStorage() && !Var->hasAttrs() ? Var : nullptr;
+}
+
+static const VarDecl *localConstant(const Stmt *Item) {
+  const auto *Var = localVariable(Item);
+  return Var && Var->getInit() && Var->getType().isConstQualified() &&
                  !Var->getType().isVolatileQualified() ? Var : nullptr;
 }
 
-static const CXXMemberCallExpr *checkedStringViewCall(const Expr *Expression, const ParmVarDecl *Input,
-                                                      const CXXRecordDecl &View, StringRef Member,
-                                                      const SourceManager &SM) {
+static const CXXMemberCallExpr *checkedBufferMember(const Expr *Expression, const ParmVarDecl *Input,
+                                                   const CXXRecordDecl &View, StringRef Member,
+                                                   const SourceManager &SM) {
   const auto *Call = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Expression));
   const auto *Method = Call ? Call->getMethodDecl() : nullptr;
   return Method && Method->getIdentifier() && Method->getName() == Member && Method->isConst() &&
@@ -3355,20 +3363,24 @@ static bool proveMakeBytes(const FunctionDecl &Fn, const CompoundStmt &Body,
   if (Fn.getNumParams() != 1 || Body.size() != 5)
     return false;
   const auto *Input = Fn.getParamDecl(0);
-  const auto *View = systemStdType(Input->getType(), "basic_string_view", SM);
+  const auto *Span = systemStdType(Input->getType(), "span", SM);
+  const auto *View = Span ? Span : systemStdType(Input->getType(), "basic_string_view", SM);
   if (!View)
     return false;
   const TemplateArgumentList &Args = View->getTemplateArgs();
-  if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type ||
-      Args[1].getKind() != TemplateArgument::Type || !Ctx.hasSameType(Args[0].getAsType(), Ctx.CharTy) ||
-      !isStandardCharTraits(Args[1].getAsType(), Ctx))
+  if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type)
+    return false;
+  if (Span ? (!Ctx.hasSameType(Args[0].getAsType(), Ctx.CharTy.withConst()) ||
+              Args[1].getKind() != TemplateArgument::Integral || !Args[1].getAsIntegral().isAllOnes())
+           : (!Ctx.hasSameType(Args[0].getAsType(), Ctx.CharTy) || Args[1].getKind() != TemplateArgument::Type ||
+              !isStandardCharTraits(Args[1].getAsType(), Ctx)))
     return false;
 
   auto Items = Body.body_begin();
   const auto *Attached = attachmentCheck(Items[0], Ctx);
   const auto *Limit = localConstant(Items[1]);
   const auto *Length = localConstant(Items[2]);
-  const auto *Size = Length ? checkedStringViewCall(Length->getInit(), Input, *View, "size", SM) : nullptr;
+  const auto *Size = Length ? checkedBufferMember(Length->getInit(), Input, *View, "size", SM) : nullptr;
   if (!Attached || !Limit || !Limit->isConstexpr() || !Length || !Size ||
       !Ctx.hasSameType(Size->getType(), Ctx.getSizeType()) ||
       !Ctx.hasSameType(Length->getType().getUnqualifiedType(), Ctx.getSizeType()) ||
@@ -3408,7 +3420,7 @@ static bool proveMakeBytes(const FunctionDecl &Fn, const CompoundStmt &Body,
   const auto *DataArg = dyn_cast<ConditionalOperator>(Copy->getArg(0)->IgnoreParenImpCasts());
   const auto *Zero = DataArg ? dyn_cast<BinaryOperator>(DataArg->getCond()->IgnoreParenImpCasts()) : nullptr;
   const auto *Empty = DataArg ? dyn_cast<StringLiteral>(DataArg->getTrueExpr()->IgnoreParenImpCasts()) : nullptr;
-  const auto *Data = DataArg ? checkedStringViewCall(DataArg->getFalseExpr(), Input, *View, "data", SM) : nullptr;
+  const auto *Data = DataArg ? checkedBufferMember(DataArg->getFalseExpr(), Input, *View, "data", SM) : nullptr;
   if (!Zero || Zero->getOpcode() != BO_EQ || directVariable(Zero->getLHS()) != Length ||
       !isInteger(Zero->getRHS(), 0) || !Empty || !Empty->isOrdinary() || Empty->getLength() != 0 || !Data ||
       !Ctx.hasSameType(Data->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())))
@@ -3422,6 +3434,154 @@ static bool proveMakeBytes(const FunctionDecl &Fn, const CompoundStmt &Body,
   Operations.insert(Cast);
   Operations.insert(Copy);
   Operations.insert(Adopt);
+  return true;
+}
+
+static bool cpythonMacro(SourceLocation Loc, StringRef Header, StringRef Name, const ASTContext &Ctx) {
+  const SourceManager &SM = Ctx.getSourceManager();
+  return Loc.isMacroID() && inCPythonHeaders(SM, Loc, Header) &&
+         Lexer::getImmediateMacroName(Loc, SM, Ctx.getLangOpts()) == Name;
+}
+
+static bool provesLegacyPythonVersion(const Stmt *Item, const ASTContext &Ctx) {
+  const auto *Decl = dyn_cast<DeclStmt>(Item);
+  const auto *Assert = Decl && Decl->isSingleDecl() ? dyn_cast<StaticAssertDecl>(Decl->getSingleDecl()) : nullptr;
+  const auto *Both = Assert ? dyn_cast<BinaryOperator>(Assert->getAssertExpr()->IgnoreParenImpCasts()) : nullptr;
+  const auto *Major = Both ? dyn_cast<BinaryOperator>(Both->getLHS()->IgnoreParenImpCasts()) : nullptr;
+  const auto *Minor = Both ? dyn_cast<BinaryOperator>(Both->getRHS()->IgnoreParenImpCasts()) : nullptr;
+  return Both && Both->getOpcode() == BO_LAnd && Major && Major->getOpcode() == BO_EQ &&
+         Minor && Minor->getOpcode() == BO_LT && !Assert->isFailed() &&
+         cpythonMacro(Major->getLHS()->getExprLoc(), "patchlevel.h", "PY_MAJOR_VERSION", Ctx) &&
+         cpythonMacro(Minor->getLHS()->getExprLoc(), "patchlevel.h", "PY_MINOR_VERSION", Ctx) &&
+         isInteger(Major->getLHS(), 3) && isInteger(Major->getRHS(), 3) &&
+         isInteger(Minor->getRHS(), 13);
+}
+
+static const Stmt *protectedBytesRead(const CompoundStmt &Block, const VarDecl &Object,
+                                      const ASTContext &Ctx,
+                                      llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  auto Items = Block.body_begin();
+  // The GIL build's SDK macros may expand to braces alone.
+  if (Block.size() == 2 && isa<NullStmt>(Items[0]) &&
+      cpythonMacro(Block.getLBracLoc(), "critical_section.h", "Py_BEGIN_CRITICAL_SECTION", Ctx) &&
+      cpythonMacro(Block.getRBracLoc(), "critical_section.h", "Py_END_CRITICAL_SECTION", Ctx))
+    return Items[1];
+  if (Block.size() != 4)
+    return nullptr;
+  const auto *Lock = localVariable(Items[0]);
+  const auto *Init = Lock && Lock->getInit()
+                         ? dyn_cast<InitListExpr>(Lock->getInit()->IgnoreImplicit()) : nullptr;
+  const auto *Written = Init && Init->getSyntacticForm() ? Init->getSyntacticForm() : Init;
+  const auto *Type = Lock ? Lock->getType()->getAsRecordDecl() : nullptr;
+  if (!Type || !Type->getIdentifier() || Type->getName() != "PyCriticalSection" ||
+      !inCPythonHeaders(Ctx.getSourceManager(), Type->getLocation(), "critical_section.h") ||
+      !Written || Written->getNumInits() || !Lock->getType().isTriviallyCopyableType(Ctx))
+    return nullptr;
+  const auto *Begin = directCall(Items[1]);
+  const auto *End = directCall(Items[3]);
+  if (!Begin || !End || !fromCPython(*Begin, Ctx, "critical_section.h") ||
+      !fromCPython(*End, Ctx, "critical_section.h") ||
+      Begin->getDirectCallee()->getName() != "PyCriticalSection_Begin" ||
+      End->getDirectCallee()->getName() != "PyCriticalSection_End" || Begin->getNumArgs() != 2 || End->getNumArgs() != 1)
+    return nullptr;
+  const auto *LockBegin = addressExpression(Begin->getArg(0));
+  const auto *LockEnd = addressExpression(End->getArg(0));
+  if (!LockBegin || !LockEnd || directVariable(LockBegin->getSubExpr()) != Lock ||
+      directVariable(LockEnd->getSubExpr()) != Lock ||
+      directVariable(Begin->getArg(1)) != &Object)
+    return nullptr;
+
+  Operations.insert(Init);
+  Operations.insert(Begin);
+  Operations.insert(End);
+  Operations.insert(LockBegin);
+  Operations.insert(LockEnd);
+  return Items[2];
+}
+
+static bool proveBytesView(const FunctionDecl &Fn, const CompoundStmt &Body,
+                            llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  if (Fn.getNumParams() != 1 || (Body.size() != 9 && Body.size() != 10))
+    return false;
+  const auto *Owner = Fn.getParamDecl(0);
+  const auto *Reference = Owner->getType()->getAs<LValueReferenceType>();
+  const auto *Record = Reference ? Reference->getPointeeType()->getAsCXXRecordDecl() : nullptr;
+  const auto *Definition = Record ? Record->getDefinition() : nullptr;
+  const auto *View = systemStdType(Fn.getReturnType(), "basic_string_view", SM);
+  if (!Definition || Definition->isUnion() || Definition->getNumBases() || Definition->field_empty() ||
+      std::next(Definition->field_begin()) != Definition->field_end() ||
+      !Reference->getPointeeType().isConstQualified() || Reference->getPointeeType().isVolatileQualified() ||
+      !Owner->hasAttr<LifetimeBoundAttr>() || !View || View->getTemplateArgs().size() != 2 ||
+      View->getTemplateArgs()[0].getKind() != TemplateArgument::Type ||
+      View->getTemplateArgs()[1].getKind() != TemplateArgument::Type ||
+      !Ctx.hasSameType(View->getTemplateArgs()[0].getAsType(), Ctx.CharTy) ||
+      !isStandardCharTraits(View->getTemplateArgs()[1].getAsType(), Ctx))
+    return false;
+
+  auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Object = localConstant(Items[1]);
+  const auto *ReadObject = Object ? checkedCarrierRead(*Object, *Owner, *Record) : nullptr;
+  const auto *Data = localVariable(Items[3]);
+  const auto *Length = localVariable(Items[4]);
+  const auto *Status = localVariable(Items[5]);
+  if (!Attached || !ReadObject || !nullClaimThrows(Items[2], Object) ||
+      !Data || !Ctx.hasSameType(Data->getType(), Ctx.getPointerType(Ctx.CharTy)) || !isNullLiteral(Data->getInit()) ||
+      !Length || !Length->getInit() || !isInteger(Length->getInit(), 0) ||
+      !Length->getType()->isSignedIntegerType() || Length->getType().hasQualifiers() ||
+      Ctx.getIntWidth(Length->getType()) > Ctx.getIntWidth(Ctx.getSizeType()) ||
+      !Status || !Ctx.hasSameType(Status->getType(), Ctx.IntTy))
+    return false;
+
+  const Stmt *Access = nullptr;
+  llvm::SmallPtrSet<const Expr *, 8> Verified;
+  if (Body.size() == 10 && provesLegacyPythonVersion(Items[6], Ctx))
+    Access = Items[7];
+  else if (Body.size() == 9)
+    if (const auto *Block = dyn_cast<CompoundStmt>(Items[6]))
+      Access = protectedBytesRead(*Block, *Object, Ctx, Verified);
+  const auto *Assign = dyn_cast_or_null<BinaryOperator>(Access);
+  const auto *API = Assign ? directCall(Assign->getRHS()) : nullptr;
+  if (!Assign || Assign->getOpcode() != BO_Assign || directVariable(Assign->getLHS()) != Status ||
+      !API || !fromCPython(*API, Ctx, "bytesobject.h") ||
+      API->getDirectCallee()->getName() != "PyBytes_AsStringAndSize" || API->getNumArgs() != 3 ||
+      !Ctx.hasSameType(API->getType(), Ctx.IntTy) || directVariable(API->getArg(0)) != Object)
+    return false;
+  const auto *DataAddress = addressExpression(API->getArg(1));
+  const auto *LengthAddress = addressExpression(API->getArg(2));
+  if (!DataAddress || !LengthAddress || directVariable(DataAddress->getSubExpr()) != Data ||
+      directVariable(LengthAddress->getSubExpr()) != Length)
+    return false;
+  const auto *Guard = dyn_cast<IfStmt>(Items[Body.size() - 2]);
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *FailureExpr = Guard ? dyn_cast<Expr>(Guard->getThen()) : nullptr;
+  const auto *Failure = FailureExpr ? dyn_cast<CXXThrowExpr>(FailureExpr->IgnoreImplicit()) : nullptr;
+  if (!Test || Test->getOpcode() != BO_LT || directVariable(Test->getLHS()) != Status ||
+      !isInteger(Test->getRHS(), 0) || !Failure || !Failure->getSubExpr())
+    return false;
+
+  const Expr *Result = returnedValue(Body.body_back());
+  const auto *MakeView = Result ? dyn_cast<CXXConstructExpr>(Result->IgnoreImplicit()) : nullptr;
+  if (!MakeView || MakeView->getNumArgs() != 2 ||
+      MakeView->getConstructor()->getParent()->getCanonicalDecl() != View->getCanonicalDecl() ||
+      directVariable(MakeView->getArg(0)) != Data)
+    return false;
+  const auto *Cast = dyn_cast<CXXStaticCastExpr>(MakeView->getArg(1)->IgnoreParenImpCasts());
+  if (!Cast || !Ctx.hasSameType(Cast->getType(), Ctx.getSizeType()) || directVariable(Cast->getSubExpr()) != Length)
+    return false;
+
+  // On success the view is exactly the SDK buffer and length from the same
+  // owner. Callers still bind its lifetime to the owner argument.
+  Operations.insert(Verified.begin(), Verified.end());
+  Operations.insert(Attached);
+  Operations.insert(ReadObject);
+  Operations.insert(DataAddress);
+  Operations.insert(LengthAddress);
+  Operations.insert(API);
+  Operations.insert(MakeView);
+  Operations.insert(Cast);
   return true;
 }
 
@@ -3554,6 +3714,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveRaiseError(Function, *Body, Operations);
   if (Kind == AdapterKind::MakeBytes)
     return proveMakeBytes(Function, *Body, Operations);
+  if (Kind == AdapterKind::BytesView)
+    return proveBytesView(Function, *Body, Operations);
   if (Kind == AdapterKind::ReferenceBorrow)
     return proveReferenceBorrow(Function, *Body, Operations);
   if (Body->size() != 1)
@@ -3582,6 +3744,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::GetAttribute:
   case AdapterKind::RaiseError:
   case AdapterKind::MakeBytes:
+  case AdapterKind::BytesView:
   case AdapterKind::ReferenceBorrow:
     // These helpers do not transfer the caller's claim. The ordinary call and
     // lifetime checks still apply to the validated interface.

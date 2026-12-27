@@ -4337,7 +4337,7 @@ public:
     }
     // std::array<string_view, 2>{...}: the analysis does not carry the
     // elements' borrows into an aggregate built from a list.
-    else if (!StaticTableInit)
+    else if (!StaticTableInit && !hasProvenCPythonInitialization(E))
       checkBorrowTemporary(E);
     return true;
   }
@@ -4740,13 +4740,7 @@ public:
              {"'" + nameOf(VD) + "'"});
     QualType Obj = T.getNonReferenceType();
     const Expr *Initializer = VD->getInit();
-    // The closed CPython proof establishes an owned claim here. The generic
-    // check would see the pointer kept by unique_ptr as an unmanaged borrow.
-    const bool HasProvenCPythonOwner =
-        Initializer &&
-        isa<CXXConstructExpr>(Initializer->IgnoreImplicit()) &&
-        ClosedCPythonReferenceOperations.contains(Initializer->IgnoreImplicit());
-    if (!HasProvenCPythonOwner &&
+    if (!hasProvenCPythonInitialization(Initializer) &&
         ((containsBorrow(T) && !isTrackedBorrow(T)) ||
          (T->isReferenceType() && containsBorrow(Obj) && !isTrackedBorrow(Obj)))) {
       std::string Hint = insertResultHint(S, VD->getInit());
@@ -5346,6 +5340,21 @@ public:
                          "the reference, view or iterator itself"
                        : Hint);
     }
+  }
+
+  bool hasProvenCPythonInitialization(const Expr *Init) const {
+    if (!Init)
+      return false;
+    Init = Init->IgnoreImplicit();
+    // A checked construction owns its claim. A checked empty aggregate is
+    // local critical-section state that cannot escape the matched Begin/End.
+    if (isa<CXXConstructExpr>(Init))
+      return ClosedCPythonReferenceOperations.contains(Init);
+    if (const auto *List = dyn_cast<InitListExpr>(Init)) {
+      const auto *Semantic = List->isSemanticForm() ? List : List->getSemanticForm();
+      return Semantic && ClosedCPythonReferenceOperations.contains(Semantic);
+    }
+    return false;
   }
 
   const Expr *CurCall = nullptr;
@@ -10009,7 +10018,8 @@ public:
   bool VisitCXXMemberCallExpr(CXXMemberCallExpr *Call) {
     if (auto *Getter = Call->getMethodDecl();
         Getter && Getter->getIdentifier() && Getter->getName() == "get" &&
-        hasCPythonProofAnnotation(Function, "safe_cxx.cpython.get_attribute"))
+        (hasCPythonProofAnnotation(Function, "safe_cxx.cpython.get_attribute") ||
+         hasCPythonProofAnnotation(Function, "safe_cxx.cpython.bytes_view")))
       instantiate(*Getter, Call->getExprLoc());
     return true;
   }
