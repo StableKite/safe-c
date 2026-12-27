@@ -1952,6 +1952,75 @@ bool proveCPythonStaticTable(const VarDecl &Var, llvm::SmallPtrSetImpl<const Dec
   return true;
 }
 
+std::optional<unsigned> methodEntryPosition(const CallExpr &Call) {
+  const auto *Fn = Call.getDirectCallee();
+  if (!Fn || !Fn->getIdentifier())
+    return std::nullopt;
+  const StringRef Name = Fn->getName();
+  if ((Name == "PyCFunction_New" || Name == "PyCFunction_NewEx" || Name == "PyCMethod_New") &&
+      fromCPython(Call, Fn->getASTContext(), "methodobject.h"))
+    return 0;
+  if ((Name == "PyDescr_NewMethod" || Name == "PyDescr_NewClassMethod") &&
+      fromCPython(Call, Fn->getASTContext(), "descrobject.h"))
+    return 1;
+  return std::nullopt;
+}
+
+struct MethodEntry {
+  const DeclRefExpr *Table;
+  const ArraySubscriptExpr *Subscript;
+  const UnaryOperator *Address;
+};
+
+std::optional<MethodEntry> indexedMethodEntry(const Expr *E) {
+  const auto *Address = addressExpression(E);
+  const auto *Entry = Address ? dyn_cast<ArraySubscriptExpr>(
+                                    Address->getSubExpr()->IgnoreParenImpCasts())
+                              : nullptr;
+  if (!Entry)
+    return std::nullopt;
+  const auto *Ref = dyn_cast<DeclRefExpr>(Entry->getBase()->IgnoreParenImpCasts());
+  const auto *Table = Ref ? dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
+  const auto *Index = dyn_cast<IntegerLiteral>(Entry->getIdx()->IgnoreParenImpCasts());
+  if (!Table || !tableDeclaration(*Table) || !Index)
+    return std::nullopt;
+  const auto &Ctx = Table->getASTContext();
+  const auto *Array = Ctx.getAsConstantArrayType(Table->getType());
+  if (!Array || sdkRecordName(Array->getElementType(), Ctx.getSourceManager()) != "PyMethodDef")
+    return std::nullopt;
+  const auto Count = Array->getSize().getLimitedValue();
+  // The final row is the CPython sentinel and cannot describe a method.
+  if (Count <= 1 || Index->getValue().getLimitedValue() >= Count - 1)
+    return std::nullopt;
+  return MethodEntry{Ref, Entry, Address};
+}
+
+class MethodEntryOperands : public RecursiveASTVisitor<MethodEntryOperands> {
+  llvm::SmallPtrSetImpl<const Expr *> &Operations;
+
+public:
+  explicit MethodEntryOperands(llvm::SmallPtrSetImpl<const Expr *> &Operations)
+      : Operations(Operations) {}
+
+  bool TraverseLambdaExpr(LambdaExpr *) { return true; }
+
+  bool VisitCallExpr(CallExpr *E) {
+    const auto Position = methodEntryPosition(*E);
+    if (!Position || *Position >= E->getNumArgs())
+      return true;
+    const auto Entry = indexedMethodEntry(E->getArg(*Position));
+    if (!Entry)
+      return true;
+    llvm::SmallPtrSet<const DeclRefExpr *, 8> TableReferences;
+    const auto &Table = cast<VarDecl>(*Entry->Table->getDecl());
+    if (!proveCPythonStaticTable(Table, TableReferences))
+      return true;
+    Operations.insert(Entry->Subscript);
+    Operations.insert(Entry->Address);
+    return true;
+  }
+};
+
 void collectModuleInitialization(const FunctionDecl &Fn,
                                  llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const ASTContext &Ctx = Fn.getASTContext();
@@ -2186,28 +2255,6 @@ class CPythonRegistrationCheck : public RecursiveASTVisitor<CPythonRegistrationC
       TableConsumers.insert(Ref);
   }
 
-  void acceptSDKMethodEntry(const Expr *E) {
-    acceptSDKTableArgument(E, "PyMethodDef");
-    const auto *Address = addressExpression(E);
-    const auto *Entry = Address ? dyn_cast<ArraySubscriptExpr>(
-                                      Address->getSubExpr()->IgnoreParenImpCasts())
-                                : nullptr;
-    if (!Entry)
-      return;
-    const auto *Ref = dyn_cast<DeclRefExpr>(Entry->getBase()->IgnoreParenImpCasts());
-    const auto *Table = Ref ? dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
-    const auto *Index = dyn_cast<IntegerLiteral>(Entry->getIdx()->IgnoreParenImpCasts());
-    if (!Table || !tableDeclaration(*Table) || !Index)
-      return;
-    const auto *Array = Table->getASTContext().getAsConstantArrayType(Table->getType());
-    if (!Array || sdkRecordName(Array->getElementType(), SM) != "PyMethodDef")
-      return;
-    const auto Count = Array->getSize().getLimitedValue();
-    // The final row is the CPython sentinel and cannot describe a method.
-    if (Count > 1 && Index->getValue().getLimitedValue() < Count - 1)
-      TableConsumers.insert(Ref);
-  }
-
 public:
   explicit CPythonRegistrationCheck(const SourceManager &SM) : SM(SM) {}
 
@@ -2343,10 +2390,12 @@ public:
       acceptSDKTableArgument(E->getArg(0), "PyModuleDef");
     if (Name == "PyType_GetModuleByDef")
       acceptSDKTableArgument(E->getArg(1), "PyModuleDef");
-    if (Name == "PyCFunction_New" || Name == "PyCFunction_NewEx" || Name == "PyCMethod_New")
-      acceptSDKMethodEntry(E->getArg(0));
-    if (Name == "PyDescr_NewMethod" || Name == "PyDescr_NewClassMethod")
-      acceptSDKMethodEntry(E->getArg(1));
+    if (const auto Position = methodEntryPosition(*E); Position && *Position < E->getNumArgs()) {
+      const auto *Argument = E->getArg(*Position);
+      acceptSDKTableArgument(Argument, "PyMethodDef");
+      if (const auto Entry = indexedMethodEntry(Argument))
+        TableConsumers.insert(Entry->Table);
+    }
 
     if (const auto Position = typeSpecAPIPosition(*E)) {
       const auto *Address = addressExpression(E->getArg(*Position));
@@ -2553,6 +2602,7 @@ void collectClosedReferenceOperations(
   }
   collectGCOperations(Function, Out);
   collectModuleInitialization(Function, Out);
+  MethodEntryOperands(Out).TraverseStmt(Function.getBody());
   if (const auto *Method = dyn_cast<CXXMethodDecl>(&Function)) {
     const FieldDecl *Storage = ownerField(*Method->getParent());
     if (!Storage)

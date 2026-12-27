@@ -3786,6 +3786,8 @@ public:
   // dangle while every later argv[i] is still trusted as a C string.
   llvm::SmallPtrSet<const Expr *, 4> ArgvBases;
   bool VisitArraySubscriptExpr(ArraySubscriptExpr *E) {
+    if (ClosedCPythonReferenceOperations.contains(E))
+      return true;
     if (isMainArgv(E->getBase())) {
       ArgvBases.insert(E->getBase()->IgnoreParenImpCasts());
       if (!ReadSubscripts.contains(E))
