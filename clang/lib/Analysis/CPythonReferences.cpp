@@ -3499,11 +3499,54 @@ static const Stmt *protectedBytesRead(const CompoundStmt &Block, const VarDecl &
   return Items[2];
 }
 
+static bool proveExactBytesGuard(const Stmt *Item, const VarDecl &Object,
+                                  const ASTContext &Ctx,
+                                  llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Policy = dyn_cast<IfStmt>(Item);
+  if (!Policy || !Policy->isConstexpr() || Policy->getInit() ||
+      Policy->getConditionVariable() || Policy->getElse())
+    return false;
+  bool Exact = false;
+  if (!Policy->getCond()->EvaluateAsBooleanCondition(Exact, Ctx))
+    return false;
+  if (!Exact)
+    return true;
+
+  const auto *Block = dyn_cast<CompoundStmt>(Policy->getThen());
+  const auto *Guard = Block && Block->size() == 1 ? dyn_cast<IfStmt>(Block->body_front()) : nullptr;
+  const auto *Check = directCall(negatedOperand(simpleGuardCondition(Guard)));
+  if (!Check || !fromCPython(*Check, Ctx, "object.h") ||
+      Check->getDirectCallee()->getName() != "Py_IS_TYPE" || Check->getNumArgs() != 2 ||
+      directVariable(Check->getArg(0)) != &Object)
+    return false;
+  const SourceManager &SM = Ctx.getSourceManager();
+  const auto *Address = addressExpression(Check->getArg(1));
+  const auto *Type = Address ? directVariable(Address->getSubExpr()) : nullptr;
+  const auto *FailureExpr = dyn_cast<Expr>(Guard->getThen());
+  const auto *Failure = FailureExpr ? dyn_cast<CXXThrowExpr>(FailureExpr->IgnoreImplicit()) : nullptr;
+  if (!Type || !Type->hasExternalStorage() || !Type->getIdentifier() || Type->getName() != "PyBytes_Type" ||
+      !isCPythonPointer(Address->getType(), SM, "_typeobject") || !Failure || !Failure->getSubExpr())
+    return false;
+  for (const VarDecl *Decl : Type->redecls())
+    if (!inCPythonHeaders(SM, Decl->getLocation(), "bytesobject.h"))
+      return false;
+
+  Operations.insert(Address);
+  Operations.insert(Address->getSubExpr()->IgnoreParenImpCasts());
+  Operations.insert(Check);
+  return true;
+}
+
 static bool proveBytesView(const FunctionDecl &Fn, const CompoundStmt &Body,
                             llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const ASTContext &Ctx = Fn.getASTContext();
   const SourceManager &SM = Ctx.getSourceManager();
-  if (Fn.getNumParams() != 1 || (Body.size() != 9 && Body.size() != 10))
+  const unsigned Params = Fn.getNumParams();
+  if (Params != 1 && Params != 2)
+    return false;
+  const unsigned FirstOutput = Params == 2 ? 4 : 3;
+  const unsigned BaseSize = FirstOutput + 6;
+  if (Body.size() != BaseSize && Body.size() != BaseSize + 1)
     return false;
   const auto *Owner = Fn.getParamDecl(0);
   const auto *Reference = Owner->getType()->getAs<LValueReferenceType>();
@@ -3524,9 +3567,9 @@ static bool proveBytesView(const FunctionDecl &Fn, const CompoundStmt &Body,
   const auto *Attached = attachmentCheck(Items[0], Ctx);
   const auto *Object = localConstant(Items[1]);
   const auto *ReadObject = Object ? checkedCarrierRead(*Object, *Owner, *Record) : nullptr;
-  const auto *Data = localVariable(Items[3]);
-  const auto *Length = localVariable(Items[4]);
-  const auto *Status = localVariable(Items[5]);
+  const auto *Data = localVariable(Items[FirstOutput]);
+  const auto *Length = localVariable(Items[FirstOutput + 1]);
+  const auto *Status = localVariable(Items[FirstOutput + 2]);
   if (!Attached || !ReadObject || !nullClaimThrows(Items[2], Object) ||
       !Data || !Ctx.hasSameType(Data->getType(), Ctx.getPointerType(Ctx.CharTy)) || !isNullLiteral(Data->getInit()) ||
       !Length || !Length->getInit() || !isInteger(Length->getInit(), 0) ||
@@ -3537,10 +3580,13 @@ static bool proveBytesView(const FunctionDecl &Fn, const CompoundStmt &Body,
 
   const Stmt *Access = nullptr;
   llvm::SmallPtrSet<const Expr *, 8> Verified;
-  if (Body.size() == 10 && provesLegacyPythonVersion(Items[6], Ctx))
-    Access = Items[7];
-  else if (Body.size() == 9)
-    if (const auto *Block = dyn_cast<CompoundStmt>(Items[6]))
+  if (Params == 2 && !proveExactBytesGuard(Items[3], *Object, Ctx, Verified))
+    return false;
+  const unsigned ReadIndex = FirstOutput + 3;
+  if (Body.size() == BaseSize + 1 && provesLegacyPythonVersion(Items[ReadIndex], Ctx))
+    Access = Items[ReadIndex + 1];
+  else if (Body.size() == BaseSize)
+    if (const auto *Block = dyn_cast<CompoundStmt>(Items[ReadIndex]))
       Access = protectedBytesRead(*Block, *Object, Ctx, Verified);
   const auto *Assign = dyn_cast_or_null<BinaryOperator>(Access);
   const auto *API = Assign ? directCall(Assign->getRHS()) : nullptr;
@@ -3687,9 +3733,13 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveReferenceRelease(Function, Operations);
   if (Kind == AdapterKind::ReferenceAdopt)
     return proveReferenceAdopt(Function, Operations);
+  // Match a bytes reader against its concrete owner and compile-time policy.
+  const bool ConcreteBytesView =
+      Kind == AdapterKind::BytesView && !Function.isDependentContext() &&
+      Function.getTemplatedKind() == FunctionDecl::TK_FunctionTemplateSpecialization;
   if (Kind == AdapterKind::None || !Body || Function.isCXXInstanceMember() ||
       Function.isVariadic() || Function.isExternC() ||
-      (Kind != AdapterKind::DeallocEntry &&
+      (Kind != AdapterKind::DeallocEntry && !ConcreteBytesView &&
        Function.getTemplatedKind() != FunctionDecl::TK_NonTemplate))
     return false;
   if (Kind == AdapterKind::ModuleState)

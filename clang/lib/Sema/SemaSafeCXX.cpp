@@ -10010,7 +10010,8 @@ public:
 
   bool VisitCallExpr(CallExpr *Call) {
     if (auto *Callee = Call->getDirectCallee();
-        Callee && declaresCPythonReferenceAdoption(*Callee))
+        Callee && (declaresCPythonReferenceAdoption(*Callee) ||
+                   hasCPythonProofAnnotation(*Callee, "safe_cxx.cpython.bytes_view")))
       instantiate(*Callee, Call->getExprLoc());
     return true;
   }
