@@ -1600,7 +1600,8 @@ std::optional<unsigned> tableInteger(const Expr *E, const ASTContext &Ctx) {
   return Result.Val.getInt().getZExtValue();
 }
 
-bool sdkDefinitionConstant(const Expr *E, const SourceManager &SM) {
+bool sdkDefinitionConstant(const Expr *E, const SourceManager &SM,
+                           bool IsInterpreterSlot) {
   if (const auto *Transport = dyn_cast<CStyleCastExpr>(E->IgnoreParenImpCasts());
       Transport && Transport->getCastKind() == CK_NoOp &&
       inCPythonHeaders(SM, Transport->getBeginLoc(), "slots.h"))
@@ -1608,7 +1609,7 @@ bool sdkDefinitionConstant(const Expr *E, const SourceManager &SM) {
   const auto *Cast = dyn_cast<CStyleCastExpr>(E->IgnoreParenImpCasts());
   return Cast && inCPythonHeaders(SM, Cast->getBeginLoc(), "moduleobject.h") &&
          (isInteger(Cast->getSubExpr(), 0) || isInteger(Cast->getSubExpr(), 1) ||
-          isInteger(Cast->getSubExpr(), 2));
+          (IsInterpreterSlot && isInteger(Cast->getSubExpr(), 2)));
 }
 
 bool matchesTypeSpec(const VarDecl &Var) {
@@ -1921,7 +1922,7 @@ class CPythonTableInitializer {
     switch (ID) {
     case 85: return *Flags == 0 && Lane == "sl_func" && tableCallback(Value, Ctx, "inquiry");
     case 86:
-    case 87: return *Flags == 4 && Lane == "sl_ptr" && sdkDefinitionConstant(Value, SM);
+    case 87: return *Flags == 4 && Lane == "sl_ptr" && sdkDefinitionConstant(Value, SM, ID == 86);
     case 100:
     case 101: return *Flags == 6 && Lane == "sl_ptr" && literalTableString(sdkOpaqueOperand(Value));
     case 102: return *Flags == 0 && Lane == "sl_size" && constant(Value);
@@ -1945,9 +1946,24 @@ class CPythonTableInitializer {
     if (E.getNumInits() != 2)
       return false;
     if (Kind == "PyType_Slot") return legacyTypeSlot(ID, E.getInit(1));
-    if (Kind == "PyModuleDef_Slot")
-      return ID == 2 ? tableCallback(E.getInit(1), Ctx, "inquiry")
-                     : (ID == 3 || ID == 4) && sdkDefinitionConstant(E.getInit(1), SM);
+    if (Kind == "PyModuleDef_Slot") {
+      const auto Loc = E.getInit(0)->getExprLoc();
+      // CPython 3.15 can assign the unified slot IDs to the classic
+      // PyModuleDef_Slot structure as well. Check the SDK spelling of the
+      // numeric ID independently from the callback or policy payload.
+      if (!inCPythonHeaders(SM, Loc, "moduleobject.h") &&
+          !inCPythonHeaders(SM, Loc, "slots_generated.h"))
+        return false;
+      switch (ID) {
+      case 2:
+      case 85: return tableCallback(E.getInit(1), Ctx, "inquiry");
+      case 3:
+      case 86: return sdkDefinitionConstant(E.getInit(1), SM, /*IsInterpreterSlot=*/true);
+      case 4:
+      case 87: return sdkDefinitionConstant(E.getInit(1), SM, /*IsInterpreterSlot=*/false);
+      default: return false;
+      }
+    }
     return false;
   }
 
