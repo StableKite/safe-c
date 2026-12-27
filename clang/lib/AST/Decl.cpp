@@ -5006,7 +5006,9 @@ const FieldDecl *FieldDecl::findCountedByField() const {
   // raw argument as its count (see Sema::ActOnLateParsedTypeAttrArgument). That
   // argument may not be a simple declaration reference (e.g. it may be an error
   // expression or a `sizeof`), in which case it refers to no field.
-  const auto *CountDRE = dyn_cast<DeclRefExpr>(CAT->getCountExpr());
+  // -fbounds-safety wraps the field in an lvalue-to-rvalue conversion.
+  const auto *CountDRE =
+      dyn_cast<DeclRefExpr>(CAT->getCountExpr()->IgnoreParenImpCasts());
   if (!CountDRE)
     return nullptr;
   const auto *CountDecl = CountDRE->getDecl();
