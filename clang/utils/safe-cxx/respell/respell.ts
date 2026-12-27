@@ -656,8 +656,35 @@ async function limit<T>(f: () => Promise<T>): Promise<T> {
   try { return await f(); } finally { const w = waiters.shift(); if (w) w(); else slots++; }
 }
 const extraFlags = (src: string) => (src.match(/^\/\/ flags: (.*)$/m)?.[1] ?? "").split(/\s+/).filter(Boolean);
-const safeCompile = (f: string, x: string[]) => limit(() => sh([CXX, ...FLAGS, "-fsafe-cxx", ...x, "-fsyntax-only", f]));
-const plainCompile = (f: string, x: string[]) => limit(() => sh([CXX, ...FLAGS, "-D__unsafe=", ...x, "-fsyntax-only", f]));
+// Reading the standard library is most of each compile, so it is read once, into a precompiled header per flag set.
+// It holds library headers only. A program with flags of its own compiles without it, and so does anything the header
+// lets through: a mutant counts as accepted only when it is accepted the way a user would compile it.
+const PCH_HEADERS = ["algorithm", "any", "array", "atomic", "bitset", "condition_variable", "cstddef", "cstdio", "cstdlib",
+  "cstring", "deque", "exception", "filesystem", "forward_list", "fstream", "functional", "initializer_list", "iterator",
+  "list", "map", "memory", "mutex", "numeric", "optional", "queue", "ranges", "set", "span", "sstream", "stack",
+  "stdexcept", "string", "string_view", "thread", "tuple", "type_traits", "typeinfo", "unordered_map", "unordered_set",
+  "utility", "variant", "vector"];
+const SAFE = ["-fsafe-cxx"], PLAIN = ["-D__unsafe="];
+const pch = new Map<string[], string>();
+async function buildPch() {
+  if (flag("--no-pch")) return;
+  const h = join(OUT, "std.hpp"); writeFileSync(h, PCH_HEADERS.map(x => `#include <${x}>\n`).join(""));
+  await Promise.all([SAFE, PLAIN].map(async (mode, i) => {
+    const o = join(OUT, `std${i}.pch`);
+    const r = await sh([CXX, ...FLAGS, ...mode, "-fpch-instantiate-templates", "-x", "c++-header", h, "-o", o]);
+    if (r.code !== 0) { console.log("precompiled header failed: " + r.out.slice(0, 400)); process.exit(1); }
+    pch.set(mode, o);
+  }));
+}
+async function compile(mode: string[], f: string, x: string[], header: boolean) {
+  const h = x.length || !header ? undefined : pch.get(mode);
+  const run = (pre: string[]) => limit(() => sh([CXX, ...FLAGS, ...mode, ...x, ...pre, "-fsyntax-only", f]));
+  if (!h) return run([]);
+  const r = await run(["-include-pch", h]);
+  return mode === SAFE && r.code === 0 ? run([]) : r;
+}
+const safeCompile = (f: string, x: string[], header = true) => compile(SAFE, f, x, header);
+const plainCompile = (f: string, x: string[], header = true) => compile(PLAIN, f, x, header);
 
 type Verdict = "INVALID" | "REFUSED" | "ACCEPT-CLEAN" | "ACCEPT-TRAP" | "UNRUNNABLE" | "HOLE" | "CRASH";
 type Result = { v: Verdict; same?: boolean; asan?: string; detail?: string; mutant?: string; sites?: number; keep?: boolean[] };
@@ -682,16 +709,23 @@ async function runJudge(f: string, x: string, src: string): Promise<{ v: Verdict
 async function judgeMutant(p: Prog, sites: Site[], file: string, base: string, expect: string): Promise<Result> {
   const keep = sites.map(() => true);
   const x = extraFlags(p.src);
+  let header = pch.size > 0 && !x.length;
   for (let round = 0; round < 16; round++) {
     const r = render(p, sites, keep); if (!r) return { v: "INVALID", detail: "no site left" };
     writeFileSync(file, r.text);
-    const s = await safeCompile(file, x);
+    const s = await safeCompile(file, x, header);
     if (CRASH_RE.test(s.out)) return { v: "CRASH", detail: s.out.match(/.*(Assertion|UNREACHABLE|PLEASE).*/)?.[0], mutant: file };
     if (s.code === 0) {
       const j = await runJudge(file, base, r.text);
       return { ...j, mutant: file, sites: keep.filter(Boolean).length, keep };
     }
-    const pl = await plainCompile(file, x);
+    let pl = await plainCompile(file, x, header);
+    // The shared header declares more than the program includes, which can clash with its names (using namespace
+    // std), so only a compile without it says the mutant is not valid C++.
+    if (header && pl.code !== 0) {
+      pl = await plainCompile(file, x, false);
+      if (pl.code === 0) { header = false; round--; continue; }
+    }
     // A crash of the build without -fsafe-cxx is a bug in stock clang (seen: the
     // constant evaluator on a virtual base), not in the checker, and leaves no
     // plain build to tell whether the mutant is valid C++, so it cannot be
@@ -744,6 +778,7 @@ async function main() {
     return;
   }
   mkdirSync(OUT, { recursive: true });
+  await buildPch();
   const holesDir = join(OUT, "holes"); mkdirSync(holesDir, { recursive: true });
   const work = join(OUT, "work"); mkdirSync(work, { recursive: true });
   let files: string[];

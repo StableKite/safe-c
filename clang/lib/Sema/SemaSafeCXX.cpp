@@ -27,6 +27,7 @@
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/Analysis/Analyses/NullabilitySafety.h"
 #include "clang/AST/ParentMap.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/StmtCXX.h"
@@ -10964,7 +10965,15 @@ void clang::SafeCXXCheckContractRedecls(Sema &S) {
       return true;
     }
   } Vis(S, Names);
-  Vis.TraverseDecl(S.getASTContext().getTranslationUnitDecl());
+  TranslationUnitDecl *TU = S.getASTContext().getTranslationUnitDecl();
+  if (!isPrecompiledPartLibraryOnly(TU)) {
+    Vis.TraverseDecl(TU);
+    return;
+  }
+  // The visits above skip a function or class first declared in the library.
+  for (Decl *D : TU->noload_decls())
+    if (!D->isFromASTFile())
+      Vis.TraverseDecl(D);
 }
 
 // The constructors and assignments of a holder like std::function that the
@@ -11086,8 +11095,22 @@ void clang::SafeCXXCheckErasedStores(Sema &S) {
   // that property, wherever the library declares it): what goes in must not
   // change itself when called through const.
   llvm::SmallPtrSet<const Decl *, 16> SeenDC;
-  for (const NamespaceDecl *N : Std->redecls())
-    checkConstCallHolders(S, N, SeenDC);
+  if (isPrecompiledPartLibraryOnly(S.Context.getTranslationUnitDecl())) {
+    // A holder this file uses has its class type in the context's list, which
+    // is in creation order; by index, since a check can add types.
+    const auto &Types = S.Context.getRecordTypes();
+    for (size_t I = 0; I != Types.size(); ++I) {
+      const auto *RT = dyn_cast<RecordType>(Types[I]);
+      const auto *CS = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
+          RT ? RT->getAsCXXRecordDecl() : nullptr);
+      if (CS && SeenDC.insert(CS->getCanonicalDecl()).second &&
+          runsTargetThroughConst(CS))
+        checkConstCallTargets(S, CS->getDefinition());
+    }
+  } else {
+    for (const NamespaceDecl *N : Std->redecls())
+      checkConstCallHolders(S, N, SeenDC);
+  }
   for (StringRef Name : {"any", "function", "shared_ptr"}) {
     LookupResult R(S, &S.Context.Idents.get(Name), SourceLocation(),
                    Sema::LookupOrdinaryName);
