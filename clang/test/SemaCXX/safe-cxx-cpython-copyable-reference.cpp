@@ -7,11 +7,13 @@
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DRELEASE_WITHOUT_TRANSFER %s 2>&1 | FileCheck %s --check-prefix=ADAPTER
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DDISCARD_RELEASE %s 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DADOPT_LOAN %s 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DCARRIER_NO_TRANSFER %s 2>&1 | FileCheck %s --check-prefix=ASSIGNMENT
 
 // CHECK: error: an unproven CPython reference owner operation
 // ESCAPE: stack memory associated with local variable
 // ADAPTER: error: an unproven CPython call or slot adapter
 // TRANSFER: error: a CPython reference call without a proven ownership transition
+// ASSIGNMENT: hand-written copy or move assignment
 
 #include <Python.h>
 
@@ -127,7 +129,19 @@ class ClaimCarrier {
     Reference value_;
 
 public:
+    ClaimCarrier(const ClaimCarrier &) = default;
+    ClaimCarrier(ClaimCarrier &&) = default;
     ~ClaimCarrier() = default;
+
+    [[clang::annotate("safe_cxx.cpython.reference_assignment")]]
+    ClaimCarrier &operator=(ClaimCarrier other) [[clang::lifetimebound]] {
+#ifdef CARRIER_NO_TRANSFER
+        value_ = static_cast<Reference &&>(value_);
+#else
+        value_ = static_cast<Reference &&>(other.value_);
+#endif
+        return *this;
+    }
 
     [[clang::annotate("safe_cxx.cpython.reference_adopt")]]
     static ClaimCarrier adopt(PyObject *object) { return ClaimCarrier(take(object)); }

@@ -420,7 +420,8 @@ const FieldDecl *ownerField(const CXXRecordDecl &Record,
   const auto Last = declaresCopyableOwner(*Definition) ? OwnerMethod::Deleted : OwnerMethod::Copy;
   for (unsigned Index = static_cast<unsigned>(OwnerMethod::Adopt);
        Index < static_cast<unsigned>(Last); ++Index)
-    if (!Seen[Index])
+    if (!Seen[Index] && !(Last == OwnerMethod::Deleted &&
+                         Index == static_cast<unsigned>(OwnerMethod::Reset)))
       return nullptr;
   if (Definition->hasSimpleCopyConstructor() || Definition->hasSimpleMoveConstructor() ||
       Definition->hasSimpleCopyAssignment() || Definition->hasSimpleMoveAssignment())
@@ -679,6 +680,18 @@ bool proveReferenceBorrow(const FunctionDecl &Fn, const CompoundStmt &Body,
   return true;
 }
 
+const Expr *forwardedMoveSource(const Expr *Input, const CXXRecordDecl &Owner) {
+  const auto *Move = dyn_cast<CXXConstructExpr>(Input->IgnoreImplicit());
+  const auto *MoveArg = Move && Move->getNumArgs() == 1
+                           ? dyn_cast<CXXStaticCastExpr>(Move->getArg(0)->IgnoreParenImpCasts()) : nullptr;
+  if (!Move || !Move->getConstructor()->isMoveConstructor() ||
+      Move->getConstructor()->getParent()->getCanonicalDecl() != Owner.getCanonicalDecl() ||
+      !MoveArg || MoveArg->getCastKind() != CK_NoOp || !MoveArg->isXValue() ||
+      !MoveArg->getTypeInfoAsWritten()->getType()->isRValueReferenceType())
+    return nullptr;
+  return MoveArg->getSubExpr();
+}
+
 bool movesClaimIntoField(const CXXConstructorDecl &Ctor) {
   const auto *Definition = Ctor.getParent()->getDefinition();
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Ctor.getBody());
@@ -698,14 +711,46 @@ bool movesClaimIntoField(const CXXConstructorDecl &Ctor) {
       !Ctor.getASTContext().hasSameType(Field->getType(), Ctor.getParamDecl(0)->getType().getNonReferenceType()))
     return false;
   const auto *Owner = Field->getType()->getAsCXXRecordDecl();
-  const auto *Move = dyn_cast<CXXConstructExpr>(Init->getInit()->IgnoreImplicit());
-  const auto *MoveArg = Move && Move->getNumArgs() == 1
-                           ? dyn_cast<CXXStaticCastExpr>(Move->getArg(0)->IgnoreParenImpCasts()) : nullptr;
-  return Owner && isProvenOwner(*Owner) && Move && Move->getConstructor()->isMoveConstructor() &&
-         Move->getConstructor()->getParent()->getCanonicalDecl() == Owner->getCanonicalDecl() &&
-         MoveArg && MoveArg->getCastKind() == CK_NoOp && MoveArg->isXValue() &&
-         MoveArg->getTypeInfoAsWritten()->getType()->isRValueReferenceType() &&
-         directVariable(MoveArg->getSubExpr()) == Ctor.getParamDecl(0);
+  const auto *Source = Owner && isProvenOwner(*Owner) ? forwardedMoveSource(Init->getInit(), *Owner) : nullptr;
+  return Source && directVariable(Source) == Ctor.getParamDecl(0);
+}
+
+bool provesCarrierAssignment(const CXXMethodDecl &Method) {
+  if (!Method.isCopyAssignmentOperator() || Method.getNumParams() != 1 || Method.isVirtual() ||
+      Method.isConst() || Method.isVolatile() || Method.isVariadic())
+    return false;
+  const auto &Ctx = Method.getASTContext();
+  const auto Object = Method.getThisType()->getPointeeType();
+  const auto *Parameter = Method.getParamDecl(0);
+  if (!Ctx.hasSameType(Parameter->getType(), Object) ||
+      !Ctx.hasSameType(Method.getReturnType(), Ctx.getLValueReferenceType(Object)))
+    return false;
+  const auto *Definition = Method.getParent()->getDefinition();
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Method.getBody());
+  if (!Definition || Definition->isUnion() || Definition->getNumBases() || !Body || Body->size() != 2)
+    return false;
+  auto Items = Body->body_begin();
+  const auto *Assignment = dyn_cast<Expr>(Items[0]);
+  const auto *Call = Assignment ? dyn_cast<CXXOperatorCallExpr>(Assignment->IgnoreImplicit()) : nullptr;
+  const auto *Target = Call ? dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee()) : nullptr;
+  if (!Target || Call->getOperator() != OO_Equal || Call->getNumArgs() != 2)
+    return false;
+  const auto *Destination = dyn_cast<MemberExpr>(Call->getArg(0)->IgnoreParenImpCasts());
+  const auto *Field = Destination ? dyn_cast<FieldDecl>(Destination->getMemberDecl()) : nullptr;
+  const auto It = Definition->field_begin();
+  if (!Field || It == Definition->field_end() || *It != Field || std::next(It) != Definition->field_end() ||
+      !namesStorage(Destination, *Field))
+    return false;
+  const auto *Owner = Field->getType()->getAsCXXRecordDecl();
+  const auto *OwnedPointer = Owner && isProvenOwner(*Owner) ? ownerField(*Owner) : nullptr;
+  if (!OwnedPointer || Target->getParent()->getCanonicalDecl() != Owner->getCanonicalDecl() ||
+      ownerMethod(*Target, OwnedPointer->getType()) != OwnerMethod::Assign ||
+      !namesParameterStorage(forwardedMoveSource(Call->getArg(1), *Owner), *Field, Parameter))
+    return false;
+  const auto *Result = returnedValue(Items[1]);
+  const auto *Self = Result ? dyn_cast<UnaryOperator>(Result->IgnoreParenImpCasts()) : nullptr;
+  return Self && Self->getOpcode() == UO_Deref &&
+         isa<CXXThisExpr>(Self->getSubExpr()->IgnoreParenImpCasts());
 }
 
 bool proveReferenceAdopt(const FunctionDecl &Fn,
@@ -1250,6 +1295,8 @@ bool hasProvenModuleReferenceOperations(const CXXRecordDecl &Record) {
 }
 
 bool isProvenReferenceMember(const CXXMethodDecl &Method) {
+  if (hasMarker(Method, "safe_cxx.cpython.reference_assignment"))
+    return provesCarrierAssignment(Method);
   const CXXRecordDecl &Record = *Method.getParent();
   const FieldDecl *Storage = ownerField(Record);
   if (!Storage)
