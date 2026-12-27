@@ -18,6 +18,14 @@ Namespaces:
         SafeCXXKind: view     # it borrows, like std::string_view; use owner for a container
 ```
 
+A free function goes under `Functions`, with `TrustedInterface: true`:
+
+```yaml
+    Functions:
+      - Name: multiply_integers
+        TrustedInterface: true
+```
+
 Include the library as a system header (`-isystem`) and add `-fapinotes`. Now code that uses it is checked like code
 that uses `std::span` and `std::vector`:
 
