@@ -4,10 +4,13 @@
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DLEAK_ASSIGN %s 2>&1 | FileCheck %s
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DBORROW_ESCAPE %s 2>&1 | FileCheck %s --check-prefix=ESCAPE
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DNO_BORROW_RETAIN %s 2>&1 | FileCheck %s --check-prefix=ADAPTER
+// RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DRELEASE_WITHOUT_TRANSFER %s 2>&1 | FileCheck %s --check-prefix=ADAPTER
+// RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DDISCARD_RELEASE %s 2>&1 | FileCheck %s --check-prefix=TRANSFER
 
 // CHECK: error: an unproven CPython reference owner operation
 // ESCAPE: stack memory associated with local variable
 // ADAPTER: error: an unproven CPython call or slot adapter
+// TRANSFER: error: a CPython reference call without a proven ownership transition
 
 #include <Python.h>
 
@@ -89,6 +92,23 @@ Reference owned_copy(PyObject *object) {
     return Reference((Py_NewRef)(object));
 #endif
 }
+
+struct Transfer {
+    Reference value{};
+
+    [[clang::annotate("safe_cxx.cpython.reference_release")]]
+    PyObject *release() {
+#ifdef RELEASE_WITHOUT_TRANSFER
+        return value.get();
+#else
+        return value.release();
+#endif
+    }
+};
+
+#ifdef DISCARD_RELEASE
+void leak(Transfer &value) { value.release(); }
+#endif
 
 #ifdef BORROW_ESCAPE
 PyObject *escaped_loan() {

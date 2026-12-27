@@ -174,7 +174,7 @@ bool hasMarker(const Decl &D, StringRef Key) {
 
 enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
-  DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow
+  DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -184,6 +184,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::MethodNoArgs;
   if (hasMarker(Function, "safe_cxx.cpython.reference_borrow"))
     return AdapterKind::ReferenceBorrow;
+  if (hasMarker(Function, "safe_cxx.cpython.reference_release"))
+    return AdapterKind::ReferenceRelease;
   if (hasMarker(Function, "safe_cxx.cpython.type_slot"))
     return AdapterKind::TypeSlot;
   if (hasMarker(Function, "safe_cxx.cpython.allocate"))
@@ -666,6 +668,45 @@ bool proveReferenceBorrow(const FunctionDecl &Fn, const CompoundStmt &Body,
   Operations.insert(Attached);
   Operations.insert(Retain);
   Operations.insert(Init);
+  return true;
+}
+
+bool proveReferenceRelease(const FunctionDecl &Fn,
+                           llvm::SmallPtrSetImpl<const Expr *> &Operations,
+                           unsigned Depth = 0) {
+  const auto *Forwarder = dyn_cast<CXXMethodDecl>(&Fn);
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Fn.getBody());
+  if (Depth == 8 || !Forwarder || !Fn.isCXXInstanceMember() || Forwarder->isVirtual() ||
+      Forwarder->isConst() || Forwarder->isVolatile() || Fn.isVariadic() ||
+      Fn.getNumParams() != 0 || !Body ||
+      Body->size() != 1 ||
+      !isCPythonPointer(Fn.getReturnType(), Fn.getASTContext().getSourceManager(), "_object"))
+    return false;
+  const auto *Result = returnedValue(Body->body_front());
+  const auto *Call = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Result));
+  const auto *Target = Call ? Call->getMethodDecl() : nullptr;
+  const auto *Receiver = Call ? Call->getImplicitObjectArgument() : nullptr;
+  const auto *Field = Receiver ? dyn_cast<MemberExpr>(Receiver->IgnoreParenImpCasts()) : nullptr;
+  const auto *Storage = Field ? dyn_cast<FieldDecl>(Field->getMemberDecl()) : nullptr;
+  if (!Storage || !isa<CXXThisExpr>(Field->getBase()->IgnoreParenImpCasts()) ||
+      Storage->getParent() != Forwarder->getParent() || Storage->getType()->isReferenceType() ||
+      !Target || !Target->getIdentifier() || Target->getName() != "release" ||
+      Call->getNumArgs() != 0)
+    return false;
+  const auto *Record = Storage->getType()->getAsCXXRecordDecl();
+  if (!Record || Record->getCanonicalDecl() != Target->getParent()->getCanonicalDecl())
+    return false;
+  if (isProvenOwner(*Record)) {
+    const auto *Owner = ownerField(*Record);
+    if (!Owner || ownerMethod(*Target, Owner->getType()) != OwnerMethod::Release)
+      return false;
+  } else {
+    llvm::SmallPtrSet<const Expr *, 4> Forwarded;
+    if (adapterKind(*Target) != AdapterKind::ReferenceRelease ||
+        !proveReferenceRelease(*Target, Forwarded, Depth + 1))
+      return false;
+  }
+  Operations.insert(Call);
   return true;
 }
 
@@ -2908,6 +2949,8 @@ static bool proveAdapter(const FunctionDecl &Function,
                          llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
   AdapterKind Kind = adapterKind(Function);
+  if (Kind == AdapterKind::ReferenceRelease)
+    return proveReferenceRelease(Function, Operations);
   if (Kind == AdapterKind::None || !Body || Function.isCXXInstanceMember() ||
       Function.isVariadic() || Function.isExternC() ||
       (Kind != AdapterKind::DeallocEntry &&
@@ -3018,7 +3061,8 @@ bool hasIndependentClaimResult(const CallExpr &Call) {
   }
   AdapterKind Kind = adapterKind(*Callee);
   if ((Kind == AdapterKind::CallOne || Kind == AdapterKind::MethodNoArgs ||
-       Kind == AdapterKind::Allocate) && hasProvenCPythonAdapter(*Callee))
+       Kind == AdapterKind::Allocate || Kind == AdapterKind::ReferenceRelease) &&
+      hasProvenCPythonAdapter(*Callee))
     return true;
   const auto *Method = dyn_cast<CXXMethodDecl>(Callee);
   if (!Method || !Method->getIdentifier() || Method->getName() != "release")
