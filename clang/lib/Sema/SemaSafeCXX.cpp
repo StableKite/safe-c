@@ -9966,15 +9966,17 @@ void clang::SafeCXXCheckFileScopeAsm(Sema &S, SourceLocation Loc) {
 }
 
 namespace {
-bool declaresCPythonReferenceAdoption(const FunctionDecl &Function) {
-  const auto *Member = dyn_cast<CXXMethodDecl>(&Function);
-  if (!Member || !Member->isStatic())
-    return false;
-  for (const auto *Attr : Member->specific_attrs<AnnotateAttr>())
-    if (Attr->getAnnotation() == "safe_cxx.cpython.reference_adopt" &&
-        Attr->args_size() == 0)
+bool hasCPythonProofAnnotation(const FunctionDecl &Function, StringRef Name) {
+  for (const auto *Attr : Function.specific_attrs<AnnotateAttr>())
+    if (Attr->getAnnotation() == Name && Attr->args_size() == 0)
       return true;
   return false;
+}
+
+bool declaresCPythonReferenceAdoption(const FunctionDecl &Function) {
+  const auto *Member = dyn_cast<CXXMethodDecl>(&Function);
+  return Member && Member->isStatic() &&
+         hasCPythonProofAnnotation(*Member, "safe_cxx.cpython.reference_adopt");
 }
 
 class CPythonAdoptionDefinitions
@@ -10001,6 +10003,14 @@ public:
     if (auto *Callee = Call->getDirectCallee();
         Callee && declaresCPythonReferenceAdoption(*Callee))
       instantiate(*Callee, Call->getExprLoc());
+    return true;
+  }
+
+  bool VisitCXXMemberCallExpr(CXXMemberCallExpr *Call) {
+    if (auto *Getter = Call->getMethodDecl();
+        Getter && Getter->getIdentifier() && Getter->getName() == "get" &&
+        hasCPythonProofAnnotation(Function, "safe_cxx.cpython.get_attribute"))
+      instantiate(*Getter, Call->getExprLoc());
     return true;
   }
 
