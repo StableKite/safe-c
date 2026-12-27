@@ -185,7 +185,7 @@ bool hasMarker(const Decl &D, StringRef Key) {
 enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
-  ReferenceAdopt
+  ReferenceAdopt, DictionaryReference
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -199,6 +199,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::ReferenceRelease;
   if (hasMarker(Function, "safe_cxx.cpython.reference_adopt"))
     return AdapterKind::ReferenceAdopt;
+  if (hasMarker(Function, "safe_cxx.cpython.dictionary_reference"))
+    return AdapterKind::DictionaryReference;
   if (hasMarker(Function, "safe_cxx.cpython.type_slot"))
     return AdapterKind::TypeSlot;
   if (hasMarker(Function, "safe_cxx.cpython.allocate"))
@@ -686,6 +688,64 @@ bool proveReferenceBorrow(const FunctionDecl &Fn, const CompoundStmt &Body,
   Operations.insert(Attached);
   Operations.insert(Retain);
   Operations.insert(Init);
+  return true;
+}
+
+bool proveDictionaryReference(const FunctionDecl &Fn, const CompoundStmt &Body,
+                              llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto &Ctx = Fn.getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  const auto *Owner = Fn.getReturnType()->getAsCXXRecordDecl();
+  if (!Owner || !isProvenOwner(*Owner) || Body.size() != 4 ||
+      (Fn.getNumParams() != 2 && Fn.getNumParams() != 3))
+    return false;
+  auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Declaration = dyn_cast<DeclStmt>(Items[1]);
+  const auto *Output = Declaration && Declaration->isSingleDecl()
+                           ? dyn_cast<VarDecl>(Declaration->getSingleDecl()) : nullptr;
+  const auto *Call = directCall(Items[2]);
+  const auto *Callee = Call ? Call->getDirectCallee() : nullptr;
+  const auto *Result = returnedClaimConstruction(Items[3]);
+  if (!Attached || !Output || !Output->hasLocalStorage() ||
+      !isCPythonPointer(Output->getType(), SM, "_object") ||
+      !isNullLiteral(Output->getInit()) || !Callee || !Callee->getIdentifier() ||
+      !Callee->isExternC() || Callee->isInvalidDecl() || Callee->isVariadic() ||
+      !Ctx.hasSameType(Callee->getReturnType(), Ctx.IntTy) ||
+      !inCPythonHeaders(SM, Callee->getCanonicalDecl()->getLocation(), "dictobject.h") ||
+      !Result || Result->getNumArgs() != 1 || directVariable(Result->getArg(0)) != Output ||
+      !Ctx.hasSameType(Result->getType(), Fn.getReturnType()) ||
+      ownerMethod(*Result->getConstructor(), Output->getType()) != OwnerMethod::Adopt)
+    return false;
+
+  unsigned Count = Fn.getNumParams();
+  if (Callee->getName() != (Count == 2 ? "PyDict_GetItemRef" : "PyDict_SetDefaultRef") ||
+      Callee->getNumParams() != Count + 1 || Call->getNumArgs() != Count + 1)
+    return false;
+  for (const FunctionDecl *Decl : Callee->redecls())
+    if (!inCPythonHeaders(SM, Decl->getLocation()))
+      return false;
+  for (unsigned I = 0; I < Count; ++I) {
+    const auto *Parameter = Fn.getParamDecl(I);
+    QualType Input = Callee->getParamDecl(I)->getType();
+    if (!isCPythonPointer(Input, SM, "_object") ||
+        !Ctx.hasSameType(Parameter->getType(), Input) ||
+        directVariable(Call->getArg(I)) != Parameter)
+      return false;
+  }
+  const auto *Address = dyn_cast<UnaryOperator>(Call->getArg(Count)->IgnoreParenImpCasts());
+  if (!Address || Address->getOpcode() != UO_AddrOf ||
+      directVariable(Address->getSubExpr()) != Output ||
+      !Ctx.hasSameType(Callee->getParamDecl(Count)->getType(),
+                       Ctx.getPointerType(Output->getType())))
+    return false;
+
+  // Both APIs write either a new reference or null. Returning the local
+  // result through the owner constructor consumes exactly that reference.
+  Operations.insert(Attached);
+  Operations.insert(Address);
+  Operations.insert(Call);
+  Operations.insert(Result);
   return true;
 }
 
@@ -3124,6 +3184,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveErrorIndicator(Function, *Body, Operations);
   if (Kind == AdapterKind::ModuleMember)
     return proveModuleMember(Function, *Body, Operations);
+  if (Kind == AdapterKind::DictionaryReference)
+    return proveDictionaryReference(Function, *Body, Operations);
   if (Kind == AdapterKind::ReferenceBorrow)
     return proveReferenceBorrow(Function, *Body, Operations);
   if (Body->size() != 1)
@@ -3147,6 +3209,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::ModuleState:
   case AdapterKind::ErrorIndicator:
   case AdapterKind::ModuleMember:
+  case AdapterKind::DictionaryReference:
   case AdapterKind::ReferenceBorrow:
     // These helpers do not transfer the caller's claim. The ordinary call and
     // lifetime checks still apply to the validated interface.
