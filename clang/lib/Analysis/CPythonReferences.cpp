@@ -903,6 +903,10 @@ bool isModuleReferenceStorage(const FieldDecl &Field) {
   return Parent && moduleReferenceField(*Parent) == &Field;
 }
 
+bool hasProvenScopedReferenceOperations(const CXXRecordDecl &Record) {
+  return isProvenOwner(Record);
+}
+
 const FieldDecl *referenceStorage(const CXXRecordDecl &Record) {
   // The field's definition is visited before delayed initializers are parsed.
   // Method and call proofs still require the actual null initializer.

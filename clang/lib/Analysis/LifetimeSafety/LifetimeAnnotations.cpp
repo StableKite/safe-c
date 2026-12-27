@@ -3065,9 +3065,10 @@ containsSafeCXXBorrow(QualType T, unsigned Depth,
           containsSafeCXXBorrow(B.getType(), Depth + 1, Seen))
         return true;
   }
-  // A proved module-reference slot holds its own counted claim. Access to
-  // the slot still needs the module-state lifetime and ownership proof.
-  if (safe_cxx::cpython::hasProvenModuleReferenceOperations(*RD))
+  // A proved CPython owner stores its own counted claim. A loan obtained
+  // from that claim still needs the ordinary lifetime and ownership checks.
+  if (safe_cxx::cpython::hasProvenScopedReferenceOperations(*RD) ||
+      safe_cxx::cpython::hasProvenModuleReferenceOperations(*RD))
     return false;
   // A plain library class (TrustedInterface) holds no borrows through
   // its fields: they are the library's business, as for an owner.

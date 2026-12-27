@@ -35,6 +35,7 @@ namespace clang::safe_cxx::cpython {
 const FieldDecl *referenceStorage(const CXXRecordDecl &Record);
 bool declaresReferenceOwner(const CXXRecordDecl &Record);
 bool isModuleReferenceStorage(const FieldDecl &Field);
+bool hasProvenScopedReferenceOperations(const CXXRecordDecl &Record);
 bool hasProvenModuleReferenceOperations(const CXXRecordDecl &Record);
 bool isProvenReferenceMember(const CXXMethodDecl &Method);
 bool declaresOwnedReturn(const FunctionDecl &Function);
