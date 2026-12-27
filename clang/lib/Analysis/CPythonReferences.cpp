@@ -1543,10 +1543,193 @@ std::optional<unsigned> tableInteger(const Expr *E, const ASTContext &Ctx) {
 }
 
 bool sdkDefinitionConstant(const Expr *E, const SourceManager &SM) {
+  if (const auto *Transport = dyn_cast<CStyleCastExpr>(E->IgnoreParenImpCasts());
+      Transport && Transport->getCastKind() == CK_NoOp &&
+      inCPythonHeaders(SM, Transport->getBeginLoc(), "slots.h"))
+    E = Transport->getSubExpr();
   const auto *Cast = dyn_cast<CStyleCastExpr>(E->IgnoreParenImpCasts());
   return Cast && inCPythonHeaders(SM, Cast->getBeginLoc(), "moduleobject.h") &&
          (isInteger(Cast->getSubExpr(), 0) || isInteger(Cast->getSubExpr(), 1) ||
           isInteger(Cast->getSubExpr(), 2));
+}
+
+bool matchesTypeSpec(const VarDecl &Var) {
+  return sdkRecordName(Var.getType(), Var.getASTContext().getSourceManager()) == "PyType_Spec";
+}
+
+bool tableDeclaration(const VarDecl &Var) {
+  return hasMarker(Var, "safe_cxx.cpython.static_table") ||
+         (Var.hasGlobalStorage() && matchesTypeSpec(Var));
+}
+
+std::optional<unsigned> typeSpecAPIPosition(const CallExpr &Call) {
+  const auto *FD = Call.getDirectCallee();
+  if (!FD || !fromCPython(Call, FD->getASTContext(), "object.h"))
+    return std::nullopt;
+  const StringRef Name = FD->getName();
+  if (Name == "PyType_FromSpec" || Name == "PyType_FromSpecWithBases") return 0;
+  if (Name == "PyType_FromModuleAndSpec") return 1;
+  if (Name == "PyType_FromMetaclass") return 2;
+  return std::nullopt;
+}
+
+const DeclRefExpr *typeSpecValueReference(const Expr *E) {
+  E = E->IgnoreParenImpCasts();
+  if (const auto *Copy = dyn_cast<CXXConstructExpr>(E)) {
+    if (Copy->getNumArgs() != 1 || !Copy->getConstructor()->isCopyConstructor() ||
+        !Copy->getConstructor()->isImplicit())
+      return nullptr;
+    E = Copy->getArg(0)->IgnoreParenImpCasts();
+  }
+  return dyn_cast<DeclRefExpr>(E);
+}
+
+class TypeSpecConsumerCheck : public RecursiveASTVisitor<TypeSpecConsumerCheck> {
+  const ParmVarDecl &Param;
+  llvm::SmallPtrSetImpl<const ParmVarDecl *> &Active;
+  llvm::SmallPtrSet<const DeclRefExpr *, 4> Allowed;
+  llvm::SmallVector<const DeclRefExpr *, 4> Uses;
+  unsigned LambdaDepth = 0;
+  bool ConstructsType = false;
+
+public:
+  TypeSpecConsumerCheck(const ParmVarDecl &Param,
+                       llvm::SmallPtrSetImpl<const ParmVarDecl *> &Active)
+      : Param(Param), Active(Active) {}
+
+  bool TraverseLambdaExpr(LambdaExpr *E) {
+    ++LambdaDepth;
+    const bool Result = RecursiveASTVisitor::TraverseLambdaExpr(E);
+    --LambdaDepth;
+    return Result;
+  }
+
+  bool VisitDeclRefExpr(DeclRefExpr *E) {
+    if (E->getDecl() == &Param)
+      Uses.push_back(E);
+    return true;
+  }
+
+  bool VisitBinaryOperator(BinaryOperator *E) {
+    if (LambdaDepth || E->getOpcode() != BO_Assign)
+      return true;
+    const auto *Member = dyn_cast<MemberExpr>(E->getLHS()->IgnoreParenImpCasts());
+    const auto *Ref = Member ? typeSpecValueReference(Member->getBase()) : nullptr;
+    if (Ref && Ref->getDecl() == &Param && Member->getMemberDecl()->getName() == "name")
+      Allowed.insert(Ref);
+    return true;
+  }
+
+  bool VisitCallExpr(CallExpr *E) {
+    if (LambdaDepth)
+      return true;
+    if (const auto Position = typeSpecAPIPosition(*E)) {
+      if (*Position >= E->getNumArgs()) return true;
+      const auto *Address = addressExpression(E->getArg(*Position));
+      const auto *Ref = Address ? sdkSlotReference(Address) : nullptr;
+      if (Ref && Ref->getDecl() == &Param) {
+        Allowed.insert(Ref);
+        ConstructsType = true;
+      }
+      return true;
+    }
+    const auto *Callee = E->getDirectCallee();
+    if (!Callee)
+      return true;
+    for (unsigned I = 0; I < E->getNumArgs() && I < Callee->getNumParams(); ++I) {
+      const auto *Ref = typeSpecValueReference(E->getArg(I));
+      if (Ref && Ref->getDecl() == &Param && verifies(*Callee, I, Active)) {
+        Allowed.insert(Ref);
+        ConstructsType = true;
+      }
+    }
+    return true;
+  }
+
+  static bool verifies(const FunctionDecl &Fn, unsigned Position,
+                       llvm::SmallPtrSetImpl<const ParmVarDecl *> &Active) {
+    const auto *Def = Fn.getDefinition();
+    if (!Def || Position >= Def->getNumParams() || Active.size() == 8)
+      return false;
+    const ParmVarDecl *Parameter = Def->getParamDecl(Position);
+    if (!matchesTypeSpec(*Parameter) || !Active.insert(Parameter).second)
+      return false;
+    TypeSpecConsumerCheck Scan(*Parameter, Active);
+    Scan.TraverseStmt(Def->getBody());
+    Active.erase(Parameter);
+    return Scan.ConstructsType && llvm::all_of(Scan.Uses, [&](const DeclRefExpr *Use) {
+      return Scan.Allowed.contains(Use);
+    });
+  }
+};
+
+struct WeakListLayout {
+  int64_t Size;
+  bool Relative;
+};
+
+std::optional<WeakListLayout> weakListLayout(const InitListExpr &Entry, ASTContext &Ctx) {
+  const auto &SM = Ctx.getSourceManager();
+  if (Entry.getNumInits() != 5 || !literalTableString(Entry.getInit(0)) ||
+      !isNullLiteral(Entry.getInit(4)))
+    return std::nullopt;
+  const Expr *Name = Entry.getInit(0)->IgnoreParenImpCasts();
+  if (const auto *Cast = dyn_cast<CXXConstCastExpr>(Name))
+    Name = Cast->getSubExpr()->IgnoreParenImpCasts();
+  const auto *String = dyn_cast<StringLiteral>(Name);
+  const auto Kind = tableInteger(Entry.getInit(1), Ctx);
+  const auto Flags = tableInteger(Entry.getInit(3), Ctx);
+  const auto *Offset = dyn_cast<OffsetOfExpr>(Entry.getInit(2)->IgnoreParenImpCasts());
+  if (!String || String->getString() != "__weaklistoffset__" || Kind != 19 ||
+      !Flags || (*Flags != 1 && *Flags != 9) ||
+      !Offset || Offset->getNumComponents() != 1 ||
+      Offset->getComponent(0).getKind() != OffsetOfNode::Field)
+    return std::nullopt;
+  const FieldDecl *Field = Offset->getComponent(0).getField();
+  const QualType Layout = Offset->getTypeSourceInfo()->getType();
+  if (!Field || Field->isBitField() || !isCPythonPointer(Field->getType(), SM, "_object") ||
+      Layout->getAsRecordDecl() != Field->getParent() || !Field->getParent()->isCompleteDefinition())
+    return std::nullopt;
+  Expr::EvalResult OffsetValue;
+  const auto Size = Ctx.getTypeSizeInChars(Layout);
+  const auto PointerSize = Ctx.getTypeSizeInChars(Field->getType());
+  const auto PointerAlign = Ctx.getTypeAlignInChars(Field->getType());
+  if (!Offset->EvaluateAsInt(OffsetValue, Ctx))
+    return std::nullopt;
+  const auto Byte = OffsetValue.Val.getInt().getLimitedValue();
+  if (Byte > static_cast<uint64_t>((Size - PointerSize).getQuantity()) ||
+      Byte % PointerAlign.getQuantity())
+    return std::nullopt;
+  return WeakListLayout{Size.getQuantity(), *Flags == 9};
+}
+
+bool membersFitTypeSpec(const Expr &BasicSize, const Expr &Slots, ASTContext &Ctx) {
+  const auto *Ref = sdkSlotReference(&Slots);
+  const auto *Table = Ref ? dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
+  const auto *Initializer = Table ? initializedList(*Table) : nullptr;
+  if (!Initializer)
+    return false;
+  const auto &SM = Ctx.getSourceManager();
+  for (const Expr *Item : Initializer->inits()) {
+    const auto *Entry = dyn_cast<InitListExpr>(Item->IgnoreParenImpCasts());
+    if (!Entry || Entry->getNumInits() != 2 || !exactSlotID(Entry->getInit(0), 72, SM))
+      continue;
+    const auto *MemberRef = sdkSlotReference(Entry->getInit(1));
+    const auto *MemberTable = MemberRef ? dyn_cast<VarDecl>(MemberRef->getDecl()) : nullptr;
+    const auto *Members = MemberTable ? initializedList(*MemberTable) : nullptr;
+    // The only member metadata admitted here is the storage descriptor for
+    // CPython's weak reference list. Match it to the containing allocation.
+    if (!Members || Members->getNumInits() != 2)
+      return false;
+    const auto *First = dyn_cast<InitListExpr>(Members->getInit(0)->IgnoreParenImpCasts());
+    const auto Layout = First ? weakListLayout(*First, Ctx) : std::nullopt;
+    Expr::EvalResult Value;
+    if (!Layout || !BasicSize.EvaluateAsInt(Value, Ctx) ||
+        Value.Val.getInt().getSignificantBits() > 32 ||
+        Value.Val.getInt().getSExtValue() != (Layout->Relative ? -Layout->Size : Layout->Size))
+      return false;
+  }
+  return true;
 }
 
 class CPythonTableInitializer {
@@ -1580,8 +1763,11 @@ class CPythonTableInitializer {
     const auto *Operand = sdkOpaqueOperand(E);
     const auto *Address = Operand ? addressExpression(Operand) : nullptr;
     const auto *Var = Address ? directVariable(Address->getSubExpr()) : nullptr;
-    return Var && Var->isConstexpr() && Var->hasGlobalStorage() &&
-           Var->getTLSKind() == VarDecl::TLS_None &&
+    // A type token is an identity only. CPython does not dereference it.
+    // The normal mutable-global check still applies to reads or writes of
+    // the C++ variable supplying that address.
+    return Var && Var->hasGlobalStorage() && Var->getTLSKind() == VarDecl::TLS_None &&
+           !Var->getType().isVolatileQualified() &&
            Ctx.hasSameUnqualifiedType(Var->getType(), Ctx.CharTy);
   }
 
@@ -1634,10 +1820,12 @@ class CPythonTableInitializer {
 
   bool legacyTypeSlot(unsigned ID, const Expr *E) {
     switch (ID) {
-    case 1: return tableCallback(E, Ctx, "getbufferproc");
-    case 2: return tableCallback(E, Ctx, "releasebufferproc");
+    case 1:
+    case 88: return tableCallback(E, Ctx, "getbufferproc");
+    case 2:
+    case 89: return tableCallback(E, Ctx, "releasebufferproc");
     case 47: return tableCallback(E, Ctx, "allocfunc");
-    case 50: return tableCallback(E, Ctx, "inquiry");
+    case 51: return tableCallback(E, Ctx, "inquiry");
     case 52: return tableCallback(E, Ctx, "destructor");
     case 54: return tableCallback(E, Ctx, "descrgetfunc");
     case 55: return tableCallback(E, Ctx, "descrsetfunc");
@@ -1648,6 +1836,7 @@ class CPythonTableInitializer {
     case 65: return tableCallback(E, Ctx, "newfunc");
     case 69: return tableCallback(E, Ctx, "setattrofunc");
     case 71: return tableCallback(E, Ctx, "traverseproc");
+    case 72: return table(E, "PyMemberDef");
     case 73: return table(E, "PyGetSetDef");
     case 74: return tableCallback(E, Ctx, "freefunc");
     case 83: return staticIdentity(E);
@@ -1691,6 +1880,7 @@ class CPythonTableInitializer {
   bool row(const InitListExpr &E, StringRef Kind, unsigned ID) {
     if (Kind == "PyMethodDef") return method(E);
     if (Kind == "PyGetSetDef") return getset(E);
+    if (Kind == "PyMemberDef") return weakListLayout(E, Ctx).has_value();
     if (!inCPythonHeaders(SM, E.getInit(0)->getExprLoc()))
       return false;
     if (Kind == "PySlot") return stableModuleSlot(ID, E);
@@ -1721,6 +1911,11 @@ public:
       Type = Array->getElementType();
     const StringRef Kind = sdkRecordName(Type, SM);
     if (Kind == "PyModuleDef") return !Array && moduleDef(Init);
+    if (Kind == "PyType_Spec")
+      return !Array && Init.getNumInits() == 5 && literalTableString(Init.getInit(0)) &&
+             constant(Init.getInit(1)) && constant(Init.getInit(2)) && constant(Init.getInit(3)) &&
+             table(Init.getInit(4), "PyType_Slot") &&
+             membersFitTypeSpec(*Init.getInit(1), *Init.getInit(4), Ctx);
     if (Kind == "PyABIInfo")
       return !Array && inCPythonHeaders(SM, Init.getBeginLoc(), "modsupport.h") &&
              constant(&Init);
@@ -1747,7 +1942,7 @@ public:
 
 bool proveCPythonStaticTable(const VarDecl &Var, llvm::SmallPtrSetImpl<const DeclRefExpr *> &References) {
   const auto *Init = initializedList(Var);
-  if (!hasMarker(Var, "safe_cxx.cpython.static_table") || !Var.hasGlobalStorage() ||
+  if (!tableDeclaration(Var) || !Var.hasGlobalStorage() ||
       Var.getTLSKind() != VarDecl::TLS_None || !Init || Var.getType().isVolatileQualified())
     return false;
   llvm::SmallPtrSet<const DeclRefExpr *, 8> Local;
@@ -1838,7 +2033,7 @@ public:
   }
 
   bool VisitVarDecl(VarDecl *Var) {
-    if (hasMarker(*Var, "safe_cxx.cpython.static_table"))
+    if (tableDeclaration(*Var))
       Tables.push_back(Var);
     if (!Var->isLocalVarDecl() || Var->hasGlobalStorage() ||
         sdkRecordName(Var->getType(), SM) != "PyType_Spec")
@@ -1848,12 +2043,15 @@ public:
       return true;
     const auto *Ref = sdkSlotReference(Init->getInit(4));
     const auto *Slot = Ref ? dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
-    if (Slot && hasMarker(*Slot, "safe_cxx.cpython.static_table"))
+    if (Slot && hasMarker(*Slot, "safe_cxx.cpython.static_table") &&
+        membersFitTypeSpec(*Init->getInit(1), *Init->getInit(4), Var->getASTContext()))
       SpecSlots.try_emplace(Var->getCanonicalDecl(), Ref);
     return true;
   }
 
   bool VisitInitListExpr(InitListExpr *E) {
+    if (InitListExpr *Semantic = E->getSemanticForm())
+      E = Semantic;
     const StringRef Kind = sdkRecordName(E->getType(), SM);
     const Expr *Traverse = nullptr;
     if (Kind == "PyType_Slot" && E->getNumInits() == 2 &&
@@ -1893,7 +2091,7 @@ public:
     if (FD && gcParameters(*FD))
       GCReferences.push_back(E);
     if (const auto *Var = dyn_cast<VarDecl>(E->getDecl())) {
-      if (hasMarker(*Var, "safe_cxx.cpython.static_table"))
+      if (tableDeclaration(*Var))
         TableReferences.push_back(E);
       if (Var->isLocalVarDecl() && sdkRecordName(Var->getType(), SM) == "PyType_Spec")
         LocalUses.push_back(E);
@@ -1918,6 +2116,16 @@ public:
       return true;
     if (gcParameters(*FD))
       GCCalls.push_back(E);
+    for (unsigned I = 0; I < E->getNumArgs() && I < FD->getNumParams(); ++I) {
+      if (!matchesTypeSpec(*FD->getParamDecl(I))) continue;
+      const auto *Ref = typeSpecValueReference(E->getArg(I));
+      const auto *Spec = Ref ? dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
+      llvm::SmallPtrSet<const ParmVarDecl *, 8> Active;
+      if (Spec && matchesTypeSpec(*Spec) && TypeSpecConsumerCheck::verifies(*FD, I, Active)) {
+        TableConsumers.insert(Ref);
+        SpecConstructorUses.insert(Ref);
+      }
+    }
     if (!fromCPython(*E, FD->getASTContext(), ""))
       return true;
     const StringRef Name = FD->getName();
@@ -1930,18 +2138,13 @@ public:
     if (Name == "PyDescr_NewMethod" || Name == "PyDescr_NewClassMethod")
       acceptSDKTableArgument(E->getArg(1), "PyMethodDef");
 
-    unsigned Position;
-    if (Name == "PyType_FromSpec" || Name == "PyType_FromSpecWithBases")
-      Position = 0;
-    else if (Name == "PyType_FromModuleAndSpec")
-      Position = 1;
-    else if (Name == "PyType_FromMetaclass")
-      Position = 2;
-    else
-      return true;
-    const auto *Address = addressExpression(E->getArg(Position));
-    if (const auto *Ref = Address ? sdkSlotReference(Address) : nullptr)
-      SpecConstructorUses.insert(Ref);
+    if (const auto Position = typeSpecAPIPosition(*E)) {
+      const auto *Address = addressExpression(E->getArg(*Position));
+      if (const auto *Ref = Address ? sdkSlotReference(Address) : nullptr) {
+        SpecConstructorUses.insert(Ref);
+        TableConsumers.insert(Ref);
+      }
+    }
     return true;
   }
 
@@ -2152,7 +2355,7 @@ void collectClosedReferenceOperations(
 }
 
 bool declaresCPythonStaticRegistration(const VarDecl &Var) {
-  return hasMarker(Var, "safe_cxx.cpython.static_table");
+  return tableDeclaration(Var);
 }
 
 bool hasProvenCPythonStaticInitializer(const VarDecl &Var) {
