@@ -93,7 +93,7 @@ int f() {
 
 // Safe C++ fix notes.
 // nonotes-note@5 {{keep the reference, view or iterator in a variable of its own}}
-// nonotes-note@5 {{use a standard container, algorithm or other listed alternative}}
-// nonotes-note@6 {{use a standard container, algorithm or other listed alternative}}
-// nonotes-note@7 {{use a standard container, algorithm or other listed alternative}}
+// nonotes-note@5 {{describe 'lib::vec' in an API notes file next to the library's headers, and compile with -fapinotes}}
+// nonotes-note@6 {{describe 'lib::vec' in an API notes file next to the library's headers, and compile with -fapinotes}}
+// nonotes-note@7 {{describe 'lib::vec' in an API notes file next to the library's headers, and compile with -fapinotes}}
 // nonotes-note@5 {{use your own class with [[clang::lifetime_params(a)]]}}

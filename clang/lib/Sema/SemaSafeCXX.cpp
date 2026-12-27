@@ -5818,6 +5818,26 @@ public:
           "it cannot be used safely; use another member");
   }
 
+  /// The fix for D, a class or function of a library other than the standard
+  /// one: API notes, which cannot list a std name. Empty for std, and for a
+  /// global function, which may be the C library's.
+  static std::string libraryNotesFix(const NamedDecl *D) {
+    if (const auto *MD = dyn_cast<CXXMethodDecl>(D))
+      D = MD->getParent();
+    const NamespaceDecl *Outer = nullptr;
+    for (const DeclContext *DC = D->getDeclContext(); DC; DC = DC->getParent())
+      if (const auto *NS = dyn_cast<NamespaceDecl>(DC))
+        Outer = NS;
+    // (__gnu_cxx is the standard library's too.)
+    if (isInStd(D) || (Outer ? !Outer->getIdentifier() ||
+                                   isReservedName(Outer->getName())
+                             : !isa<CXXRecordDecl>(D)))
+      return "";
+    return "describe '" + D->getQualifiedNameAsString() +
+           "' in an API notes file next to the library's headers, and compile "
+           "with -fapinotes";
+  }
+
   bool isAllowedLibraryCall(const FunctionDecl *FD) {
     if (!isVouchedLibraryDecl(FD) && !usingOwnerOfCall())
       return false;
@@ -6572,7 +6592,8 @@ public:
           MD && MD->getOverloadedOperator() == OO_Call &&
           !calledName(MD).empty())
         Name = calledName(MD).str();
-      refuse(S, Loc, Rule::NotOnLibraryList, {"'" + Name + "'", ""});
+      refuse(S, Loc, Rule::NotOnLibraryList,
+             {"'" + Name + "'", libraryNotesFix(Named)});
       return;
     }
     if (isInStd(FD) && FD->getIdentifier() && FD->getName() == "bit_cast" &&
