@@ -3,9 +3,11 @@
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DALIAS_MOVE %s 2>&1 | FileCheck %s
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DLEAK_ASSIGN %s 2>&1 | FileCheck %s
 // RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DBORROW_ESCAPE %s 2>&1 | FileCheck %s --check-prefix=ESCAPE
+// RUN: not %clang_cc1 -std=c++20 -fsafe-cxx -fsyntax-only -isystem %S/Inputs/safe-cxx-cpython -DNO_BORROW_RETAIN %s 2>&1 | FileCheck %s --check-prefix=ADAPTER
 
 // CHECK: error: an unproven CPython reference owner operation
 // ESCAPE: stack memory associated with local variable
+// ADAPTER: error: an unproven CPython call or slot adapter
 
 #include <Python.h>
 
@@ -74,6 +76,19 @@ struct Consumer {
     void set(const Reference &next) { owner = next; }
     PyObject *peek() const [[clang::lifetimebound]] { return owner.get(); }
 };
+
+struct UnexpectedNull {};
+
+[[clang::annotate("safe_cxx.cpython.reference_borrow")]]
+Reference owned_copy(PyObject *object) {
+    if (object == nullptr) throw UnexpectedNull();
+    (void) PyThreadState_Get();
+#ifdef NO_BORROW_RETAIN
+    return Reference(object);
+#else
+    return Reference((Py_NewRef)(object));
+#endif
+}
 
 #ifdef BORROW_ESCAPE
 PyObject *escaped_loan() {

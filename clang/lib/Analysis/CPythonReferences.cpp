@@ -174,7 +174,7 @@ bool hasMarker(const Decl &D, StringRef Key) {
 
 enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
-  DeallocEntry, ErrorIndicator, ModuleMember
+  DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -182,6 +182,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::CallOne;
   if (hasMarker(Function, "safe_cxx.cpython.method_no_args"))
     return AdapterKind::MethodNoArgs;
+  if (hasMarker(Function, "safe_cxx.cpython.reference_borrow"))
+    return AdapterKind::ReferenceBorrow;
   if (hasMarker(Function, "safe_cxx.cpython.type_slot"))
     return AdapterKind::TypeSlot;
   if (hasMarker(Function, "safe_cxx.cpython.allocate"))
@@ -486,11 +488,12 @@ bool proveOwnerMethod(const CXXMethodDecl &Method, const FieldDecl &Storage,
       return false;
     const auto *Source = Method.getParamDecl(0);
     const auto *Guard = dyn_cast<IfStmt>(Items[0]);
-    const auto *Compare = Guard ? dyn_cast<BinaryOperator>(Guard->getCond()) : nullptr;
+    const auto *Compare = Guard ? dyn_cast_or_null<BinaryOperator>(Guard->getCond()) : nullptr;
     const auto *Return = Guard ? dyn_cast<ReturnStmt>(Guard->getThen()) : nullptr;
     const auto *Attached = attachmentCheck(Items[1], Method.getASTContext());
     const auto *Retain = directCall(assignedStorage(Items[2], Storage));
     if (!Guard || Guard->getInit() || Guard->getConditionVariable() || Guard->getElse() ||
+        Guard->isConstexpr() || Guard->isConsteval() ||
         !Compare || Compare->getOpcode() != BO_EQ || !isNullLiteral(Compare->getRHS()) ||
         !namesParameterStorage(Compare->getLHS(), Storage, Source) || !Return ||
         Return->getRetValue() || !Attached || !Retain ||
@@ -623,6 +626,46 @@ bool isProvenOwner(const CXXRecordDecl &Record) {
     if (!proveOwnerMethod(*Method, *Storage, Operations))
       return false;
   }
+  return true;
+}
+
+bool proveReferenceBorrow(const FunctionDecl &Fn, const CompoundStmt &Body,
+                          llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto &Ctx = Fn.getASTContext();
+  const auto *Owner = Fn.getReturnType()->getAsCXXRecordDecl();
+  if (!Owner || !isProvenOwner(*Owner) || Body.size() != 3 || Fn.getNumParams() != 1)
+    return false;
+  const auto *Source = Fn.getParamDecl(0);
+  if (!isCPythonPointer(Source->getType(), Ctx.getSourceManager(), "_object"))
+    return false;
+
+  auto Items = Body.body_begin();
+  const auto *Guard = dyn_cast<IfStmt>(Items[0]);
+  const auto *Compare = Guard ? dyn_cast_or_null<BinaryOperator>(Guard->getCond()) : nullptr;
+  const auto *FailureExpr = Guard ? dyn_cast<Expr>(Guard->getThen()) : nullptr;
+  const auto *Failure = FailureExpr ? dyn_cast<CXXThrowExpr>(FailureExpr->IgnoreImplicit()) : nullptr;
+  const auto *Attached = attachmentCheck(Items[1], Ctx);
+  if (!Guard || Guard->getInit() || Guard->getConditionVariable() || Guard->getElse() ||
+      Guard->isConstexpr() || Guard->isConsteval() || !Compare || Compare->getOpcode() != BO_EQ ||
+      !isNullLiteral(Compare->getRHS()) || directVariable(Compare->getLHS()) != Source ||
+      !Failure || !Failure->getSubExpr() || !Attached)
+    return false;
+
+  const auto *Result = returnedValue(Items[2]);
+  const auto *Cast = Result ? dyn_cast<CXXFunctionalCastExpr>(Result->IgnoreImplicit()) : nullptr;
+  const auto *Init = Cast ? dyn_cast<CXXConstructExpr>(Cast->getSubExpr()->IgnoreImplicit()) : nullptr;
+  if (!Init || Init->getNumArgs() != 1 ||
+      !Ctx.hasSameType(Init->getType(), Fn.getReturnType()) ||
+      ownerMethod(*Init->getConstructor(), Source->getType()) != OwnerMethod::Adopt)
+    return false;
+  const auto *Retain = directCall(Init->getArg(0));
+  if (!Retain || operation(Retain, Ctx) != Operation::Retain ||
+      directVariable(Retain->getArg(0)) != Source)
+    return false;
+
+  Operations.insert(Attached);
+  Operations.insert(Retain);
+  Operations.insert(Init);
   return true;
 }
 
@@ -2882,6 +2925,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveErrorIndicator(Function, *Body, Operations);
   if (Kind == AdapterKind::ModuleMember)
     return proveModuleMember(Function, *Body, Operations);
+  if (Kind == AdapterKind::ReferenceBorrow)
+    return proveReferenceBorrow(Function, *Body, Operations);
   if (Body->size() != 1)
     return false;
   const Expr *Result = returnedValue(*Body->body_begin());
@@ -2903,6 +2948,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::ModuleState:
   case AdapterKind::ErrorIndicator:
   case AdapterKind::ModuleMember:
+  case AdapterKind::ReferenceBorrow:
     // These helpers do not transfer the caller's claim. The ordinary call and
     // lifetime checks still apply to the validated interface.
     return !hasProvenCPythonAdapter(Function);
