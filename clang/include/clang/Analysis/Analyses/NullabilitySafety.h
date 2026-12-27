@@ -175,7 +175,15 @@ const Decl *getNullabilitySafetyDefinition(const Decl *D);
 void runNullabilitySafetyOnTU(TranslationUnitDecl *TU,
                               NullabilitySafetyHandler &Handler,
                               const NullabilitySafetyOptions &Options,
-                              llvm::function_ref<bool(const Decl *)> Filter);
+                              llvm::function_ref<bool(const Decl *)> Filter,
+                              bool SkipSystemHeaders = false);
+
+/// Whether \p TU starts from a precompiled header (or module) that declares
+/// nothing outside system headers. A check that ignores library code can then
+/// walk only this file's own declarations; walking all of them would read the
+/// whole library back from disk. Building a precompiled header runs none of the
+/// end-of-file checks, so one with user code in it must still be walked.
+bool isPrecompiledPartLibraryOnly(const TranslationUnitDecl *TU);
 
 } // namespace clang
 
