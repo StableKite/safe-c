@@ -11,6 +11,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sdk", type=Path)
     parser.add_argument("--free-threaded", action="store_true")
+    parser.add_argument("--publication", action="store_true")
     args = parser.parse_args()
     is_free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     expected_version = (3, 15) if args.free_threaded else (3, 12)
@@ -35,7 +36,7 @@ def main():
         native_options = ["-stdlib=libc++"]
     subprocess.run([compiler, "--version"], check=True)
     flags = [compiler, *native_options, "-isystem", include, "-std=c++20", "-fsafe-cxx",
-             "-fsafe-c-bounds=proven", "-Werror", "-fsyntax-only", fixture]
+             "-fsafe-c-bounds=proven", "-Werror", "-fsyntax-only"]
     limited = "-DPy_TARGET_ABI3T=0x030F0000" if is_free_threaded else "-DPy_LIMITED_API=0x030C0000"
     cases = (
         (None, None),
@@ -43,20 +44,31 @@ def main():
         ("TEST_WRONG_LENGTH", "an unproven CPython call or slot adapter"),
         ("TEST_ESCAPE", "SCX0215"),
     )
-    for mode, defines in (("full", []), ("limited", [limited])):
-        for define, diagnostic in cases:
-            command = [*flags, *defines]
-            if define:
-                command.append(f"-D{define}")
-            result = subprocess.run(command, capture_output=True, text=True, timeout=90)
-            output = result.stdout + result.stderr
-            if diagnostic:
-                passed = result.returncode == 1 and diagnostic in output
-            else:
-                passed = result.returncode == 0
-            if not passed:
-                raise SystemExit(f"{mode} {define or 'positive'}: exit {result.returncode}\n{output}")
-            print(f"{mode} {define or 'positive'} PASS")
+    matrix = [(fixture, cases)]
+    if args.publication:
+        rejected = "an unproven CPython call or slot adapter"
+        matrix.append((fixture.with_name("cpython-publication-probe.cpp"), (
+            (None, None),
+            ("TEST_FILENAME_INSTEAD", rejected),
+            ("TEST_SHIFTED_ALIAS", rejected),
+            ("TEST_WRONG_UTF8_MODE", rejected),
+        )))
+    for source, probes in matrix:
+        for mode, defines in (("full", []), ("limited", [limited])):
+            for define, diagnostic in probes:
+                command = [*flags, *defines, source]
+                if define:
+                    command.append(f"-D{define}")
+                result = subprocess.run(command, capture_output=True, text=True, timeout=90)
+                output = result.stdout + result.stderr
+                if diagnostic:
+                    passed = result.returncode == 1 and diagnostic in output
+                else:
+                    passed = result.returncode == 0
+                case = f"{source.stem} {mode} {define or 'positive'}"
+                if not passed:
+                    raise SystemExit(f"{case}: exit {result.returncode}\n{output}")
+                print(f"{case} PASS")
 
 
 if __name__ == "__main__":
