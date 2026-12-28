@@ -6,7 +6,6 @@ Ideas that wait until a real program needs them ([rules.md](rules.md)).
 
 | Idea | Why it waits |
 |---|---|
-| `?:` choosing between two pointers | write `if`; seen once, in the editor |
 | Owners inside unions, and in `map.h` | `vec.h` holds owners now (`VEC_OWNED`); nothing has needed the rest |
 | Lifetimes, as in Rust | none of the programs needed them, and they would stop it reading as C |
 | Threads | sending an owner back from a thread (join returns an `int`); condition variables |

@@ -52,7 +52,7 @@ void closes(int fd) {
 }
 
 // Safe C++ fix notes.
-// expected-note@5 {{use a standard container, algorithm or other listed alternative}}
+// expected-note@5 {{describe 'lib::not_vouched' in an API notes file next to the library's headers, and compile with -fapinotes}}
 
 // Safe C++ fix notes.
 // expected-note@26 {{hold it in a safe::unique_fd (<safe/fd.hpp>), which closes it once}}

@@ -15,6 +15,14 @@ while [ -L "$self" ]; do
 done
 root=$(cd "$(dirname "$self")/.." && pwd)
 
+# CMake: -print-cmake-toolchain names the toolchain file to configure with.
+# That file has CMake run this script in front of the clang it probed, as
+# `safecc --cmake-launcher /path/to/clang <arguments>`.
+case $1 in
+  -print-cmake-toolchain) echo "$root/share/safe-c/cmake/toolchain.cmake"; exit 0 ;;
+  --cmake-launcher) shift 2 ;;
+esac
+
 # -fsyntax-only builds nothing, so no run-time check exists either. Make the
 # choice explicit: it is easy to think that every index was checked.
 syntax= bounds=

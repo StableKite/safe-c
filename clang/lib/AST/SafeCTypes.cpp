@@ -160,6 +160,22 @@ struct Signature {
 };
 } // namespace
 
+/// What a pointer, an array or an '_Atomic' holds: '_Atomic(struct s *)' hands
+/// a struct s to the other file as much as 'struct s *' does.
+static bool stepInto(QualType &T, bool *ByValue = nullptr) {
+  if (const auto *AT = T->getAs<AtomicType>()) {
+    T = AT->getValueType();
+    return true;
+  }
+  if (!T->isPointerType() && !T->isArrayType())
+    return false;
+  if (ByValue)
+    *ByValue &= !T->isPointerType();
+  T = T->isPointerType() ? T->getPointeeType()
+                         : QualType(T->getPointeeOrArrayElementType(), 0);
+  return true;
+}
+
 void Signature::addType(QualType T) {
   Out += T.getCanonicalType().getAsString() + promise(Ctx, T);
   if (auto N = T->getNullability())
@@ -167,9 +183,8 @@ void Signature::addType(QualType T) {
   if (!Opaque)
     addRecord(T);
   QualType P = T;
-  while (P->isPointerType() || P->isArrayType())
-    P = P->isPointerType() ? P->getPointeeType()
-                           : QualType(P->getPointeeOrArrayElementType(), 0);
+  while (stepInto(P))
+    ;
   // No marker can name an unnamed struct, so what points to it describes it.
   if (const TagDecl *TD = P->getAsTagDecl();
       TD && !Opaque && TD->getName().empty() && !TD->getTypedefNameForAnonDecl())
@@ -186,8 +201,15 @@ void Signature::addType(QualType T) {
   }
 }
 void Signature::addRecord(QualType T) {
-  while (const ArrayType *AT = T->getAsArrayTypeUnsafe())
-    T = AT->getElementType();
+  // An '_Atomic' struct held by value is laid out by its struct.
+  while (true) {
+    if (const auto *At = T->getAs<AtomicType>())
+      T = At->getValueType();
+    else if (const ArrayType *AT = T->getAsArrayTypeUnsafe())
+      T = AT->getElementType();
+    else
+      break;
+  }
   if (const auto *ED = T->getAsEnumDecl())
     if (const EnumDecl *Def = ED->getDefinition()) {
       Out += "=" + Def->getIntegerType().getCanonicalType().getAsString();
@@ -239,11 +261,8 @@ pointedStructs(const ValueDecl *VD) {
   llvm::SmallPtrSet<const TagDecl *, 8> Seen;
   // Every struct that can be reached from the symbol's type.
   std::function<void(QualType, bool)> Add = [&](QualType T, bool ByValue) {
-    while (T->isPointerType() || T->isArrayType()) {
-      ByValue &= !T->isPointerType();
-      T = T->isPointerType() ? T->getPointeeType()
-                             : QualType(T->getPointeeOrArrayElementType(), 0);
-    }
+    while (stepInto(T, &ByValue))
+      ;
     if (const auto *FT = T->getAs<FunctionProtoType>()) {
       Add(FT->getReturnType(), false);
       for (QualType A : FT->param_types())
@@ -303,9 +322,8 @@ std::vector<ReachedTag> reachedTags(const ValueDecl *VD) {
   llvm::SmallPtrSet<const TagDecl *, 8> Seen;
   const SourceManager &SM = VD->getASTContext().getSourceManager();
   std::function<void(QualType)> Add = [&](QualType T) {
-    while (T->isPointerType() || T->isArrayType())
-      T = T->isPointerType() ? T->getPointeeType()
-                             : QualType(T->getPointeeOrArrayElementType(), 0);
+    while (stepInto(T))
+      ;
     if (const auto *FT = T->getAs<FunctionProtoType>()) {
       Add(FT->getReturnType());
       for (QualType A : FT->param_types())

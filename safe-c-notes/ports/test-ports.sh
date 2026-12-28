@@ -90,6 +90,24 @@ EOF
   [ "$pass" = "$total" ] && [ "$total" -gt 0 ] || fail=1
 }
 
+# zlib and stb_image (below) take most of the time and share no files, so each configuration of each runs in the
+# background from here.
+start() { # port, cases
+  local spec name
+  for spec in "${configs[@]}"; do
+    name=${spec%%|*}
+    { CONFIG=$name SAFEC="$safec" bash "$here/$1/test/run.sh" "$2" >"$out/$1-$name.txt" 2>&1; echo $? >"$out/$1-$name.exit"; } &
+  done
+}
+finish() { # port, configuration: waits, prints what it printed; fails if it failed
+  while [ ! -s "$out/$1-$2.exit" ]; do
+    [ -n "$(jobs -rp)" ] || [ -s "$out/$1-$2.exit" ] || return 1 # killed before it could say
+    sleep 0.1
+  done
+  cat "$out/$1-$2.txt"; [ "$(cat "$out/$1-$2.exit")" = 0 ]
+}
+start zlib 5000
+start stb_image 3000
 for spec in "${configs[@]}"; do
   name=${spec%%|*}; cc=${spec#*|}
   # cJSON_Utils is not ported, so its three tests are left out; unity_setup.c
@@ -128,7 +146,7 @@ r=; "$safec" -fsafe-c ${sdk:+-isysroot "$sdk"} -O2 -c -o "$out/puff-safe.o" "$he
 # with ASan+UBSan.
 for spec in "${configs[@]}"; do
   name=${spec%%|*}
-  r=$(CONFIG=$name SAFEC="$safec" bash "$here/zlib/test/run.sh" 5000 2>&1) &&
+  r=$(finish zlib "$name") &&
     echo "$r" | sed "s/^/zlib $name: /" || { echo "zlib $name: FAILED"; echo "$r" | tail -5; fail=1; }
 done
 # stb_image: PNG, JPEG, BMP and GIF decoding against the pristine copy in
@@ -136,7 +154,7 @@ done
 # error in the original), and the CVEs (test/cve.sh). Once per configuration.
 for spec in "${configs[@]}"; do
   name=${spec%%|*}
-  r=$(CONFIG=$name SAFEC="$safec" bash "$here/stb_image/test/run.sh" 3000 2>&1) &&
+  r=$(finish stb_image "$name") &&
     echo "$r" | grep -v "^CVE-\|^   " | sed "s/^/stb_image $name: /" || { echo "stb_image $name: FAILED"; echo "$r" | tail -5; fail=1; }
 done
 exit $fail

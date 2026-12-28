@@ -37,6 +37,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 curl -fL --progress-bar "$url" -o "$tmp/pkg.tar.gz"
 tar xzf "$tmp/pkg.tar.gz" -C "$tmp"
+# A package built against a newer C library than this machine's cannot start. Say so before replacing a working install.
+if ! "$tmp/safe-c-$plat/bin/clang" --version >/dev/null 2>&1; then
+  echo "safe-c: this package does not run here (C library: $(getconf GNU_LIBC_VERSION 2>/dev/null || echo unknown))." >&2
+  echo "safe-c: Linux packages need glibc 2.35 or newer (2.38 up to release 0.5.31); build it: safe-c-docs/building.md" >&2
+  exit 1
+fi
 # Replace the whole directory: files from an older release never linger.
 rm -rf "$home"
 mkdir -p "$(dirname "$home")"

@@ -208,7 +208,7 @@ void field_arg(struct holder *h) {
 void computed_arg(int c) {
   int *_Owned _Nullable __single x = malloc(sizeof(int));
   int *_Owned _Nullable __single y = malloc(sizeof(int));
-  drop(c ? &x : &y); // expected-error {{this value flows through '?:', which has no rule}}
+  drop(c ? &x : &y); // no error: the same as an 'if' with a call in each branch
   free(_Take(x));
   free(_Take(y));
 }

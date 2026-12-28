@@ -74,6 +74,7 @@ Namespaces:
         Methods:
           - {Name: 'expired', SafeCXXMember: allowed}
           - {Name: 'lock', SafeCXXMember: allowed}
+          - {Name: 'use_count', SafeCXXMember: allowed}
         ThreadAccess: shared_owner
       # A base holding a weak_ptr to the object itself.
       - Name: enable_shared_from_this
@@ -811,6 +812,9 @@ Namespaces:
           - {Name: 'all', SafeCXXMember: allowed}
           - {Name: 'none', SafeCXXMember: allowed}
           - {Name: 'test', SafeCXXMember: allowed}
+          - {Name: 'to_string', SafeCXXMember: allowed}
+          - {Name: 'to_ulong', SafeCXXMember: allowed}
+          - {Name: 'to_ullong', SafeCXXMember: allowed}
       - Name: __bounded_iter
         Methods:
           - {Name: 'operator*', SafeCXXEffect: reads}
@@ -951,6 +955,8 @@ Namespaces:
       # A category holds no data of its own.
       - Name: error_category
         SafeCXXOwns: true
+        Methods:
+          - {Name: 'message', SafeCXXMember: allowed}
       # error_code and error_condition point at their category, which the caller
       # owns (a user category may be a local): they are views of the category they
       # were built from. One from generic_category() or make_error_code(errc)
@@ -966,6 +972,9 @@ Namespaces:
       - Name: error_condition
         SafeCXXKind: immutable_view
         SafeCXXOwns: false
+        Methods:
+          - {Name: 'message', SafeCXXMember: allowed}
+          - {Name: 'value', SafeCXXMember: allowed}
       # Holds an error_code, so it is a view of its category too.
       - Name: system_error
         SafeCXXKind: immutable_view
@@ -1007,6 +1016,8 @@ Namespaces:
         Methods:
           - {Name: 'join', SafeCXXMember: allowed}
           - {Name: 'joinable', SafeCXXMember: allowed}
+          - {Name: 'get_id', SafeCXXMember: allowed}
+          - {Name: 'hardware_concurrency', SafeCXXMember: allowed}
           - {Name: 'swap', SafeCXXMember: allowed}
           - {Name: 'detach', SafeCXXMember: banned}
           - {Name: 'native_handle', SafeCXXMember: banned}
@@ -1017,12 +1028,14 @@ Namespaces:
         SafeCXXOwns: true
         Methods:
           - {Name: 'stop_requested', SafeCXXMember: allowed}
+          - {Name: 'stop_possible', SafeCXXMember: allowed}
       - Name: future
         SafeCXXOwns: true
       - Name: __atomic_base
         SafeCXXOwns: true
         Methods:
           - {Name: 'load', SafeCXXMember: allowed}
+          - {Name: 'is_lock_free', SafeCXXMember: allowed}
           - {Name: 'store', SafeCXXMember: allowed}
           - {Name: 'fetch_add', SafeCXXMember: allowed}
           - {Name: 'fetch_sub', SafeCXXMember: allowed}
@@ -1168,6 +1181,11 @@ Namespaces:
           - {Name: 'max', SafeCXXMember: allowed}
           - {Name: 'lowest', SafeCXXMember: allowed}
           - {Name: 'epsilon', SafeCXXMember: allowed}
+          - {Name: 'infinity', SafeCXXMember: allowed}
+          - {Name: 'quiet_NaN', SafeCXXMember: allowed}
+          - {Name: 'signaling_NaN', SafeCXXMember: allowed}
+          - {Name: 'denorm_min', SafeCXXMember: allowed}
+          - {Name: 'round_error', SafeCXXMember: allowed}
       - Name: reference_wrapper
         Methods:
           - {Name: 'get', SafeCXXMember: allowed}
@@ -1213,6 +1231,9 @@ Namespaces:
       # Random engines and distributions: their state is numbers.
       - Name: mersenne_twister_engine
         SafeCXXOwns: true
+        Methods:
+          - {Name: 'min', SafeCXXMember: allowed}
+          - {Name: 'max', SafeCXXMember: allowed}
       - Name: linear_congruential_engine
         SafeCXXOwns: true
       - Name: subtract_with_carry_engine
@@ -1225,12 +1246,31 @@ Namespaces:
         SafeCXXOwns: true
       - Name: random_device
         SafeCXXOwns: true
+        Methods:
+          - {Name: 'min', SafeCXXMember: allowed}
+          - {Name: 'max', SafeCXXMember: allowed}
+          - {Name: 'entropy', SafeCXXMember: allowed}
       - Name: uniform_int_distribution
         SafeCXXOwns: true
+        Methods:
+          - {Name: 'a', SafeCXXMember: allowed}
+          - {Name: 'b', SafeCXXMember: allowed}
+          - {Name: 'min', SafeCXXMember: allowed}
+          - {Name: 'max', SafeCXXMember: allowed}
       - Name: uniform_real_distribution
         SafeCXXOwns: true
+        Methods:
+          - {Name: 'a', SafeCXXMember: allowed}
+          - {Name: 'b', SafeCXXMember: allowed}
+          - {Name: 'min', SafeCXXMember: allowed}
+          - {Name: 'max', SafeCXXMember: allowed}
       - Name: normal_distribution
         SafeCXXOwns: true
+        Methods:
+          - {Name: 'mean', SafeCXXMember: allowed}
+          - {Name: 'stddev', SafeCXXMember: allowed}
+          - {Name: 'min', SafeCXXMember: allowed}
+          - {Name: 'max', SafeCXXMember: allowed}
       - Name: bernoulli_distribution
         SafeCXXOwns: true
       # A regex copies its pattern; match results hold iterators into the searched
@@ -1321,6 +1361,42 @@ Namespaces:
               - {Name: 'parent_path', SafeCXXMember: allowed}
               - {Name: 'string', SafeCXXMember: allowed}
               - {Name: 'stem', SafeCXXMember: allowed}
+              - {Name: 'has_root_name', SafeCXXMember: allowed}
+              - {Name: 'has_root_directory', SafeCXXMember: allowed}
+              - {Name: 'has_root_path', SafeCXXMember: allowed}
+              - {Name: 'has_relative_path', SafeCXXMember: allowed}
+              - {Name: 'has_parent_path', SafeCXXMember: allowed}
+              - {Name: 'has_filename', SafeCXXMember: allowed}
+              - {Name: 'has_stem', SafeCXXMember: allowed}
+              - {Name: 'has_extension', SafeCXXMember: allowed}
+              - {Name: 'is_absolute', SafeCXXMember: allowed}
+              - {Name: 'is_relative', SafeCXXMember: allowed}
+              - {Name: 'root_name', SafeCXXMember: allowed}
+              - {Name: 'root_directory', SafeCXXMember: allowed}
+              - {Name: 'root_path', SafeCXXMember: allowed}
+              - {Name: 'relative_path', SafeCXXMember: allowed}
+              - {Name: 'lexically_normal', SafeCXXMember: allowed}
+              - {Name: 'lexically_relative', SafeCXXMember: allowed}
+              - {Name: 'lexically_proximate', SafeCXXMember: allowed}
+              - {Name: 'generic_string', SafeCXXMember: allowed}
+              - {Name: 'wstring', SafeCXXMember: allowed}
+              - {Name: 'u8string', SafeCXXMember: allowed}
+              - {Name: 'u16string', SafeCXXMember: allowed}
+              - {Name: 'u32string', SafeCXXMember: allowed}
+              - {Name: 'generic_wstring', SafeCXXMember: allowed}
+              - {Name: 'generic_u8string', SafeCXXMember: allowed}
+              - {Name: 'generic_u16string', SafeCXXMember: allowed}
+              - {Name: 'generic_u32string', SafeCXXMember: allowed}
+              # Not the C string overload: libc++ reads through a null one unchecked.
+              - Name: compare
+                SafeCXXMember: allowed
+                Where: {Parameters: ['const path &']}
+              - Name: compare
+                SafeCXXMember: allowed
+                Where: {Parameters: ['const string_type &']}
+              - Name: compare
+                SafeCXXMember: allowed
+                Where: {Parameters: ['__string_view']}
             Tags:
               - Name: iterator
                 Methods:
@@ -1345,8 +1421,24 @@ Namespaces:
               - {Name: 'path', SafeCXXMember: allowed}
               - {Name: 'is_regular_file', SafeCXXMember: allowed}
               - {Name: 'is_directory', SafeCXXMember: allowed}
+              - {Name: 'is_symlink', SafeCXXMember: allowed}
+              - {Name: 'exists', SafeCXXMember: allowed}
+              - {Name: 'file_size', SafeCXXMember: allowed}
+              - {Name: 'status', SafeCXXMember: allowed}
+              - {Name: 'symlink_status', SafeCXXMember: allowed}
+              - {Name: 'is_block_file', SafeCXXMember: allowed}
+              - {Name: 'is_character_file', SafeCXXMember: allowed}
+              - {Name: 'is_fifo', SafeCXXMember: allowed}
+              - {Name: 'is_socket', SafeCXXMember: allowed}
+              - {Name: 'is_other', SafeCXXMember: allowed}
+              - {Name: 'hard_link_count', SafeCXXMember: allowed}
+              - {Name: 'last_write_time', SafeCXXMember: allowed}
+          # Holds two enums; both members return one by value.
           - Name: file_status
             SafeCXXOwns: true
+            Methods:
+              - {Name: 'type', SafeCXXMember: allowed}
+              - {Name: 'permissions', SafeCXXMember: allowed}
           - Name: space_info
             SafeCXXOwns: true
           # Holds an error_code (see error_code).
@@ -1417,30 +1509,56 @@ Namespaces:
             SafeCXXOwns: true
             Methods:
               - {Name: 'count', SafeCXXMember: allowed}
+              - {Name: 'zero', SafeCXXMember: allowed}
+              - {Name: 'min', SafeCXXMember: allowed}
+              - {Name: 'max', SafeCXXMember: allowed}
           - Name: time_point
             SafeCXXOwns: true
             Methods:
               - {Name: 'time_since_epoch', SafeCXXMember: allowed}
+              - {Name: 'min', SafeCXXMember: allowed}
+              - {Name: 'max', SafeCXXMember: allowed}
           - Name: steady_clock
             Methods:
               - {Name: 'now', SafeCXXMember: allowed}
           - Name: system_clock
             Methods:
               - {Name: 'now', SafeCXXMember: allowed}
+              - {Name: 'to_time_t', SafeCXXMember: allowed}
           - Name: year
             SafeCXXOwns: true
+            Methods:
+              - {Name: 'is_leap', SafeCXXMember: allowed}
+              - {Name: 'ok', SafeCXXMember: allowed}
+              - {Name: 'min', SafeCXXMember: allowed}
+              - {Name: 'max', SafeCXXMember: allowed}
           - Name: month
             SafeCXXOwns: true
+            Methods:
+              - {Name: 'ok', SafeCXXMember: allowed}
           - Name: day
             SafeCXXOwns: true
+            Methods:
+              - {Name: 'ok', SafeCXXMember: allowed}
           - Name: year_month
             SafeCXXOwns: true
+            Methods:
+              - {Name: 'year', SafeCXXMember: allowed}
+              - {Name: 'month', SafeCXXMember: allowed}
+              - {Name: 'ok', SafeCXXMember: allowed}
           - Name: year_month_day
             SafeCXXOwns: true
             Methods:
               - {Name: 'ok', SafeCXXMember: allowed}
+              - {Name: 'year', SafeCXXMember: allowed}
+              - {Name: 'month', SafeCXXMember: allowed}
+              - {Name: 'day', SafeCXXMember: allowed}
           - Name: month_day
             SafeCXXOwns: true
+            Methods:
+              - {Name: 'month', SafeCXXMember: allowed}
+              - {Name: 'day', SafeCXXMember: allowed}
+              - {Name: 'ok', SafeCXXMember: allowed}
       - Name: __function
         Tags:
           # std::function's storage.

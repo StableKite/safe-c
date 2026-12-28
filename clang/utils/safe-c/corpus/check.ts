@@ -20,6 +20,7 @@
 import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, readdirSync } from "fs";
 import { join, dirname } from "path";
 import { tmpdir, cpus } from "os";
+import { hot, type Result } from "../hot";
 const here = import.meta.dir, root = join(here, "../../../..");
 const cc = process.env.SAFEC || join(root, "build.noindex/bin/clang");
 const darwin = process.platform === "darwin";
@@ -61,12 +62,15 @@ const glibc = libc; // the libc mode (any libc, not only glibc)
 // MIXED (off macOS): accepted at one optimization level and refused at the other. ABSENT: the program uses a header
 // or function this libc does not have (sockets on picolibc, macOS's own functions), so it says nothing about Safe C.
 type V = "ACCEPT" | "REJECT" | "CRASH" | "MIXED" | "ABSENT";
+const flags = (opt: string) => ["-fsafe-c", "-w", opt, ...target, "-I", std, "-fsyntax-only"];
 async function verdict(name: string, opt = "-O0"): Promise<V> {
-  const p = Bun.spawn([cc, "-fsafe-c", "-w", opt, ...target, "-I", std, "-fsyntax-only", join(dir, name)], { stdout: "ignore", stderr: "pipe" });
+  const p = Bun.spawn([cc, ...flags(opt), join(dir, name)], { stdout: "ignore", stderr: "pipe" });
   const err = await new Response(p.stderr).text();
-  const code = await p.exited;
-  if (p.signalCode || /Assertion|PLEASE submit|UNREACHABLE/.test(err)) return "CRASH";
-  if (code !== 0 && here_ && /^[^\n]*error: (.* file not found|call to undeclared function|#error|"|unknown type name '__)/m.test(err.split("\n").find((l) => l.includes("error:")) ?? ""))
+  return judge(await p.exited, err, p.signalCode !== null);
+}
+function judge(code: number, err: string, signal = false): V {
+  if (signal || /Assertion|PLEASE submit|UNREACHABLE/.test(err)) return "CRASH";
+  if (code !== 0 && here_ && /^[^\n]*error: (.* file not found|call to undeclared (library )?function|#error|"|unknown type name '__)/m.test(err.split("\n").find((l) => l.includes("error:")) ?? ""))
     return "ABSENT";
   return code === 0 ? "ACCEPT" : "REJECT";
 }
@@ -74,12 +78,19 @@ async function verdict(name: string, opt = "-O0"): Promise<V> {
 // at -O2 only, so off macOS each program is judged at -O0 and -O2: accepted only if both accept.
 const levels = glibc !== undefined || linux ? ["-O0", "-O2"] : ["-O0"];
 const got = new Map<string, V>();
+// Most programs are checked by a process that has read their headers already (hot.ts); the rest one at a time below.
+const sources = todo.map((n) => readFileSync(join(dir, n), "utf8"));
+const fast = new Map<string, (Result | undefined)[]>();
+for (const o of levels) fast.set(o, await hot(cc, flags(o), sources));
 let next = 0;
 await Promise.all(Array.from({ length: cpus().length }, async () => {
   while (next < todo.length) {
-    const n = todo[next++];
-    const vs = [];
-    for (const o of levels) vs.push(await verdict(n, o));
+    const i = next++, n = todo[i];
+    const vs: V[] = [];
+    for (const o of levels) {
+      const h = fast.get(o)![i];
+      vs.push(h ? judge(h.code, h.err) : await verdict(n, o));
+    }
     got.set(n, vs.includes("CRASH") ? "CRASH" : vs.includes("ABSENT") ? "ABSENT" : vs.includes("ACCEPT") ? (vs.every((v) => v === "ACCEPT") ? "ACCEPT" : "MIXED" as V) : "REJECT");
   }
 }));

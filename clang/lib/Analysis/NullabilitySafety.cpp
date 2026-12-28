@@ -4410,12 +4410,76 @@ bool clang::isNullabilitySafetyOptedIn(
   return isInAssumeNonnullRegion(D, Options) || bodyReferencesNullability(D);
 }
 
+bool clang::isPrecompiledPartLibraryOnly(const TranslationUnitDecl *TU) {
+  const SourceManager &SM = TU->getASTContext().getSourceManager();
+  bool Precompiled = false;
+  for (const Decl *D : TU->decls()) {
+    if (!D->isFromASTFile())
+      continue;
+    Precompiled = true;
+    if (D->getLocation().isValid() &&
+        !SM.isInSystemHeader(SM.getExpansionLoc(D->getLocation())))
+      return false;
+  }
+  return Precompiled;
+}
+
+namespace {
+/// The call graph of this file's own declarations plus every function they can
+/// reach. A cycle through a function of this file lies wholly in that part, so
+/// these functions get the same SCCs and callee-first order as in the full one.
+class ReachableCallGraph : public CallGraph {
+  llvm::DenseSet<const Decl *> Expanded;
+  SmallVector<const Decl *, 64> Worklist;
+
+public:
+  bool VisitFunctionDecl(FunctionDecl *FD) override {
+    if (Expanded.insert(FD).second) {
+      CallGraph::VisitFunctionDecl(FD);
+      // Nodes are keyed by the first declaration.
+      Worklist.push_back(FD->getCanonicalDecl());
+    }
+    return true;
+  }
+
+  void build(TranslationUnitDecl *TU) {
+    for (Decl *D : TU->noload_decls())
+      if (!D->isFromASTFile())
+        addToCallGraph(D);
+    // Nodes made outside VisitFunctionDecl (blocks, variable initializers).
+    SmallVector<const Decl *, 16> Known;
+    for (const auto &Entry : *this)
+      if (Entry.first)
+        Known.push_back(Entry.first);
+    for (const Decl *D : Known)
+      expand(D);
+    while (!Worklist.empty())
+      if (const CallGraphNode *Node = getNode(Worklist.pop_back_val()))
+        for (const CallGraphNode::CallRecord &Call : *Node)
+          expand(Call.Callee->getDecl());
+  }
+
+private:
+  void expand(const Decl *D) {
+    const auto *FD = dyn_cast_or_null<FunctionDecl>(D);
+    if (const FunctionDecl *Def = FD ? FD->getDefinition() : nullptr)
+      VisitFunctionDecl(const_cast<FunctionDecl *>(Def));
+  }
+};
+} // namespace
+
 void clang::runNullabilitySafetyOnTU(
     TranslationUnitDecl *TU, NullabilitySafetyHandler &Handler,
     const NullabilitySafetyOptions &Options,
-    llvm::function_ref<bool(const Decl *)> Filter) {
-  CallGraph CG;
-  CG.addToCallGraph(TU);
+    llvm::function_ref<bool(const Decl *)> Filter, bool SkipSystemHeaders) {
+  CallGraph Full;
+  ReachableCallGraph Reachable;
+  bool OwnDeclsOnly = SkipSystemHeaders && isPrecompiledPartLibraryOnly(TU);
+  if (OwnDeclsOnly)
+    Reachable.build(TU);
+  else
+    Full.addToCallGraph(TU);
+  CallGraph &CG = OwnDeclsOnly ? Reachable : Full;
   TUDriverHandler Driver(Handler);
   for (auto SCCI = llvm::scc_begin(&CG); !SCCI.isAtEnd(); ++SCCI) {
     Driver.InRecursiveSCC = SCCI.hasCycle();

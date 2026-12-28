@@ -19,6 +19,14 @@ while [ -L "$self" ]; do
 done
 root=$(cd "$(dirname "$self")/.." && pwd)
 
+# CMake: -print-cmake-toolchain names the toolchain file to configure with.
+# That file has CMake run this script in front of the clang it probed, as
+# `safec++ --cmake-launcher /path/to/clang <arguments>`.
+case $1 in
+  -print-cmake-toolchain) echo "$root/share/safe-c/cmake/toolchain.cmake"; exit 0 ;;
+  --cmake-launcher) shift 2 ;;
+esac
+
 # safe-cxx-std (<safe/fd.hpp> ...): a system header set, so its __unsafe
 # internals are trusted like the standard library and checked code may call
 # what it vouches for. Its headers need C++17 or later.

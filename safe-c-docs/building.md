@@ -16,6 +16,10 @@ release. Without Homebrew, unpack a [release package](https://github.com/safe-c-
 Checking (`-fsyntax-only`) works on both platforms. Building Safe C++ needs libc++ (the macOS default; on Linux
 pass `-stdlib=libc++`), since its bounds checks are libc++'s.
 
+The Linux packages are built on Ubuntu 22.04 and need glibc 2.35 or newer (Ubuntu 22.04, Debian 12). Releases up to
+0.5.31 were built on Ubuntu 24.04 and need glibc 2.38. On an older system they fail to start with a
+`GLIBC_2.xx not found` error: build from source there, with the commands below and CMake 3.26 or newer.
+
 ## How it is built
 
 - **Base:** Apple's [swiftlang/llvm-project](https://github.com/swiftlang/llvm-project)
@@ -27,11 +31,15 @@ pass `-stdlib=libc++`), since its bounds checks are libc++'s.
 
 ```sh
 cmake -G Ninja -S llvm -B build -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON \
+  -DCMAKE_CXX_COMPILE_OPTIONS_INSTANTIATE_TEMPLATES_PCH=-fpch-instantiate-templates \
   -DLLVM_ENABLE_PROJECTS=clang -DCLANG_ENABLE_CIR=ON -DLLVM_TARGETS_TO_BUILD=AArch64
 ninja -C build clang
 build/bin/clang -fsafe-c -isysroot $(xcrun --show-sdk-path) example.c
 build/bin/clang++ -fsafe-cxx -std=c++20 -isysroot $(xcrun --show-sdk-path) example.cpp
 ```
+
+The second line is for Apple's Clang, where CMake leaves this flag off. It cuts compile work by about a third. Leave it out
+when building with GCC.
 
 ## What `-fsafe-c` turns on
 

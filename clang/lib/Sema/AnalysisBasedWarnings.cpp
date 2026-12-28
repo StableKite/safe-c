@@ -4113,7 +4113,7 @@ static void NullabilitySafetyTUAnalysis(Sema &S, TranslationUnitDecl *TU,
       return false;
     return !SkipSystemHeaders ||
            !S.SourceMgr.isInSystemHeader(Def->getLocation());
-  });
+  }, SkipSystemHeaders);
 }
 
 } // anonymous namespace

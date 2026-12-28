@@ -193,15 +193,15 @@ lib::lock_op escape() {
 }
 
 // Safe C++ fix notes.
-// expected-note@13 {{use a standard container, algorithm or other listed alternative}}
+// expected-note@13 {{describe 'lib::other' in an API notes file next to the library's headers, and compile with -fapinotes}}
 
 //--- plain.cpp
 // Without the notes the mutex is an unknown class whose raw pointer fields
 // may borrow, and nothing of the library is callable.
 #include <lib.h>
 void use(lib::mutex &m) { // nonotes-error {{parameter 'm' lets the function re-point the caller's reference}} nonotes-note {{return the new view}} nonotes-note {{or annotate the parameters it stores [[clang::lifetime_capture_by(m)]]}} nonotes-error {{parameter type 'lib::mutex' holds a borrow inside a class that doesn't declare lifetime parameters}} nonotes-note {{use your own class with [[clang::lifetime_params(a)]]}}
-  m.unlock(); // nonotes-error {{'unlock' is not on the Safe C++ library list}} nonotes-note {{use a standard container}}
-  (void)lib::code(lib::status::ok); // nonotes-error {{'code' is not on the Safe C++ library list}} nonotes-note {{use a standard container}}
+  m.unlock(); // nonotes-error {{'unlock' is not on the Safe C++ library list}} nonotes-note {{describe 'lib::mutex' in an API notes file}}
+  (void)lib::code(lib::status::ok); // nonotes-error {{'code' is not on the Safe C++ library list}} nonotes-note {{describe 'lib::code' in an API notes file}}
 }
 
 // Safe C++ fix notes.

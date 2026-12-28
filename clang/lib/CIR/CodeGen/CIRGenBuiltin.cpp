@@ -1224,6 +1224,68 @@ decodeFixedType(CIRGenFunction &cgf,
 /// Helper function to correct integer signedness for intrinsic arguments and
 /// return type. IIT always returns signed integers, but the actual intrinsic
 /// may expect unsigned integers based on the AST FunctionDecl parameter types.
+/// Find the way from \p record to \p target through anonymous members.
+static bool findFieldPath(const RecordDecl *record, const FieldDecl *target,
+                          SmallVectorImpl<const FieldDecl *> &path) {
+  for (const FieldDecl *field : record->fields()) {
+    path.push_back(field);
+    if (field->getCanonicalDecl() == target->getCanonicalDecl())
+      return true;
+    if (field->isAnonymousStructOrUnion() &&
+        findFieldPath(field->getType()->getAsRecordDecl(), target, path))
+      return true;
+    path.pop_back();
+  }
+  return false;
+}
+
+/// The field that holds the count of the array or pointer \p arg names, or an
+/// invalid lvalue if it has none. The count may sit in an enclosing struct when
+/// the array is in an anonymous one.
+static LValue emitCountedByFieldLValue(CIRGenFunction &cgf, const Expr *arg) {
+  arg = arg->IgnoreParenImpCasts();
+  const auto *me = dyn_cast<MemberExpr>(arg);
+  const auto *member = me ? dyn_cast<FieldDecl>(me->getMemberDecl()) : nullptr;
+  const auto *cat =
+      member ? member->getType()->getAs<CountAttributedType>() : nullptr;
+  if (!cat || cat->getKind() != CountAttributedType::CountedBy)
+    return LValue();
+  const FieldDecl *count = member->findCountedByField();
+  if (!count)
+    return LValue();
+
+  const Expr *base = me->getBase();
+  bool isArrow = me->isArrow();
+  while (!isArrow) {
+    const auto *outer = dyn_cast<MemberExpr>(base->IgnoreParens());
+    const auto *field =
+        outer ? dyn_cast<FieldDecl>(outer->getMemberDecl()) : nullptr;
+    if (!field || !field->isAnonymousStructOrUnion())
+      break;
+    base = outer->getBase();
+    isArrow = outer->isArrow();
+  }
+
+  QualType recordTy =
+      isArrow ? base->getType()->getPointeeType() : base->getType();
+  SmallVector<const FieldDecl *, 4> path;
+  if (!findFieldPath(recordTy->getAsRecordDecl(), count, path))
+    return LValue();
+
+  LValue lv;
+  if (isArrow) {
+    LValueBaseInfo baseInfo;
+    TBAAAccessInfo tbaaInfo;
+    Address addr = cgf.emitPointerWithAlignment(base, &baseInfo, &tbaaInfo);
+    lv = cgf.makeAddrLValue(addr, recordTy, baseInfo, tbaaInfo);
+  } else {
+    lv = cgf.emitLValue(base);
+  }
+  for (const FieldDecl *field : path)
+    lv = cgf.emitLValueForField(lv, field);
+  return lv;
+}
+
 static mlir::Type correctIntegerSignedness(mlir::Type iitType, QualType astType,
                                            mlir::MLIRContext *context) {
   auto intTy = dyn_cast<cir::IntType>(iitType);
@@ -2655,6 +2717,13 @@ RValue CIRGenFunction::emitBuiltinExpr(const GlobalDecl &gd, unsigned builtinID,
     emitStoreThroughLValue(
         RValue::get(builder.getNullPtr(v.getType(), loc)), lv);
     return RValue::get(v);
+  }
+  case Builtin::BI__builtin_counted_by_ref: {
+    LValue count = emitCountedByFieldLValue(*this, e->getArg(0));
+    if (count.isSimple())
+      return RValue::get(count.getPointer());
+    return RValue::get(builder.getNullPtr(convertType(e->getType()),
+                                          getLoc(e->getExprLoc())));
   }
   case Builtin::BI__builtin_launder: {
     const Expr *arg = e->getArg(0);

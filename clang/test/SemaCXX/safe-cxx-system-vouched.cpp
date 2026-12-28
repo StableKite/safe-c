@@ -135,10 +135,10 @@ int unmarked(const lib::Unmarked &u, const lib::UnmarkedUsing &w) {
 }
 
 // Safe C++ fix notes.
-// expected-note@20 {{use a standard container, algorithm or other listed alternative}}
-// expected-note@21 {{use a standard container, algorithm or other listed alternative}}
-// expected-note@22 {{use a standard container, algorithm or other listed alternative}}
-// expected-note@23 {{use a standard container, algorithm or other listed alternative}}
+// expected-note@20 {{describe 'lib::unmarked_fn' in an API notes file next to the library's headers, and compile with -fapinotes}}
+// expected-note@21 {{describe 'lib::Unmarked' in an API notes file next to the library's headers, and compile with -fapinotes}}
+// expected-note@22 {{describe 'lib::Unmarked' in an API notes file next to the library's headers, and compile with -fapinotes}}
+// expected-note@23 {{describe 'lib::Unmarked' in an API notes file next to the library's headers, and compile with -fapinotes}}
 
 // Safe C++ fix notes.
 // expected-note@6 {{use a range-for loop, an index or a method that returns a reference}}

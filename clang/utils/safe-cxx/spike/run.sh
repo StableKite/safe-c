@@ -27,13 +27,39 @@ printf '#include <thread>\n#ifndef __cpp_lib_jthread\n#error no\n#endif\n' |
 # A bad/ program must be valid C++ without -fsafe-cxx (__unsafe expanded to nothing), so its rejection is Safe C++'s:
 # otherwise a typo or a missing include passes as "rejected".
 plain=("${flags[@]/-fsafe-cxx/-D__unsafe=}")
+# Reading the standard library is most of each compile, so bad/ programs share a precompiled header of it. Its answer
+# counts only when it is the expected one (refused for the named reason; valid without -fsafe-cxx); anything else is
+# compiled again without it. CI doesn't use it, so there every program is compiled the way a user would.
+pch_safe=(); pch_plain=()
+if [ -z "$CI$NO_PCH" ]; then
+  for h in algorithm any array atomic bitset condition_variable cstddef cstdio cstdlib cstring deque exception \
+      filesystem forward_list fstream functional initializer_list iterator list map memory mutex numeric optional queue \
+      ranges set span sstream stack stdexcept string string_view thread tuple type_traits typeinfo unordered_map \
+      unordered_set utility variant vector; do echo "#include <$h>"; done >"$out/std.hpp"
+  "$CXX" "${flags[@]}" -fpch-instantiate-templates -x c++-header "$out/std.hpp" -o "$out/safe.pch" & p=$!
+  "$CXX" "${plain[@]}" -fpch-instantiate-templates -x c++-header "$out/std.hpp" -o "$out/plain.pch" &&
+    wait $p || { echo "FAIL could not precompile the standard library"; exit 1; }
+  pch_safe=(-include-pch "$out/safe.pch"); pch_plain=(-include-pch "$out/plain.pch")
+fi
 # macOS xargs -I gives up on a substituted argument over 255 bytes and stops,
 # checking none of the files after it: pass the path as its own argument, and
 # fail the gate if xargs fails.
 notcxx=$(set -o pipefail; ls "$here"/bad/*.cpp | { grep -- "${1:-}" || true; } | { [ $jthread = 1 ] && cat || xargs grep -L jthread || true; } |
-  xargs -P 8 -I{} bash -c 'f=$1; shift; "$0" "$@" $(sed -n "s|^// flags: ||p" "$f" | head -1) -fsyntax-only "$f" >/dev/null 2>&1 || echo "$f"' "$CXX" {} "${plain[@]}") ||
+  xargs -P 8 -I{} bash -c 'f=$1 pch=$2; shift 2; x=$(sed -n "s|^// flags: ||p" "$f" | head -1)
+    [ -n "$pch" ] && [ -z "$x" ] && "$0" "$@" -include-pch "$pch" -fsyntax-only "$f" >/dev/null 2>&1 && exit
+    "$0" "$@" $x -fsyntax-only "$f" >/dev/null 2>&1 || echo "$f"' "$CXX" {} "${pch_plain[1]}" "${plain[@]}") ||
   { fail=$((fail+1)); echo "FAIL could not check that the bad/ programs are valid C++"; }
 shopt -s nullglob
+# A bad/ program, compiled with these extra arguments: 1 if it was refused for the reason named in $want.
+refused() {
+  if "$CXX" "${flags[@]}" "$@" -fsyntax-only "$f" >"$out/log" 2>&1; then ok=0
+  # The text must be in an error line: a note, or the source line the compiler echoes, does not count.
+  # Every error names its code, so that its rule and fix can be looked up (safe-c-docs/errors.md).
+  elif grep "error:" "$out/log" | grep -qvE "\[SCX[0-9]{4}\]$"; then ok=0
+    echo "error: no code (SafeCXXErrors.def): $(grep "error:" "$out/log" | grep -vE "\[SCX[0-9]{4}\]$" | head -1)" >"$out/log"
+  else grep "error:" "$out/log" | grep -qF -- "$want" &&
+       ! grep -qE "fatal error:|frontend command failed|PLEASE submit" "$out/log" && ok=1 || ok=0; fi
+}
 # One program, in its own directory $out, with its verdict in $out/result (read by the loop below).
 check() {
   local f=$1 out=$2 n ok want extra args rc
@@ -47,13 +73,10 @@ check() {
     # error: otherwise a rule could disappear behind another one and the test would still pass.
     bad/*)  want=$(sed -n "s|^// expect: ||p" "$f" | head -1)
             if [ -z "$want" ]; then ok=0; echo "no // expect: line" >"$out/log"
-            elif "$CXX" "${flags[@]}" "${extra[@]}" -fsyntax-only "$f" >"$out/log" 2>&1; then ok=0
-            # The text must be in an error line: a note, or the source line the compiler echoes, does not count.
-            # Every error names its code, so that its rule and fix can be looked up (safe-c-docs/errors.md).
-            elif grep "error:" "$out/log" | grep -qvE "\[SCX[0-9]{4}\]$"; then ok=0
-              echo "error: no code (SafeCXXErrors.def): $(grep "error:" "$out/log" | grep -vE "\[SCX[0-9]{4}\]$" | head -1)" >"$out/log"
-            else grep "error:" "$out/log" | grep -qF -- "$want" &&
-                 ! grep -qE "fatal error:|frontend command failed|PLEASE submit" "$out/log" && ok=1 || ok=0; fi ;;
+            else
+              ok=0; [ -n "${pch_safe[*]}" ] && [ -z "${extra[*]}" ] && refused "${pch_safe[@]}"
+              [ $ok = 1 ] || refused "${extra[@]}"
+            fi ;;
     good/*) if grep -q "^// run:" "$f"; then
               # A program marked "// run: ARGS" must also build and exit 0 ({} is its own path).
               args=$(sed -n "s|^// run:||p" "$f" | head -1); args=${args//\{\}/$f}

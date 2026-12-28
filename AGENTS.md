@@ -67,9 +67,13 @@ New Safe C++ errors go in `clang/include/clang/Sema/SafeCXXErrors.def` and are i
 
 ```sh
 cmake -G Ninja -S llvm -B build.noindex -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON \
+  -DCMAKE_CXX_COMPILE_OPTIONS_INSTANTIATE_TEMPLATES_PCH=-fpch-instantiate-templates \
   -DLLVM_ENABLE_PROJECTS=clang -DCLANG_ENABLE_CIR=ON -DLLVM_TARGETS_TO_BUILD="AArch64;X86"
-ninja -C build.noindex clang opt FileCheck count not split-file   # llvm-lit is in build.noindex/bin already; two lit tests run opt
+ninja -C build.noindex clang opt FileCheck count not split-file llvm-config safe-c-hot   # llvm-lit is in build.noindex/bin already; two lit tests run opt
 ```
+
+The second line is for Apple's Clang, where CMake leaves this flag off. It cuts compile work by about a third. Leave it out
+when building with GCC.
 
 `-DCLANG_ENABLE_CIR=ON` is required: without it there is no ownership checker. The first build takes an hour or more; after that,
 a change to `SemaSafeC.cpp` or `SafeCOwnership.cpp` rebuilds in under a minute. macOS (arm64) with Apple's SDK is where everything
@@ -111,6 +115,7 @@ clang/utils/safe-c/check-all.sh --ci     # what the release build runs: all but 
 | `cxxlink` | Safe C++ files that disagree about a declaration fail to link or stop at startup |
 | `cxxconform` | Generated Safe C++ programs that pass two borrows get the verdict of the rule proved in `safe-c-lean/SafeCxx` |
 | `cxxdepth` | A borrow taken through a user function or a library member, a change below it, then a use: nothing a user function returns is accepted (the proved rule), and nothing accepted through the library table fails under ASan |
+| `cxxreplay` | 111 real, fixed memory bugs from open source C++ projects, replayed: every bad program is refused or stopped at run time |
 | `effects` | A std member noted as keeping references valid does so under ASan |
 | `kinds` | Every statement and expression kind of Clang has a decision in `SafeCXXKinds.def` |
 | `cxxbounds` | A `__bounds_proven` Safe C++ function has no bounds trap left at `-O2` |

@@ -8,10 +8,13 @@ void use(int *p);
 struct name { const char *_Static text; };
 
 #ifndef REWRITTEN
-void pick(struct box *a, struct box *b, int c) {
-  // CHECK: [[@LINE+1]]:{{.*}}it points to different things on different paths; use it inside each branch, before they join [SC0001]
-  int *p = c ? a->p : b->p;
-  use(p);
+void pick(struct box *a, struct box *b, int n) {
+  int *p = a->p;
+  for (int i = 0; i < n; i++) {
+    // CHECK: [[@LINE+1]]:{{.*}}it points to different things on different paths; use it inside each branch, before they join [SC0001]
+    use(p);
+    p = b->p;
+  }
 }
 
 struct name *getname(const char *s);

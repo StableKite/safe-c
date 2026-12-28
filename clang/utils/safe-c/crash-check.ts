@@ -4,6 +4,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { hot } from "./hot";
 
 const arg = (k: string) => process.argv.find((a) => a.startsWith(`--${k}=`))?.slice(k.length + 3);
 const cc = arg("cc"), jobs = Number(arg("jobs") ?? 6), root = join(import.meta.dir, "../../..");
@@ -16,12 +17,20 @@ for (const list of ["attack4", "core", "spatial", "issues"])
     writeFileSync(path, part.slice(nl + 1));
     if (name.endsWith(".c")) files.push(join(list, name));
   }
+const flags = ["-fsafe-c", "-w", "-O0", "-I", join(root, "safe-c-std"), "-fno-crash-diagnostics", "-c", "-o", "/dev/null"];
+// Programs a process with their headers already read could build or refuse (hot.ts). The rest, any crash among them, are
+// built one at a time below.
+const fast = await hot(cc, flags, files.map((f) => readFileSync(join(out, f), "utf8")));
 let next = 0, built = 0;
 const crashes: string[] = [];
 await Promise.all(Array.from({ length: jobs }, async () => {
   while (next < files.length) {
-    const f = files[next++];
-    const p = Bun.spawn([cc, "-fsafe-c", "-w", "-O0", "-I", join(root, "safe-c-std"), "-fno-crash-diagnostics", "-c", join(out, f), "-o", "/dev/null"], { stdout: "ignore", stderr: "pipe" });
+    const i = next++, f = files[i];
+    if (fast[i]) {
+      if (fast[i].code === 0) built++;
+      continue;
+    }
+    const p = Bun.spawn([cc, ...flags, join(out, f)], { stdout: "ignore", stderr: "pipe" });
     const err = await new Response(p.stderr).text(), code = await p.exited;
     if (code === 0) built++;
     // 1 is an ordinary error; anything above it is a crash.
