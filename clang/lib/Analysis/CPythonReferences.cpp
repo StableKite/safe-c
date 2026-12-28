@@ -189,7 +189,7 @@ enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
-  IsNone, IsExactInt, IsExactTuple, AsDouble, AsInt64, SequenceSize, SequenceItem, ReadCharacter, UnicodeType, UTF8View, UTF8CString, WriteUTF8, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
+  IsNone, IsExactInt, IsExactTuple, AsDouble, AsInt64, SequenceSize, SequenceItem, ReadCharacter, UnicodeType, UTF8View, UTF8CString, WriteUTF8, WriteUTF16, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
   ObjectModuleReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean
 };
 
@@ -256,6 +256,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::UTF8CString;
   if (hasMarker(Function, "safe_cxx.cpython.write_utf8"))
     return AdapterKind::WriteUTF8;
+  if (hasMarker(Function, "safe_cxx.cpython.write_utf16"))
+    return AdapterKind::WriteUTF16;
   if (hasMarker(Function, "safe_cxx.cpython.make_bytes"))
     return AdapterKind::MakeBytes;
   if (hasMarker(Function, "safe_cxx.cpython.bytes_view"))
@@ -3421,14 +3423,14 @@ static const DeclRefExpr *builtinException(const Expr *Input, const ASTContext &
   }) ? Reference : nullptr;
 }
 
-static bool isStandardCharTraits(QualType Type, const ASTContext &Ctx) {
+static bool isStandardCharTraits(QualType Type, const ASTContext &Ctx, QualType Char = {}) {
   const SourceManager &SM = Ctx.getSourceManager();
   const auto *Traits = dyn_cast_or_null<ClassTemplateSpecializationDecl>(Type->getAsCXXRecordDecl());
   return Traits && Traits->getIdentifier() && Traits->getName() == "char_traits" &&
          Traits->isInStdNamespace() && SM.isInSystemHeader(SM.getSpellingLoc(Traits->getLocation())) &&
          Traits->getTemplateArgs().size() == 1 &&
          Traits->getTemplateArgs()[0].getKind() == TemplateArgument::Type &&
-         Ctx.hasSameType(Traits->getTemplateArgs()[0].getAsType(), Ctx.CharTy);
+         Ctx.hasSameType(Traits->getTemplateArgs()[0].getAsType(), Char.isNull() ? Ctx.CharTy : Char);
 }
 
 static const CXXMemberCallExpr *checkedCString(const Expr *Expression, const ParmVarDecl *Parameter,
@@ -4508,6 +4510,96 @@ static bool proveCopyFromView(const FunctionDecl &Fn, const CompoundStmt &Body, 
   return true;
 }
 
+// UTF-16 decoding consumes exactly two representation bytes per code unit
+// and returns a fresh Unicode claim. The temporary byte order cannot escape.
+static bool proveWriteUTF16(const FunctionDecl &Fn, const CompoundStmt &Body,
+                             llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto &Ctx = Fn.getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  if (Fn.getNumParams() != 1 || Body.size() != 6 || !isCPythonPointer(Fn.getReturnType(), SM, "_object"))
+    return false;
+  const auto *Input = Fn.getParamDecl(0);
+  const auto *View = systemStdType(Input->getType(), "basic_string_view", SM);
+  if (!View || View->getTemplateArgs().size() != 2 || View->getTemplateArgs()[0].getKind() != TemplateArgument::Type ||
+      View->getTemplateArgs()[1].getKind() != TemplateArgument::Type ||
+      !Ctx.hasSameType(View->getTemplateArgs()[0].getAsType(), Ctx.Char16Ty) ||
+      !isStandardCharTraits(View->getTemplateArgs()[1].getAsType(), Ctx, Ctx.Char16Ty) ||
+      Ctx.getTypeSizeInChars(Ctx.Char16Ty).getQuantity() != 2)
+    return false;
+
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Limit = localConstant(Items[1]);
+  const auto *Length = localConstant(Items[2]);
+  const auto *Size = Length ? checkedBufferMember(Length->getInit(), Input, *View, "size", SM) : nullptr;
+  if (!Attached || !Limit || !Limit->isConstexpr() || !Length || !Size ||
+      !Ctx.hasSameType(Size->getType(), Ctx.getSizeType()) ||
+      !Ctx.hasSameType(Length->getType().getUnqualifiedType(), Ctx.getSizeType()) ||
+      !Ctx.hasSameType(Limit->getType().getUnqualifiedType(), Ctx.getSizeType()))
+    return false;
+
+  const auto *Guard = dyn_cast<IfStmt>(Items[3]);
+  const auto *Compare = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *Failure = Guard ? directCall(returnedValue(Guard->getThen())) : nullptr;
+  const auto *Handler = Failure ? Failure->getDirectCallee() : nullptr;
+  if (!Compare || Compare->getOpcode() != BO_GT || directVariable(Compare->getLHS()) != Length ||
+      directVariable(Compare->getRHS()) != Limit || !Handler ||
+      adapterKind(*Handler) != AdapterKind::ErrorIndicator || !hasProvenCPythonAdapter(*Handler) ||
+      !Ctx.hasSameType(Failure->getType(), Fn.getReturnType()))
+    return false;
+
+  const auto *Order = localVariable(Items[4]);
+  Expr::EvalResult Endian;
+  const int ExpectedEndian = Ctx.getTargetInfo().isBigEndian() ? 1 : -1;
+  if (!Order || !Ctx.hasSameType(Order->getType(), Ctx.IntTy) || !Order->getInit() ||
+      !Order->getInit()->EvaluateAsInt(Endian, Ctx) || Endian.Val.getInt().getSExtValue() != ExpectedEndian)
+    return false;
+  const auto *Decode = directCall(returnedValue(Items[5]));
+  if (!Decode || Decode->getNumArgs() != 4 || !fromCPython(*Decode, Ctx, "unicodeobject.h") ||
+      Decode->getDirectCallee()->getName() != "PyUnicode_DecodeUTF16" ||
+      !Ctx.hasSameType(Decode->getType(), Fn.getReturnType()))
+    return false;
+
+  const auto *InputArg = dyn_cast<ConditionalOperator>(Decode->getArg(0)->IgnoreParenImpCasts());
+  const auto *Zero = InputArg ? dyn_cast<BinaryOperator>(InputArg->getCond()->IgnoreParenImpCasts()) : nullptr;
+  const auto *Empty = InputArg ? dyn_cast<StringLiteral>(InputArg->getTrueExpr()->IgnoreParenImpCasts()) : nullptr;
+  const auto *Bytes = InputArg ? dyn_cast<CXXReinterpretCastExpr>(InputArg->getFalseExpr()->IgnoreParenImpCasts()) : nullptr;
+  const auto *Data = Bytes ? checkedBufferMember(Bytes->getSubExpr(), Input, *View, "data", SM) : nullptr;
+  if (!Zero || Zero->getOpcode() != BO_EQ || directVariable(Zero->getLHS()) != Length ||
+      !isInteger(Zero->getRHS(), 0) || !Empty || !Empty->isOrdinary() || Empty->getLength() || !Data ||
+      !Ctx.hasSameType(Data->getType(), Ctx.getPointerType(Ctx.Char16Ty.withConst())) ||
+      !Ctx.hasSameType(Bytes->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())))
+    return false;
+
+  const QualType SignedSize = Decode->getDirectCallee()->getParamDecl(1)->getType();
+  const auto *Signed = dyn_cast<CXXStaticCastExpr>(Decode->getArg(1)->IgnoreParenImpCasts());
+  const auto *Product = Signed ? dyn_cast<BinaryOperator>(Signed->getSubExpr()->IgnoreParenImpCasts()) : nullptr;
+  const auto *Width = Product ? dyn_cast<UnaryExprOrTypeTraitExpr>(Product->getRHS()->IgnoreParenImpCasts()) : nullptr;
+  Expr::EvalResult Max;
+  if (!SignedSize->isSignedIntegerType() || !Signed || !Ctx.hasSameType(Signed->getType(), SignedSize) ||
+      !Product || Product->getOpcode() != BO_Mul || directVariable(Product->getLHS()) != Length ||
+      !Width || Width->getKind() != UETT_SizeOf || !Width->isArgumentType() ||
+      !Ctx.hasSameType(Width->getArgumentType(), Ctx.Char16Ty) ||
+      !Limit->getInit()->EvaluateAsInt(Max, Ctx) || Max.Val.getInt().isNegative() ||
+      Max.Val.getInt().getActiveBits() + 1 >= Ctx.getIntWidth(SignedSize))
+    return false;
+
+  const auto *Errors = dyn_cast<StringLiteral>(Decode->getArg(2)->IgnoreParenImpCasts());
+  const auto *Slot = addressExpression(Decode->getArg(3));
+  if (!Errors || !Errors->isOrdinary() || Errors->getString() != "surrogatepass" ||
+      !Slot || directVariable(Slot->getSubExpr()) != Order)
+    return false;
+  Operations.insert(Attached);
+  Operations.insert(Size);
+  Operations.insert(Failure);
+  Operations.insert(Data);
+  Operations.insert(Bytes);
+  Operations.insert(Signed);
+  Operations.insert(Slot);
+  Operations.insert(Decode);
+  return true;
+}
+
 static bool cpythonMacro(SourceLocation Loc, StringRef Header, StringRef Name, const ASTContext &Ctx) {
   const SourceManager &SM = Ctx.getSourceManager();
   return Loc.isMacroID() && inCPythonHeaders(SM, Loc, Header) &&
@@ -5169,6 +5261,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveUTF8CString(Function, *Body, Operations) != nullptr;
   if (Kind == AdapterKind::ReadCharacter)
     return proveReadCharacter(Function, *Body, Operations);
+  if (Kind == AdapterKind::WriteUTF16)
+    return proveWriteUTF16(Function, *Body, Operations);
   if (Kind == AdapterKind::MakeBytes || Kind == AdapterKind::WriteUTF8)
     return proveCopyFromView(Function, *Body, Kind, Operations);
   if (Kind == AdapterKind::BytesView)
@@ -5224,6 +5318,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::UTF8View:
   case AdapterKind::UTF8CString:
   case AdapterKind::WriteUTF8:
+  case AdapterKind::WriteUTF16:
   case AdapterKind::ReadCharacter:
   case AdapterKind::MakeBytes:
   case AdapterKind::BytesView:
@@ -5310,7 +5405,7 @@ bool hasIndependentClaimResult(const CallExpr &Call) {
   if ((Kind == AdapterKind::CallOne || Kind == AdapterKind::MethodNoArgs ||
        Kind == AdapterKind::Allocate || Kind == AdapterKind::ReferenceRelease ||
        Kind == AdapterKind::NoneReference || Kind == AdapterKind::WriteAddressCapsule || Kind == AdapterKind::WriteBoolean ||
-       Kind == AdapterKind::WriteUTF8) &&
+       Kind == AdapterKind::WriteUTF8 || Kind == AdapterKind::WriteUTF16) &&
       hasProvenCPythonAdapter(*Callee))
     return true;
   const auto *Method = dyn_cast<CXXMethodDecl>(Callee);
@@ -5328,7 +5423,9 @@ bool provesIndependentClaimResult(const FunctionDecl &Function,
   const AdapterKind Kind = adapterKind(Function);
   if ((Kind == AdapterKind::NoneReference || Kind == AdapterKind::WriteAddressCapsule || Kind == AdapterKind::WriteBoolean ||
        (Kind == AdapterKind::WriteUTF8 && fromCPython(Call, Function.getASTContext(), "unicodeobject.h") &&
-        Call.getDirectCallee()->getName() == "PyUnicode_FromStringAndSize")) &&
+        Call.getDirectCallee()->getName() == "PyUnicode_FromStringAndSize") ||
+       (Kind == AdapterKind::WriteUTF16 && fromCPython(Call, Function.getASTContext(), "unicodeobject.h") &&
+        Call.getDirectCallee()->getName() == "PyUnicode_DecodeUTF16")) &&
       isCPythonPointer(Call.getType(), Function.getASTContext().getSourceManager(), "_object"))
     return proveAdapter(Function, Operations) && Operations.contains(&Call);
   if (!hasIndependentClaimResult(Call))
