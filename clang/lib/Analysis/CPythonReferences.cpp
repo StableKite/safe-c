@@ -188,7 +188,7 @@ bool hasMarker(const Decl &D, StringRef Key) {
 enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
-  ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
+  ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError, PublishExportNames,
   IsNone, IsExactInt, IsExactTuple, AsDouble, AsInt64, SequenceSize, SequenceItem, ReadCharacter, UnicodeType, UTF8View, UTF8CString, WriteUTF8, WriteUTF16, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
   ObjectModuleReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean
 };
@@ -222,6 +222,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::GetAttribute;
   if (hasMarker(Function, "safe_cxx.cpython.raise_error"))
     return AdapterKind::RaiseError;
+  if (hasMarker(Function, "safe_cxx.cpython.publish_export_names"))
+    return AdapterKind::PublishExportNames;
   if (hasMarker(Function, "safe_cxx.cpython.is_none"))
     return AdapterKind::IsNone;
   if (hasMarker(Function, "safe_cxx.cpython.is_exact_int"))
@@ -5202,6 +5204,148 @@ static bool proveModuleMember(const FunctionDecl &Fn, const CompoundStmt &Body,
   return true;
 }
 
+static bool returnsRegistrationFailure(const Stmt *Item, const ASTContext &Ctx) {
+  if (const auto *Block = dyn_cast_or_null<CompoundStmt>(Item))
+    Item = Block->size() == 1 ? Block->body_front() : nullptr;
+  const auto *Value = Item ? returnedValue(Item) : nullptr;
+  const auto Number = Value ? Value->getIntegerConstantExpr(Ctx) : std::nullopt;
+  return Number && Number->isSigned() && Number->isAllOnes();
+}
+
+static const CXXConstructExpr *exportClaimConstruction(const VarDecl *Variable,
+                                                       const CXXRecordDecl *Owner,
+                                                       QualType Claim) {
+  const auto *Init = Variable && Variable->getInit()
+                         ? dyn_cast<CXXConstructExpr>(Variable->getInit()->IgnoreImplicit())
+                         : nullptr;
+  return Init && Init->getNumArgs() == 1 && Init->getType()->getAsCXXRecordDecl() == Owner &&
+                 ownerMethod(*Init->getConstructor(), Claim) == OwnerMethod::Adopt
+             ? Init : nullptr;
+}
+
+static const CXXMemberCallExpr *exportClaimGuard(const Stmt *Item, const VarDecl *Variable,
+                                                const CXXRecordDecl *Owner, QualType Claim,
+                                                const ASTContext &Ctx) {
+  const auto *Guard = dyn_cast<IfStmt>(Item);
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  if (!Test || Test->getOpcode() != BO_EQ || !isNullLiteral(Test->getRHS()) ||
+      !returnsRegistrationFailure(Guard->getThen(), Ctx))
+    return nullptr;
+  return readOwnedReference(Test->getLHS(), Variable, Owner, Claim);
+}
+
+static bool provePublishExportNames(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                    llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  if (Fn.getNumParams() != 2 || Body.size() != 8 || !Ctx.hasSameType(Fn.getReturnType(), Ctx.IntTy))
+    return false;
+  const auto *Module = Fn.getParamDecl(0);
+  const auto *Names = Fn.getParamDecl(1);
+  const auto Claim = Module->getType();
+  const auto *List = systemStdType(Names->getType(), "initializer_list", SM);
+  if (!isCPythonPointer(Claim, SM, "_object") || !List || List->getTemplateArgs().size() != 1 ||
+      List->getTemplateArgs()[0].getKind() != TemplateArgument::Type)
+    return false;
+  const auto Element = List->getTemplateArgs()[0].getAsType();
+
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Count = localConstant(Items[1]);
+  const auto *Size = Count ? checkedBufferMember(Count->getInit(), Names, *List, "size", SM) : nullptr;
+  const auto *Limit = dyn_cast<IfStmt>(Items[2]);
+  const auto *Compare = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Limit));
+  const auto *Failure = Limit ? dyn_cast<CompoundStmt>(Limit->getThen()) : nullptr;
+  const auto *Void = Failure && Failure->size() == 2 ? dyn_cast<CStyleCastExpr>(Failure->body_front()) : nullptr;
+  const auto *MemoryError = Void && Void->getCastKind() == CK_ToVoid ? directCall(Void->getSubExpr()) : nullptr;
+  const auto *ErrorHandler = MemoryError ? MemoryError->getDirectCallee() : nullptr;
+  if (!Attached || !Size || !Ctx.hasSameType(Size->getType(), Ctx.getSizeType()) ||
+      !Compare || Compare->getOpcode() != BO_GT || directVariable(Compare->getLHS()) != Count ||
+      !ErrorHandler || adapterKind(*ErrorHandler) != AdapterKind::ErrorIndicator ||
+      !hasProvenCPythonAdapter(*ErrorHandler) || !returnsRegistrationFailure(Failure->body_back(), Ctx))
+    return false;
+
+  const auto *Exports = localConstant(Items[3]);
+  const auto *Owner = Exports ? Exports->getType()->getAsCXXRecordDecl() : nullptr;
+  const auto *Init = Owner && isProvenOwner(*Owner) ? exportClaimConstruction(Exports, Owner, Claim) : nullptr;
+  const auto *Allocate = Init ? directCall(Init->getArg(0)) : nullptr;
+  if (!Allocate || !fromCPython(*Allocate, Ctx, "tupleobject.h") ||
+      Allocate->getDirectCallee()->getName() != "PyTuple_New" || Allocate->getNumArgs() != 1 ||
+      !Ctx.hasSameType(Allocate->getType(), Claim))
+    return false;
+  const auto *Length = dyn_cast<CXXStaticCastExpr>(Allocate->getArg(0)->IgnoreParenImpCasts());
+  const auto Maximum = Compare->getRHS()->getIntegerConstantExpr(Ctx);
+  if (!Length || !Length->getType()->isSignedIntegerType() ||
+      directVariable(Length->getSubExpr()) != Count || !Maximum || Maximum->isNegative() ||
+      Maximum->getActiveBits() >= Ctx.getIntWidth(Length->getType()))
+    return false;
+  const auto *TupleCheck = exportClaimGuard(Items[4], Exports, Owner, Claim, Ctx);
+  const auto *Index = localVariable(Items[5]);
+  if (!TupleCheck || !Index || !Ctx.hasSameType(Index->getType(), Length->getType()) ||
+      !Index->getInit() || !isInteger(Index->getInit(), 0))
+    return false;
+
+  const auto *Loop = dyn_cast<CXXForRangeStmt>(Items[6]);
+  const auto *Name = Loop && !Loop->getInit() && directVariable(Loop->getRangeInit()) == Names
+                         ? Loop->getLoopVariable() : nullptr;
+  const auto *LoopBody = Name ? dyn_cast<CompoundStmt>(Loop->getBody()) : nullptr;
+  if (!Name || !Ctx.hasSameType(Name->getType(), Element.withConst()) || !LoopBody ||
+      LoopBody->size() != 3)
+    return false;
+  const auto LoopItems = LoopBody->body_begin();
+  const auto *Item = localVariable(LoopItems[0]);
+  const auto *ItemInit = exportClaimConstruction(Item, Owner, Claim);
+  const auto *Text = ItemInit ? directCall(ItemInit->getArg(0)) : nullptr;
+  const auto *Writer = Text ? Text->getDirectCallee() : nullptr;
+  const auto *TextCheck = exportClaimGuard(LoopItems[1], Item, Owner, Claim, Ctx);
+  if (!Writer || adapterKind(*Writer) != AdapterKind::WriteUTF8 ||
+      !hasProvenCPythonAdapter(*Writer) || Text->getNumArgs() != 1 || !TextCheck)
+    return false;
+  const Expr *NameArgument = Text->getArg(0)->IgnoreImplicit();
+  if (const auto *Copy = dyn_cast<CXXConstructExpr>(NameArgument)) {
+    if (Copy->getNumArgs() != 1 || !Copy->getConstructor()->isCopyConstructor() ||
+        !Copy->getConstructor()->isDefaulted() || !Ctx.hasSameType(Copy->getType(), Element))
+      return false;
+    NameArgument = Copy->getArg(0);
+  }
+  if (directVariable(NameArgument) != Name)
+    return false;
+
+  const auto *SetGuard = dyn_cast<IfStmt>(LoopItems[2]);
+  const auto *SetTest = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(SetGuard));
+  const auto *Set = SetTest ? directCall(SetTest->getLHS()) : nullptr;
+  if (!SetTest || SetTest->getOpcode() != BO_LT || !isInteger(SetTest->getRHS(), 0) ||
+      !returnsRegistrationFailure(SetGuard->getThen(), Ctx) || !Set ||
+      !fromCPython(*Set, Ctx, "tupleobject.h") ||
+      Set->getDirectCallee()->getName() != "PyTuple_SetItem" || Set->getNumArgs() != 3)
+    return false;
+  const auto *Tuple = readOwnedReference(Set->getArg(0), Exports, Owner, Claim);
+  const auto *Increment = dyn_cast<UnaryOperator>(Set->getArg(1)->IgnoreParenImpCasts());
+  const auto *Release = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Set->getArg(2)));
+  const auto *ReleaseMethod = Release ? Release->getMethodDecl() : nullptr;
+  if (!Tuple || !Increment || Increment->getOpcode() != UO_PostInc ||
+      directVariable(Increment->getSubExpr()) != Index || !ReleaseMethod ||
+      ReleaseMethod->getParent()->getCanonicalDecl() != Owner->getCanonicalDecl() ||
+      ownerMethod(*ReleaseMethod, Claim) != OwnerMethod::Release ||
+      Release->getNumArgs() || directVariable(Release->getImplicitObjectArgument()) != Item)
+    return false;
+
+  const auto *Publish = directCall(returnedValue(Items[7]));
+  const auto *Publisher = Publish ? Publish->getDirectCallee() : nullptr;
+  if (!Publisher || adapterKind(*Publisher) != AdapterKind::ModuleMember ||
+      !hasProvenCPythonAdapter(*Publisher) || Publish->getNumArgs() != 2 ||
+      directVariable(Publish->getArg(0)) != Module || directVariable(Publish->getArg(1)) != Exports)
+    return false;
+
+  // The range's size bounds the index, and the tuple is local until every
+  // entry has received its own Unicode reference. The setter consumes that
+  // reference even when it fails, leaving the tuple owner to clean up.
+  const Expr *Verified[] = {Attached, Size, MemoryError, Allocate, Init, TupleCheck, ItemInit,
+                            Text, TextCheck, Tuple, Release, Set, Publish};
+  Operations.insert(std::begin(Verified), std::end(Verified));
+  return true;
+}
+
 static bool proveAdapter(const FunctionDecl &Function,
                          llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
@@ -5231,6 +5375,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveErrorIndicator(Function, *Body, Operations);
   if (Kind == AdapterKind::ModuleMember)
     return proveModuleMember(Function, *Body, Operations);
+  if (Kind == AdapterKind::PublishExportNames)
+    return provePublishExportNames(Function, *Body, Operations);
   if (Kind == AdapterKind::DictionaryReference)
     return proveDictionaryReference(Function, *Body, Operations);
   if (Kind == AdapterKind::SetTypeAttribute)
@@ -5298,6 +5444,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::ModuleState:
   case AdapterKind::ErrorIndicator:
   case AdapterKind::ModuleMember:
+  case AdapterKind::PublishExportNames:
   case AdapterKind::DictionaryReference:
   case AdapterKind::SetTypeAttribute:
   case AdapterKind::GetAttribute:
