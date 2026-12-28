@@ -14,7 +14,11 @@ racy=$(bash "$H/judge.sh" "$H"/racy/*.c 2>/dev/null)
 echo "$racy" | grep -v "^REJECT" | sed 's/^/racy: /'
 seen=$(RACES_PLAIN=1 bash "$H/judge.sh" "$H"/racy/*.c 2>/dev/null)
 echo "$seen" | grep -v "^RACE" | sed 's/^/oracle: /'
-blind=$(bash "$H/judge.sh" "$H"/blind/p/*.c "$H"/blind2/p/*.c "$H"/blind3/p/*.c "$H"/blind4/p/*.c "$H"/blind5/p/*.c "$H"/blind6/p/*.c "$H"/blind7/p/*.c "$H"/blind8/p/*.c "$H"/blind9/p/*.c "$H"/blind10/p/*.c "$H"/blind11/p/*.c "$H"/blind12/p/*.c "$H"/blind13/p/*.c "$H"/blind14/p/*.c "$H"/blind16/p/*.c 2>/dev/null)
+# A few programs per judge, one judge per core: each program has its own folder and prints one short line. Only the order
+# changes. ThreadSanitizer finds a race from missing synchronization, so a busy machine doesn't hide it.
+jobs=$(getconf _NPROCESSORS_ONLN)
+blind=$(printf '%s\0' "$H"/blind/p/*.c "$H"/blind2/p/*.c "$H"/blind3/p/*.c "$H"/blind4/p/*.c "$H"/blind5/p/*.c "$H"/blind6/p/*.c "$H"/blind7/p/*.c "$H"/blind8/p/*.c "$H"/blind9/p/*.c "$H"/blind10/p/*.c "$H"/blind11/p/*.c "$H"/blind12/p/*.c "$H"/blind13/p/*.c "$H"/blind14/p/*.c "$H"/blind16/p/*.c |
+  xargs -0 -n 5 -P "$jobs" bash "$H/judge.sh" 2>/dev/null)
 echo "$blind" | grep -E "^(HOLE|CRASH|NOTSAN|CHEAT)" | sed 's/^/blind: /'
 nblind=$(echo "$blind" | grep -c .); nbad=$(echo "$blind" | grep -cE "^(HOLE|CRASH|NOTSAN|CHEAT)")
 [ "$nblind" -ge 1369 ] && [ "$nbad" -eq 0 ] || bad=1
