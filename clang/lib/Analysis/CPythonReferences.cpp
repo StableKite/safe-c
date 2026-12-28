@@ -187,7 +187,7 @@ enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
-  IsNone, AsDouble, ReadCharacter, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
+  IsNone, AsDouble, ReadCharacter, UnicodeType, UTF8View, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
   ObjectModuleReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean
 };
 
@@ -236,6 +236,10 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::ExactBoolean;
   if (hasMarker(Function, "safe_cxx.cpython.write_boolean"))
     return AdapterKind::WriteBoolean;
+  if (hasMarker(Function, "safe_cxx.cpython.unicode_type"))
+    return AdapterKind::UnicodeType;
+  if (hasMarker(Function, "safe_cxx.cpython.utf8_view"))
+    return AdapterKind::UTF8View;
   if (hasMarker(Function, "safe_cxx.cpython.make_bytes"))
     return AdapterKind::MakeBytes;
   if (hasMarker(Function, "safe_cxx.cpython.bytes_view"))
@@ -3836,22 +3840,16 @@ static bool checksUnicodeType(const Stmt *Item, const VarDecl *Type, const ASTCo
   return true;
 }
 
-static bool proveReadCharacter(const FunctionDecl &Fn, const CompoundStmt &Body,
-                               llvm::SmallPtrSetImpl<const Expr *> &Operations) {
-  const ASTContext &Ctx = Fn.getASTContext();
+static const VarDecl *proveUnicodeTypePrefix(const ParmVarDecl *Input, const Stmt *const *Items,
+                                             const ASTContext &Ctx,
+                                             llvm::SmallPtrSetImpl<const Expr *> &Verified) {
   const SourceManager &SM = Ctx.getSourceManager();
-  if (Fn.getNumParams() != 4 || Body.size() != 12 || !Ctx.hasSameType(Fn.getReturnType(), Ctx.BoolTy) ||
-      !Ctx.hasSameType(Fn.getParamDecl(1)->getType(), Ctx.getLValueReferenceType(Ctx.CharTy)))
-    return false;
-  const auto *Input = Fn.getParamDecl(0);
-  const auto Items = Body.body_begin();
   const auto *Attached = attachmentCheck(Items[0], Ctx);
   if (!Attached || !isCPythonPointer(Input->getType(), SM, "_object") || !returnsFalseOnNull(Items[1], Input))
-    return false;
-  llvm::SmallPtrSet<const Expr *, 16> Verified;
+    return nullptr;
   const auto *Owner = retainLocalOwner(Items[2], Input, Ctx, Verified);
   if (!Owner)
-    return false;
+    return nullptr;
   const auto *Record = Owner->getType()->getAsCXXRecordDecl();
   const auto *Type = localConstant(Items[3]);
   const auto *Adopt = Type ? dyn_cast<CXXConstructExpr>(Type->getInit()->IgnoreImplicit()) : nullptr;
@@ -3861,11 +3859,49 @@ static bool proveReadCharacter(const FunctionDecl &Fn, const CompoundStmt &Body,
       !readOwnedReference(TypeCall->getArg(0), Owner, Record, Input->getType()) || !Ctx.hasSameType(TypeCall->getType(), Input->getType()) ||
       !Ctx.hasSameType(Type->getType(), Owner->getType()) ||
       ownerMethod(*Adopt->getConstructor(), TypeCall->getType()) != OwnerMethod::Adopt)
-    return false;
+    return nullptr;
   const auto *TypeObject = localConstant(Items[4]);
   const auto *ReadType = TypeObject ? readOwnedReference(TypeObject->getInit(), Type, Record, Input->getType()) : nullptr;
   if (!ReadType || !returnsFalseOnNull(Items[5], TypeObject) || !checksUnicodeType(Items[6], TypeObject, Ctx, Verified))
+    return nullptr;
+
+  Verified.insert(Attached);
+  Verified.insert(directCall(TypeCall->getArg(0)));
+  Verified.insert(TypeCall);
+  Verified.insert(Adopt);
+  Verified.insert(ReadType);
+  return Owner;
+}
+
+static bool proveUnicodeType(const FunctionDecl &Fn, const CompoundStmt &Body,
+                             llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  if (Fn.getNumParams() != 1 || Body.size() != 8 || !Ctx.hasSameType(Fn.getReturnType(), Ctx.BoolTy))
     return false;
+  const auto *Result = returnedValue(Body.body_back());
+  const auto *True = Result ? dyn_cast<CXXBoolLiteralExpr>(Result->IgnoreParenImpCasts()) : nullptr;
+  if (!True || !True->getValue())
+    return false;
+  llvm::SmallPtrSet<const Expr *, 16> Verified;
+  if (!proveUnicodeTypePrefix(Fn.getParamDecl(0), Body.body_begin(), Ctx, Verified))
+    return false;
+  Operations.insert(Verified.begin(), Verified.end());
+  return true;
+}
+
+static bool proveReadCharacter(const FunctionDecl &Fn, const CompoundStmt &Body,
+                               llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  if (Fn.getNumParams() != 4 || Body.size() != 12 || !Ctx.hasSameType(Fn.getReturnType(), Ctx.BoolTy) ||
+      !Ctx.hasSameType(Fn.getParamDecl(1)->getType(), Ctx.getLValueReferenceType(Ctx.CharTy)))
+    return false;
+  const auto *Input = Fn.getParamDecl(0);
+  const auto Items = Body.body_begin();
+  llvm::SmallPtrSet<const Expr *, 16> Verified;
+  const auto *Owner = proveUnicodeTypePrefix(Input, Items, Ctx, Verified);
+  if (!Owner)
+    return false;
+  const auto *Record = Owner->getType()->getAsCXXRecordDecl();
 
   const auto *SizeTest = falseReturnCondition(Items[7]);
   const auto *Size = SizeTest ? directCall(SizeTest->getLHS()) : nullptr;
@@ -3893,13 +3929,8 @@ static bool proveReadCharacter(const FunctionDecl &Fn, const CompoundStmt &Body,
     return false;
 
   Operations.insert(Verified.begin(), Verified.end());
-  Operations.insert(Attached);
-  Operations.insert(directCall(TypeCall->getArg(0)));
   Operations.insert(directCall(Size->getArg(0)));
   Operations.insert(directCall(Read->getArg(0)));
-  Operations.insert(TypeCall);
-  Operations.insert(Adopt);
-  Operations.insert(ReadType);
   Operations.insert(Size);
   Operations.insert(Read);
   return true;
@@ -4586,6 +4617,85 @@ static bool proveExactBytesGuard(const Stmt *Item, const VarDecl &Object,
   return true;
 }
 
+static bool returnsEmptyViewOnNull(const Stmt *Item, const VarDecl *Data, const CXXRecordDecl &View) {
+  const auto *Guard = dyn_cast<IfStmt>(Item);
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *Result = Guard ? returnedValue(Guard->getThen()) : nullptr;
+  const auto *Empty = Result ? dyn_cast<CXXConstructExpr>(Result->IgnoreImplicit()) : nullptr;
+  return Test && Test->getOpcode() == BO_EQ && directVariable(Test->getLHS()) == Data &&
+         isNullLiteral(Test->getRHS()) && Empty && Empty->getNumArgs() == 0 &&
+         Empty->getConstructor()->getParent()->getCanonicalDecl() == View.getCanonicalDecl();
+}
+
+static const CallExpr *proveUTF8View(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                    llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  if (Fn.getNumParams() != 2 || Body.size() != 8 ||
+      !Ctx.hasSameType(Fn.getParamDecl(1)->getType(), Ctx.getLValueReferenceType(Ctx.BoolTy)))
+    return nullptr;
+  const auto *Input = Fn.getParamDecl(0);
+  const auto *View = systemStdType(Fn.getReturnType(), "basic_string_view", SM);
+  if (!View || !Input->hasAttr<LifetimeBoundAttr>() || !isCPythonPointer(Input->getType(), SM, "_object") ||
+      View->getTemplateArgs().size() != 2 || View->getTemplateArgs()[0].getKind() != TemplateArgument::Type ||
+      View->getTemplateArgs()[1].getKind() != TemplateArgument::Type ||
+      !Ctx.hasSameType(View->getTemplateArgs()[0].getAsType(), Ctx.CharTy) ||
+      !isStandardCharTraits(View->getTemplateArgs()[1].getAsType(), Ctx))
+    return nullptr;
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Length = localVariable(Items[3]);
+  const auto *Data = localConstant(Items[4]);
+  const auto *Read = Data ? directCall(Data->getInit()) : nullptr;
+  if (!Attached || !returnsEmptyViewOnNull(Items[2], Input, *View) || !Length || !Length->getInit() ||
+      !isInteger(Length->getInit(), 0) || !Read || !fromCPython(*Read, Ctx, "unicodeobject.h") ||
+      Read->getDirectCallee()->getName() != "PyUnicode_AsUTF8AndSize" || Read->getNumArgs() != 2 ||
+      !Ctx.hasSameType(Read->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())) ||
+      directVariable(Read->getArg(0)) != Input || !returnsEmptyViewOnNull(Items[5], Data, *View))
+    return nullptr;
+  const auto SetsStatus = [&](const Stmt *Item, bool Expected) {
+    const auto *Assign = dyn_cast<BinaryOperator>(Item);
+    const auto *Value = Assign ? dyn_cast<CXXBoolLiteralExpr>(Assign->getRHS()->IgnoreParenImpCasts()) : nullptr;
+    return Assign && Assign->getOpcode() == BO_Assign && directVariable(Assign->getLHS()) == Fn.getParamDecl(1) &&
+           Value && Value->getValue() == Expected;
+  };
+  if (!SetsStatus(Items[1], false) || !SetsStatus(Items[6], true))
+    return nullptr;
+  const auto *LengthAddress = addressExpression(Read->getArg(1));
+  if (!LengthAddress || directVariable(LengthAddress->getSubExpr()) != Length ||
+      !Length->getType()->isSignedIntegerType() || Length->getType().hasQualifiers() ||
+      Ctx.getIntWidth(Length->getType()) > Ctx.getIntWidth(Ctx.getSizeType()))
+    return nullptr;
+  const Expr *Result = returnedValue(Body.body_back());
+  const auto *MakeView = Result ? dyn_cast<CXXConstructExpr>(Result->IgnoreImplicit()) : nullptr;
+  if (!MakeView || MakeView->getNumArgs() != 2 ||
+      MakeView->getConstructor()->getParent()->getCanonicalDecl() != View->getCanonicalDecl() ||
+      directVariable(MakeView->getArg(0)) != Data)
+    return nullptr;
+  const auto *Cast = dyn_cast<CXXStaticCastExpr>(MakeView->getArg(1)->IgnoreParenImpCasts());
+  if (!Cast || !Ctx.hasSameType(Cast->getType(), Ctx.getSizeType()) || directVariable(Cast->getSubExpr()) != Length)
+    return nullptr;
+  // The SDK's length is in bytes and is nonnegative on success. Its output
+  // slot is not the lifetime owner; the view exclusively borrows the input.
+  Operations.insert(Attached);
+  Operations.insert(LengthAddress);
+  Operations.insert(Read);
+  Operations.insert(MakeView);
+  Operations.insert(Cast);
+  return Read;
+}
+
+bool provesUTF8BufferBorrow(const FunctionDecl &Function, const CallExpr &Call) {
+  if (adapterKind(Function) != AdapterKind::UTF8View)
+    return false;
+  const auto *Callee = Call.getDirectCallee();
+  if (!Callee || !Callee->getIdentifier() || Callee->getName() != "PyUnicode_AsUTF8AndSize")
+    return false;
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
+  llvm::SmallPtrSet<const Expr *, 8> Operations;
+  return Body && proveUTF8View(Function, *Body, Operations) == &Call;
+}
+
 static bool proveBytesView(const FunctionDecl &Fn, const CompoundStmt &Body,
                             llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const ASTContext &Ctx = Fn.getASTContext();
@@ -4823,6 +4933,10 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveWriteAddressCapsule(Function, *Body, Operations);
   if (Kind == AdapterKind::ReadAddressCapsule)
     return proveReadAddressCapsule(Function, *Body, Operations);
+  if (Kind == AdapterKind::UnicodeType)
+    return proveUnicodeType(Function, *Body, Operations);
+  if (Kind == AdapterKind::UTF8View)
+    return proveUTF8View(Function, *Body, Operations) != nullptr;
   if (Kind == AdapterKind::ReadCharacter)
     return proveReadCharacter(Function, *Body, Operations);
   if (Kind == AdapterKind::MakeBytes)
@@ -4871,6 +4985,8 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::NoneReference:
   case AdapterKind::WriteAddressCapsule:
   case AdapterKind::ReadAddressCapsule:
+  case AdapterKind::UnicodeType:
+  case AdapterKind::UTF8View:
   case AdapterKind::ReadCharacter:
   case AdapterKind::MakeBytes:
   case AdapterKind::BytesView:

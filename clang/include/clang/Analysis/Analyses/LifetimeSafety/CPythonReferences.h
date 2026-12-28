@@ -57,6 +57,7 @@ bool hasProvenCPythonGCTraversal(const FunctionDecl &Function);
 bool hasProvenOwnedReturn(const FunctionDecl &Function);
 // The result's lifetime does not depend on argument or receiver storage.
 // This trait alone does not grant permission to adopt, drop or transfer it.
+bool provesUTF8BufferBorrow(const FunctionDecl &Function, const CallExpr &Call);
 bool hasIndependentClaimResult(const CallExpr &Call);
 bool provesIndependentClaimResult(const FunctionDecl &Function,
                                   const CallExpr &Call);
