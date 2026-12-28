@@ -37,6 +37,7 @@
 #include "clang/Analysis/AnalysisDeclContext.h"
 #include "clang/Analysis/CFG.h"
 #include "clang/Analysis/FlowSensitive/DataflowWorklist.h"
+#include "clang/Basic/Builtins.h"
 #include "clang/Basic/CharInfo.h"
 #include "clang/Basic/DiagnosticLex.h"
 #include "clang/Basic/DiagnosticSema.h"
@@ -6494,6 +6495,16 @@ public:
     // and only the listed ones are allowed. Safe C++ compiles a false
     // __builtin_assume and a reached __builtin_unreachable to a trap.
     if (FD->getBuiltinID() && !isTrusted(S, FD->getLocation())) {
+      if (FD->getBuiltinID() == Builtin::BI__builtin_is_aligned &&
+          Args.size() == 2 && Args[0]->getType()->isObjectPointerType()) {
+        const auto Align = Args[1]->getIntegerConstantExpr(S.Context);
+        if (Align && !Align->isNegative() && Align->isPowerOf2()) {
+          // Testing an address neither accesses the pointee nor retains it.
+          if (bufferCallVar(Args[0], "data"))
+            SizedBufferData.insert(Args[0]->IgnoreParenImpCasts());
+          return;
+        }
+      }
       if (!FD->getIdentifier() ||
           !(isAllowedLibraryFunctionName(FD->getName()) ||
             FD->getName() == "__builtin_assume" ||
