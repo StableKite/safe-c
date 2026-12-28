@@ -122,6 +122,8 @@ Operation operation(const FunctionDecl *FD, const ASTContext &Ctx) {
 }
 
 Operation operation(const CallExpr *Call, const ASTContext &Ctx) {
+  if (!Call)
+    return Operation::Unknown;
   const FunctionDecl *FD = Call->getDirectCallee();
   return FD && Call->getNumArgs() == FD->getNumParams() ? operation(FD, Ctx)
                                                         : Operation::Unknown;
@@ -187,7 +189,7 @@ enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
-  IsNone, AsDouble, ReadCharacter, UnicodeType, UTF8View, UTF8CString, WriteUTF8, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
+  IsNone, AsDouble, AsInt64, SequenceSize, SequenceItem, ReadCharacter, UnicodeType, UTF8View, UTF8CString, WriteUTF8, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
   ObjectModuleReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean
 };
 
@@ -224,6 +226,12 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::IsNone;
   if (hasMarker(Function, "safe_cxx.cpython.as_double"))
     return AdapterKind::AsDouble;
+  if (hasMarker(Function, "safe_cxx.cpython.as_int64"))
+    return AdapterKind::AsInt64;
+  if (hasMarker(Function, "safe_cxx.cpython.sequence_size"))
+    return AdapterKind::SequenceSize;
+  if (hasMarker(Function, "safe_cxx.cpython.sequence_item"))
+    return AdapterKind::SequenceItem;
   if (hasMarker(Function, "safe_cxx.cpython.read_character"))
     return AdapterKind::ReadCharacter;
   if (hasMarker(Function, "safe_cxx.cpython.none_reference"))
@@ -3588,21 +3596,28 @@ static bool returnsFalseOnNull(const Stmt *Item, const VarDecl *Value) {
          isNullLiteral(Test->getRHS());
 }
 
-static bool usesFloatErrorSentinel(const Expr *Value) {
+static bool usesNumberErrorSentinel(const Expr *Value, bool Int) {
   const auto *Minus = Value ? dyn_cast<UnaryOperator>(Value->IgnoreParenImpCasts()) : nullptr;
-  const auto *One = Minus ? dyn_cast<FloatingLiteral>(Minus->getSubExpr()->IgnoreParenImpCasts()) : nullptr;
-  return Minus && Minus->getOpcode() == UO_Minus && One && One->getValue().isExactlyValue(1.0);
+  if (!Minus || Minus->getOpcode() != UO_Minus)
+    return false;
+  const auto *Magnitude = Minus->getSubExpr()->IgnoreParenImpCasts();
+  if (Int)
+    return isInteger(Magnitude, 1);
+  const auto *One = dyn_cast<FloatingLiteral>(Magnitude);
+  return One && One->getValue().isExactlyValue(1.0);
 }
 
-static bool proveNumberConversion(const Stmt *const *Items, const VarDecl *Object,
-                                 const ASTContext &Ctx, llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+static bool proveNumberConversion(const FunctionDecl &Fn, const Stmt *const *Items,
+                                   const VarDecl *Object, bool Int, const ASTContext &Ctx,
+                                   llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   if (!nullClaimThrows(Items[3], Object))
     return false;
   const auto *Converted = localConstant(Items[4]);
   const auto *Convert = Converted ? directCall(Converted->getInit()) : nullptr;
-  if (!Convert || !fromCPython(*Convert, Ctx, "floatobject.h") ||
-      Convert->getDirectCallee()->getName() != "PyFloat_AsDouble" || Convert->getNumArgs() != 1 ||
-      !Ctx.hasSameType(Convert->getType(), Ctx.DoubleTy) || directVariable(Convert->getArg(0)) != Object)
+  if (!Convert || !fromCPython(*Convert, Ctx, Int ? "longobject.h" : "floatobject.h") ||
+      Convert->getDirectCallee()->getName() != (Int ? "PyLong_AsLongLong" : "PyFloat_AsDouble") ||
+      Convert->getNumArgs() != 1 || !Ctx.hasSameType(Convert->getType(), Int ? Ctx.LongLongTy : Ctx.DoubleTy) ||
+      directVariable(Convert->getArg(0)) != Object)
     return false;
   const auto *Guard = dyn_cast<IfStmt>(Items[5]);
   const auto *And = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
@@ -3614,10 +3629,20 @@ static bool proveNumberConversion(const Stmt *const *Items, const VarDecl *Objec
   const auto *FailureExpr = dyn_cast<Expr>(Guard->getThen());
   const auto *Failure = FailureExpr ? dyn_cast<CXXThrowExpr>(FailureExpr->IgnoreImplicit()) : nullptr;
   if (!Sentinel || Sentinel->getOpcode() != BO_EQ || directVariable(Sentinel->getLHS()) != Converted ||
-      !usesFloatErrorSentinel(Sentinel->getRHS()) || !Pending || Pending->getOpcode() != BO_NE ||
-      !isNullLiteral(Pending->getRHS()) || !Error || !Failure || !Failure->getSubExpr() ||
-      directVariable(returnedValue(Items[6])) != Converted)
+      !usesNumberErrorSentinel(Sentinel->getRHS(), Int) || !Pending || Pending->getOpcode() != BO_NE ||
+      !isNullLiteral(Pending->getRHS()) || !Error || !Failure || !Failure->getSubExpr())
     return false;
+  const auto *Result = returnedValue(Items[6]);
+  if (!Result)
+    return false;
+  if (Int) {
+    const auto *Cast = dyn_cast<CXXStaticCastExpr>(Result->IgnoreParenImpCasts());
+    if (!Cast || !Ctx.hasSameType(Cast->getType(), Fn.getReturnType()) ||
+        Ctx.getIntWidth(Convert->getType()) != 64 || directVariable(Cast->getSubExpr()) != Converted)
+      return false;
+  } else if (directVariable(Result) != Converted) {
+    return false;
+  }
   Operations.insert(Convert);
   Operations.insert(Error);
   return true;
@@ -3633,11 +3658,103 @@ static const CallExpr *checkedIsNone(const Stmt *Item, const VarDecl *Object,
   return Check;
 }
 
+static bool provesLegacyPythonVersion(const Stmt *Item, const ASTContext &Ctx);
+
+static bool throwsOnNegativeSize(const Stmt *Item, const VarDecl *Count) {
+  const auto *Guard = dyn_cast<IfStmt>(Item);
+  const auto *Compare = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *Expr = Guard ? dyn_cast<clang::Expr>(Guard->getThen()) : nullptr;
+  const auto *Throw = Expr ? dyn_cast<CXXThrowExpr>(Expr->IgnoreImplicit()) : nullptr;
+  return Compare && Compare->getOpcode() == BO_LT && directVariable(Compare->getLHS()) == Count &&
+         isInteger(Compare->getRHS(), 0) && Throw && Throw->getSubExpr();
+}
+
+static bool proveSequenceSize(const FunctionDecl &Fn, const Stmt *const *Items, const VarDecl *Object,
+                              llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto &Ctx = Fn.getASTContext();
+  if (!nullClaimThrows(Items[0], Object))
+    return false;
+  const auto *Count = localConstant(Items[1]);
+  const auto *Call = Count ? directCall(Count->getInit()) : nullptr;
+  const auto *Callee = Call ? Call->getDirectCallee() : nullptr;
+  if (!Callee || !Callee->getIdentifier() || Call->getNumArgs() != 1 ||
+      directVariable(Call->getArg(0)) != Object || !Call->getType()->isSignedIntegerType() ||
+      Ctx.getIntWidth(Call->getType()) > Ctx.getIntWidth(Fn.getReturnType()) ||
+      !throwsOnNegativeSize(Items[2], Count))
+    return false;
+  const auto Name = Callee->getName();
+  if (!((Name == "PyList_Size" && fromCPython(*Call, Ctx, "listobject.h")) ||
+        (Name == "PyTuple_Size" && fromCPython(*Call, Ctx, "tupleobject.h"))))
+    return false;
+  const auto *Result = returnedValue(Items[3]);
+  const auto *Cast = Result ? dyn_cast<CXXStaticCastExpr>(Result->IgnoreParenImpCasts()) : nullptr;
+  if (!Cast || !Ctx.hasSameType(Cast->getType(), Fn.getReturnType()) ||
+      directVariable(Cast->getSubExpr()) != Count)
+    return false;
+  Operations.insert(Call);
+  return true;
+}
+
+static bool proveSequenceItem(const FunctionDecl &Fn, const Stmt *const *Items, unsigned Count,
+                              const VarDecl *Object, llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto &Ctx = Fn.getASTContext();
+  if (!nullClaimThrows(*Items++, Object))
+    return false;
+  const bool LegacyList = Count == 5;
+  if (LegacyList && !provesLegacyPythonVersion(*Items++, Ctx))
+    return false;
+  const auto *Slot = localConstant(*Items++);
+  const auto *Lookup = Slot ? directCall(Slot->getInit()) : nullptr;
+  const auto *Getter = Lookup ? Lookup->getDirectCallee() : nullptr;
+  if (!Getter || !Getter->getIdentifier() || Lookup->getNumArgs() != 2 ||
+      !isCPythonPointer(Lookup->getType(), Ctx.getSourceManager(), "_object") ||
+      !Ctx.hasSameType(Fn.getParamDecl(1)->getType(), Getter->getParamDecl(1)->getType()) ||
+      directVariable(Lookup->getArg(0)) != Object || directVariable(Lookup->getArg(1)) != Fn.getParamDecl(1) ||
+      !nullClaimThrows(*Items++, Slot))
+    return false;
+  const auto Name = Getter->getName();
+  const bool Strong = Name == "PyList_GetItemRef";
+  if (LegacyList ? (Name != "PyList_GetItem" || !fromCPython(*Lookup, Ctx, "listobject.h"))
+                 : (Strong ? !fromCPython(*Lookup, Ctx, "listobject.h")
+                           : Name != "PyTuple_GetItem" || !fromCPython(*Lookup, Ctx, "tupleobject.h")))
+    return false;
+
+  const auto *Result = returnedValue(*Items);
+  const auto *Adopt = Result ? directCall(Result->IgnoreImplicit()) : nullptr;
+  const auto *Adopter = Adopt ? Adopt->getDirectCallee() : nullptr;
+  llvm::SmallPtrSet<const Expr *, 4> Verified;
+  if (!Adopter || Adopt->getNumArgs() != 1 || !Ctx.hasSameType(Adopt->getType(), Fn.getReturnType()) ||
+      adapterKind(*Adopter) != AdapterKind::ReferenceAdopt || !proveReferenceAdopt(*Adopter, Verified))
+    return false;
+  const Expr *Reference = Adopt->getArg(0);
+  if (!Strong) {
+    const auto *Retain = directCall(Reference);
+    if (operation(Retain, Ctx) != Operation::Retain || Retain->getNumArgs() != 1)
+      return false;
+    Reference = Retain->getArg(0);
+    if (directVariable(Reference) != Slot)
+      return false;
+    Operations.insert(Retain);
+  } else if (directVariable(Reference) != Slot) {
+    return false;
+  }
+  Operations.insert(Lookup);
+  Operations.insert(Adopt);
+  return true;
+}
+
 static bool proveScalarAdapter(const FunctionDecl &Fn, const CompoundStmt &Body, AdapterKind Kind,
                                llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const ASTContext &Ctx = Fn.getASTContext();
   const bool None = Kind == AdapterKind::IsNone;
-  if (Fn.getNumParams() != 1 || !Ctx.hasSameType(Fn.getReturnType(), None ? Ctx.BoolTy : Ctx.DoubleTy))
+  const bool Int = Kind == AdapterKind::AsInt64;
+  const bool Size = Kind == AdapterKind::SequenceSize;
+  const bool Item = Kind == AdapterKind::SequenceItem;
+  const auto Result = Fn.getReturnType();
+  if (Fn.getNumParams() != (Item ? 2 : 1) ||
+      (Int ? (!Result->isSignedIntegerType() || Ctx.getIntWidth(Result) != 64)
+           : Item ? !Result->isRecordType()
+                  : !Ctx.hasSameType(Result, None ? Ctx.BoolTy : Size ? Ctx.getSizeType() : Ctx.DoubleTy)))
     return false;
   auto Items = Body.body_begin();
   if (None && Body.size() == 3) {
@@ -3651,7 +3768,7 @@ static bool proveScalarAdapter(const FunctionDecl &Fn, const CompoundStmt &Body,
     Operations.insert(Check);
     return true;
   }
-  if (Body.size() != (None ? 5 : 7))
+  if (Body.size() != (None ? 5 : 7) && !(Item && Body.size() == 8))
     return false;
   const auto *Attached = attachmentCheck(Items[0], Ctx);
   const auto *Owner = localConstant(Items[1]);
@@ -3675,7 +3792,13 @@ static bool proveScalarAdapter(const FunctionDecl &Fn, const CompoundStmt &Body,
     if (!returnsFalseOnNull(Items[3], Object) || !Check)
       return false;
     Operations.insert(Check);
-  } else if (!proveNumberConversion(Items, Object, Ctx, Operations)) {
+  } else if (Size) {
+    if (!proveSequenceSize(Fn, Items + 3, Object, Operations))
+      return false;
+  } else if (Item) {
+    if (!proveSequenceItem(Fn, Items + 3, Body.size() - 3, Object, Operations))
+      return false;
+  } else if (!proveNumberConversion(Fn, Items, Object, Int, Ctx, Operations)) {
     return false;
   }
   Operations.insert(Attached);
@@ -5002,7 +5125,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveGetAttribute(Function, *Body, Operations);
   if (Kind == AdapterKind::RaiseError)
     return proveRaiseError(Function, *Body, Operations);
-  if (Kind == AdapterKind::IsNone || Kind == AdapterKind::AsDouble)
+  if (Kind == AdapterKind::IsNone || Kind == AdapterKind::AsDouble || Kind == AdapterKind::AsInt64 ||
+      Kind == AdapterKind::SequenceSize || Kind == AdapterKind::SequenceItem)
     return proveScalarAdapter(Function, *Body, Kind, Operations);
   if (Kind == AdapterKind::ExactBoolean)
     return proveExactBoolean(Function, *Body, Operations);
@@ -5063,6 +5187,9 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::RaiseError:
   case AdapterKind::IsNone:
   case AdapterKind::AsDouble:
+  case AdapterKind::AsInt64:
+  case AdapterKind::SequenceSize:
+  case AdapterKind::SequenceItem:
   case AdapterKind::ExactBoolean:
   case AdapterKind::WriteBoolean:
   case AdapterKind::NoneReference:
