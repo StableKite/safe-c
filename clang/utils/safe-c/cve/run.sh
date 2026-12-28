@@ -54,18 +54,19 @@ lim() { perl -e 'alarm 20; exec @ARGV' "$@"; }  # not timeout(1), which can hide
 code() { grep -m1 error: "$1" | grep -oE 'SC[0-9]{4}' | tail -1; }
 flagged() { grep -qE 'runtime error:|ERROR: AddressSanitizer' "$1"; }
 mkdir $T/magma
+jobs=$(getconf _NPROCESSORS_ONLN)
 awk -v d=$T/magma 'BEGIN{h="#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdint.h>\n#include <limits.h>\n#include <math.h>\n#ifdef PLAIN\n#include \"plain.h\"\n#endif\n#ifdef GOOD\n#undef GOOD\n#define GOOD 1\n#else\n#define GOOD 0\n#endif\n#ifndef UPSTREAM\n#define UPSTREAM 0\n#endif\n"} /^\/\/\/\//{f=d"/"$2".c"; printf "%s",h > f; next}{print > f}' "$H/magma.txt"
-while read -r id verdict where upstream; do
-  case "$id" in ''|'#'*) continue ;; esac
-  k=$((k + 1)); f=$T/magma/$id.c; got="missed"
-  [ -f $f ] || { echo "CHANGED  $id: not in magma.txt"; bad=1; continue; }
+# One case: prints its line, and says in $M/count what to count it as. It runs in the background, with a folder of its own.
+magma() { # id verdict where upstream
+  id=$1 verdict=$2 where=$3 upstream=$4 T=$M; f=$cases/$id.c; got="missed"
+  [ -f $f ] || { echo "CHANGED  $id: not in magma.txt"; echo bad >>$M/count; return; }
   if ! lim $C -fsafe-c -w -O2 $f -o $T/mb 2>$T/me; then got="rejected $(code $T/me)"
   else lim $T/mb >/dev/null 2>$T/merr; x=$?
     if trapped $x $T/merr; then got="stopped $(sed -n "s/^panicked in '\([^']*\)'.*/\1/p" $T/merr | head -1)"; else got="missed (exit $x)"; fi
   fi
   v="$(echo $verdict | tr a-z A-Z) $id: $where"; wrong=
   if [ "$got" != "$verdict $where" ]; then v="CHANGED  $id: expected $verdict $where, got $got"; wrong=1
-  elif [ $verdict = rejected ]; then rejected=$((rejected + 1)); else stopped=$((stopped + 1)); fi
+  else echo $verdict >>$M/count; fi
   { lim $C -fsafe-c -w -O2 -DGOOD $f -o $T/mg 2>/dev/null && lim $T/mg >/dev/null 2>&1; } || { v="$v; FIXED VERSION FAILS"; wrong=1; }
   if [ -n "$upstream" ]; then
     if lim $C -fsafe-c -w -O2 -DGOOD -DUPSTREAM=1 $f -o $T/mu 2>$T/me; then u=accepted; else u=$(code $T/me); fi
@@ -74,14 +75,31 @@ while read -r id verdict where upstream; do
   if [ -x "$PLAIN" ]; then
     if lim $PLAIN -w -DPLAIN -I"$H" -fsanitize=address,undefined $f -o $T/pb && lim $PLAIN -w -DPLAIN -DGOOD -I"$H" -fsanitize=address,undefined $f -o $T/pg; then
       lim $T/pb >/dev/null 2>$T/pberr
-      if flagged $T/pberr; then reported=$((reported + 1)); else v="$v; SANITIZERS DON'T REPORT THE BUG"; wrong=1; fi
+      if flagged $T/pberr; then echo reported >>$M/count; else v="$v; SANITIZERS DON'T REPORT THE BUG"; wrong=1; fi
       lim $T/pg >/dev/null 2>$T/pgerr && ! flagged $T/pgerr || { v="$v; FIXED VERSION FAILS AS PLAIN C"; wrong=1; }
     else v="$v; DOES NOT BUILD AS PLAIN C"; wrong=1; fi
   fi
-  echo "$v"; [ -z "$wrong" ] || bad=1
+  echo "$v"; [ -z "$wrong" ] || echo bad >>$M/count
+  echo done >>$M/count
+}
+cases=$T/magma; ids=
+while read -r id verdict where upstream; do
+  case "$id" in ''|'#'*) continue ;; esac
+  k=$((k + 1)); ids="$ids $id"; M=$T/case-$id; mkdir $M
+  while [ $(jobs -rp | wc -l) -ge $jobs ]; do sleep 0.05; done
+  magma "$id" "$verdict" "$where" "$upstream" >$M/out &
 done < "$H/magma-expect.txt"
+wait
+for id in $ids; do
+  M=$T/case-$id; cat $M/out
+  grep -qx bad $M/count && bad=1
+  grep -qx done $M/count || { echo "CHANGED  $id: did not finish"; bad=1; }
+  grep -qx rejected $M/count && rejected=$((rejected + 1))
+  grep -qx stopped $M/count && stopped=$((stopped + 1))
+  grep -qx reported $M/count && reported=$((reported + 1))
+done
 if [ -x "$PLAIN" ]; then ref="$reported reported by ASan or UBSan"; else ref="SANITIZER REFERENCE NOT RUN, no $PLAIN (set PLAIN_CC)"; bad=1; fi
 echo "$k magma programs: $rejected rejected, $stopped stopped, $ref"
 [ $k = 75 ] && [ $(ls $T/magma | wc -l) = 75 ] || { echo "expected 75 magma programs in magma.txt and magma-expect.txt"; bad=1; }
-rm -rf $T/magma $T/mb $T/mg $T/mu $T/pb $T/pg
+rm -rf $T/magma $T/case-*
 exit $bad
