@@ -487,9 +487,20 @@ APINotesManager::findAPINotesInDirs(SourceLocation Loc) {
       break;
     }
 
-    StringRef ParentPath = llvm::sys::path::parent_path(Path);
-    while (llvm::sys::path::stem(ParentPath) == "..")
+    // The parent as the path spells it: "a/b/../c" is in "a", so each ".."
+    // also drops the directory it leaves. Dropping only the ".." gave "a/b",
+    // and for "a/../a" (a header that includes "../a/x.h") gave "a" again:
+    // the walk met a directory twice, stopped, and recorded that no header
+    // in it has notes, whatever is in the directories above.
+    StringRef ParentPath = Path;
+    for (unsigned Up = 1; Up && !ParentPath.empty();) {
+      StringRef Name = llvm::sys::path::filename(ParentPath);
       ParentPath = llvm::sys::path::parent_path(ParentPath);
+      if (Name == "..")
+        ++Up;
+      else if (Name != ".")
+        --Up;
+    }
 
     Dir = ParentPath.empty() ? std::nullopt
                              : FileMgr.getOptionalDirectoryRef(ParentPath);
