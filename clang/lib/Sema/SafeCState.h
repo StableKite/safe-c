@@ -19,6 +19,7 @@
 #include "clang/Basic/SourceLocation.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -94,8 +95,17 @@ void checkSafeCTaggedAccess(Sema &S, Decl *Fn, Stmt *Body);
 /// Kinds of declarations and types without rules (end of translation unit).
 void checkSafeCDeclarations(Sema &S);
 
+class ParsedAttr;
+/// Safe C++: refuses a type attribute that has no rule (a calling convention,
+/// an address space, a vector type, 'noderef'), wherever it is written, once
+/// per place. True when it is refused.
+bool refuseSafeCXXTypeAttrWithoutRule(Sema &S, const ParsedAttr &AL);
+
 class SafeCState {
 public:
+  /// Where refuseSafeCXXTypeAttrWithoutRule already reported: one attribute is
+  /// seen both as part of the declaration and as part of its type.
+  llvm::DenseSet<unsigned> RefusedTypeAttrLocs;
   /// An `__unsafe` region (a statement or function carrying
   /// [[clang::suppress("safe-c")]]) and whether a safety diagnostic was
   /// suppressed in it; an unused one is reported at the end of the TU.

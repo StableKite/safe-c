@@ -12,6 +12,7 @@
 
 #include "DynamicCountPointerAssignmentAnalysis.h"
 #include "TreeTransform.h"
+#include "SafeCState.h"
 #include "SemaSafeCXX.h"
 #include "SemaSafeCBounds.h"
 #include "clang/AST/APValue.h"
@@ -4850,6 +4851,13 @@ static void handleLifetimeContractAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   IdentifierInfo *This = S.PP.getIdentifierInfo("this");
   SmallVector<const IdentifierInfo *, 8> Bindings;
   bool Bad = false;
+  // Each argument is a name; 'lifetimes(1, 2)' is parsed as two expressions.
+  for (unsigned I = 0; I < AL.getNumArgs(); ++I)
+    if (!AL.isArgIdent(I)) {
+      S.Diag(AL.getLoc(), diag::err_attribute_argument_n_type)
+          << AL << I + 1 << AANT_ArgumentIdentifier;
+      return;
+    }
   for (unsigned I = 0; I + 1 < AL.getNumArgs(); I += 2) {
     IdentifierLoc *T = AL.getArgAsIdent(I), *Src = AL.getArgAsIdent(I + 1);
     IdentifierInfo *TI = T->getIdentifierInfo(), *SI = Src->getIdentifierInfo();
@@ -9616,6 +9624,9 @@ ProcessDeclAttribute(Sema &S, Decl *D, const ParsedAttr &AL,
   // the call freed.
   // Set for an attribute only Safe C++ has rules for, so the refusal of
   // unlisted attributes below leaves it alone.
+  // A type attribute written on a declaration (a typedef, or a struct, where
+  // it is dropped without a word) never reaches the list for types.
+  refuseSafeCXXTypeAttrWithoutRule(S, AL);
   bool SafeCXXKnown = false;
   if (S.getLangOpts().SafeCXX &&
       !S.getSourceManager().isInSystemHeader(
@@ -9792,11 +9803,17 @@ ProcessDeclAttribute(Sema &S, Decl *D, const ParsedAttr &AL,
     case ParsedAttr::AT_SafeCPre:
       break;
     default:
-      // (Type attributes are checked where types are built.)
+      // (Type attributes have their own lists, where types are built.)
       if (!SafeCXXKnown && !AL.isTypeAttr() &&
-          AL.getKind() != ParsedAttr::UnknownAttribute)
+          AL.getKind() != ParsedAttr::UnknownAttribute) {
         S.SafeCDiag(AL.getLoc(), "attr-not-in-safe-c")
             << AL.getAttrName()->getName();
+        // A refused attribute's handler does not run: some assume a kind of
+        // declaration and crash on another ('swift_async_error' on a plain
+        // function).
+        if (!S.inSafeCUnsafeParse() && !S.isInSafeCUnsafeRegion(AL.getLoc()))
+          return;
+      }
       break;
     }
 

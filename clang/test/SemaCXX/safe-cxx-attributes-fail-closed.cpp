@@ -14,3 +14,8 @@ int undef(__attribute__((maybe_undef)) int n); // expected-error {{no rules for 
 [[noreturn]] void stop();
 struct Empty {};
 struct Holder { [[no_unique_address]] Empty e; int x = 0; };
+
+// Neither of these may crash the compiler: a refused attribute's handler does
+// not run, and 'lifetimes' takes names.
+__attribute__((swift_async_error(1))) int async_error(int n); // expected-error {{no rules for the attribute 'swift_async_error'}}
+__attribute__((lifetimes(1, 2))) int numbers(int n);          // expected-error {{'lifetimes' attribute requires parameter 1 to be an identifier}}

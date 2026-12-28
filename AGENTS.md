@@ -118,6 +118,7 @@ clang/utils/safe-c/check-all.sh --ci     # what the release build runs: all but 
 | `cxxreplay` | 111 real, fixed memory bugs from open source C++ projects, replayed: every bad program is refused or stopped at run time |
 | `effects` | A std member noted as keeping references valid does so under ASan |
 | `kinds` | Every statement and expression kind of Clang has a decision in `SafeCXXKinds.def` |
+| `attrs` | The attributes Safe C++ accepts are the list in `clang/utils/safe-cxx/attrs/accepted.txt`, and none crashes the compiler |
 | `cxxbounds` | A `__bounds_proven` Safe C++ function has no bounds trap left at `-O2` |
 | `asmtable` | No instruction allowed in inline assembly accesses memory or branches, by LLVM's own definitions |
 | `fingerprint` | The tool that compares two compilers over every program still sees a difference. Before landing a cleanup, run it with `--old=<clang>` |
