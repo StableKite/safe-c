@@ -3623,14 +3623,36 @@ static bool proveNumberConversion(const Stmt *const *Items, const VarDecl *Objec
   return true;
 }
 
+static const CallExpr *checkedIsNone(const Stmt *Item, const VarDecl *Object,
+                                     const ASTContext &Ctx) {
+  const auto *Check = directCall(returnedValue(Item));
+  if (!Check || !fromCPython(*Check, Ctx, "object.h") ||
+      Check->getDirectCallee()->getName() != "Py_IsNone" || Check->getNumArgs() != 1 ||
+      !Ctx.hasSameType(Check->getType(), Ctx.IntTy) || directVariable(Check->getArg(0)) != Object)
+    return nullptr;
+  return Check;
+}
+
 static bool proveScalarAdapter(const FunctionDecl &Fn, const CompoundStmt &Body, AdapterKind Kind,
                                llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const ASTContext &Ctx = Fn.getASTContext();
   const bool None = Kind == AdapterKind::IsNone;
-  if (Fn.getNumParams() != 1 || Body.size() != (None ? 5 : 7) ||
-      !Ctx.hasSameType(Fn.getReturnType(), None ? Ctx.BoolTy : Ctx.DoubleTy))
+  if (Fn.getNumParams() != 1 || !Ctx.hasSameType(Fn.getReturnType(), None ? Ctx.BoolTy : Ctx.DoubleTy))
     return false;
   auto Items = Body.body_begin();
+  if (None && Body.size() == 3) {
+    const auto *Object = Fn.getParamDecl(0);
+    const auto *Attached = attachmentCheck(Items[0], Ctx);
+    const auto *Check = checkedIsNone(Items[2], Object, Ctx);
+    if (!isCPythonPointer(Object->getType(), Ctx.getSourceManager(), "_object") ||
+        !Attached || !Check || !returnsFalseOnNull(Items[1], Object))
+      return false;
+    Operations.insert(Attached);
+    Operations.insert(Check);
+    return true;
+  }
+  if (Body.size() != (None ? 5 : 7))
+    return false;
   const auto *Attached = attachmentCheck(Items[0], Ctx);
   const auto *Owner = localConstant(Items[1]);
   const auto *Record = Owner ? Owner->getType()->getAsCXXRecordDecl() : nullptr;
@@ -3649,10 +3671,8 @@ static bool proveScalarAdapter(const FunctionDecl &Fn, const CompoundStmt &Body,
     return false;
 
   if (None) {
-    const auto *Check = directCall(returnedValue(Items[4]));
-    if (!returnsFalseOnNull(Items[3], Object) || !Check || !fromCPython(*Check, Ctx, "object.h") ||
-        Check->getDirectCallee()->getName() != "Py_IsNone" || Check->getNumArgs() != 1 ||
-        !Ctx.hasSameType(Check->getType(), Ctx.IntTy) || directVariable(Check->getArg(0)) != Object)
+    const auto *Check = checkedIsNone(Items[4], Object, Ctx);
+    if (!returnsFalseOnNull(Items[3], Object) || !Check)
       return false;
     Operations.insert(Check);
   } else if (!proveNumberConversion(Items, Object, Ctx, Operations)) {
