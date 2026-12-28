@@ -12,6 +12,7 @@ def main():
     parser.add_argument("sdk", type=Path)
     parser.add_argument("--free-threaded", action="store_true")
     parser.add_argument("--publication", action="store_true")
+    parser.add_argument("--list-lifetime", action="store_true")
     args = parser.parse_args()
     is_free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     expected_version = (3, 15) if args.free_threaded else (3, 12)
@@ -52,6 +53,14 @@ def main():
             ("TEST_FILENAME_INSTEAD", rejected),
             ("TEST_SHIFTED_ALIAS", rejected),
             ("TEST_WRONG_UTF8_MODE", rejected),
+        )))
+    if args.list_lifetime:
+        rejected = "an unproven CPython call or slot adapter"
+        matrix.append((fixture.with_name("cpython-list-lifetime-probe.cpp"), (
+            (None, None),
+            ("TEST_UNFILLED_LIST", rejected),
+            ("TEST_UNCHECKED_CALLBACK", rejected),
+            ("TEST_BORROWED_CLAIM", "construction of a CPython reference owner without a proven input claim"),
         )))
     for source, probes in matrix:
         for mode, defines in (("full", []), ("limited", [limited])):
