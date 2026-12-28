@@ -2010,6 +2010,19 @@ void FactsGenerator::handleAssignment(const Expr *TargetExpr,
   if (!LHSList)
     return;
 
+  // Safe C++: a reference to a view variable holds a copy of what the view
+  // borrowed when the reference was made, so `const string_view &r = sv;
+  // sv = s;` would leave r borrowing the old source. Assigning the view ends
+  // every reference into it instead. So does assigning a library container
+  // (s = "text", s = 7 through its own operator=): the old buffer may be
+  // freed. Raw pointers are left out: their assignment result is often
+  // tested (`(p = next()) != nullptr`).
+  auto EndReferencesIntoLHS = [&] {
+    if (AC.getASTContext().getLangOpts().SafeCXX &&
+        isa<DeclRefExpr>(LHSExpr) && LHSExpr->getType()->isRecordType())
+      invalidateViewContainer(LHSExpr, TargetExpr);
+  };
+
   if (!RHSList) {
     // RHS has no tracked origins (e.g., assigning a callable without origins
     // to std::function). Clear loans of the destination.
@@ -2017,6 +2030,9 @@ void FactsGenerator::handleAssignment(const Expr *TargetExpr,
          LHSInner = LHSInner->peelOuterOrigin())
       CurrentBlockFacts.push_back(
           FactMgr.createFact<KillOriginFact>(LHSInner->getOuterOriginID()));
+    // What is assigned borrows nothing, but the references into the old
+    // value still end.
+    EndReferencesIntoLHS();
     return;
   }
   // Kill the old loans of the destination origin and flow the new loans
@@ -2040,14 +2056,7 @@ void FactsGenerator::handleAssignment(const Expr *TargetExpr,
   if (OriginList *Result = getOriginsList(*TargetExpr);
       Result && LHSList && Result->getLength() == LHSList->getLength())
     flow(Result, LHSList, /*Kill=*/true);
-  // Safe C++: a reference to a view variable holds a copy of what the view
-  // borrowed when the reference was made, so `const string_view &r = sv;
-  // sv = s;` would leave r borrowing the old source. Assigning the view ends
-  // every reference into it instead. Raw pointers are left out: their
-  // assignment result is often tested (`(p = next()) != nullptr`).
-  if (AC.getASTContext().getLangOpts().SafeCXX && isa<DeclRefExpr>(LHSExpr) &&
-      LHSExpr->getType()->isRecordType())
-    invalidateViewContainer(LHSExpr, TargetExpr);
+  EndReferencesIntoLHS();
 }
 
 void FactsGenerator::handlePointerArithmetic(const BinaryOperator *BO) {
