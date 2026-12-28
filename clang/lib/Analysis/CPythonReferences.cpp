@@ -188,7 +188,7 @@ enum class AdapterKind {
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
   IsNone, AsDouble, ReadCharacter, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
-  ObjectModuleReference
+  ObjectModuleReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -226,6 +226,12 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::AsDouble;
   if (hasMarker(Function, "safe_cxx.cpython.read_character"))
     return AdapterKind::ReadCharacter;
+  if (hasMarker(Function, "safe_cxx.cpython.none_reference"))
+    return AdapterKind::NoneReference;
+  if (hasMarker(Function, "safe_cxx.cpython.write_address_capsule"))
+    return AdapterKind::WriteAddressCapsule;
+  if (hasMarker(Function, "safe_cxx.cpython.read_address_capsule"))
+    return AdapterKind::ReadAddressCapsule;
   if (hasMarker(Function, "safe_cxx.cpython.make_bytes"))
     return AdapterKind::MakeBytes;
   if (hasMarker(Function, "safe_cxx.cpython.bytes_view"))
@@ -4277,7 +4283,7 @@ static bool provesLegacyPythonVersion(const Stmt *Item, const ASTContext &Ctx) {
          isInteger(Minor->getRHS(), 13);
 }
 
-static const Stmt *protectedBytesRead(const CompoundStmt &Block, const VarDecl &Object,
+static const Stmt *protectedCPythonAccess(const CompoundStmt &Block, const VarDecl &Object,
                                       const ASTContext &Ctx,
                                       llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   auto Items = Block.body_begin();
@@ -4317,6 +4323,164 @@ static const Stmt *protectedBytesRead(const CompoundStmt &Block, const VarDecl &
   Operations.insert(LockBegin);
   Operations.insert(LockEnd);
   return Items[2];
+}
+
+static const DeclRefExpr *staticAddressCapsuleName(const Expr *Input, const ASTContext &Ctx) {
+  const auto *Reference = dyn_cast<DeclRefExpr>(Input->IgnoreParenImpCasts());
+  const auto *Name = Reference ? dyn_cast<VarDecl>(Reference->getDecl()) : nullptr;
+  const auto *Array = Name ? Ctx.getAsConstantArrayType(Name->getType()) : nullptr;
+  const auto *Init = Name ? Name->getAnyInitializer() : nullptr;
+  const auto *Literal = Init ? dyn_cast<StringLiteral>(Init->IgnoreParenImpCasts()) : nullptr;
+  if (!Name || !Name->hasGlobalStorage() || !Name->isConstexpr() || !Array ||
+      !Ctx.hasSameType(Array->getElementType(), Ctx.CharTy.withConst()) ||
+      !Literal || !Literal->isOrdinary() || Literal->getString() != "nb_handle")
+    return nullptr;
+  return Reference;
+}
+
+static bool proveNoneReference(const FunctionDecl &Fn, const CompoundStmt &Body,
+                               llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  if (Fn.getNumParams() != 0 || Body.size() != 2 || !isCPythonPointer(Fn.getReturnType(), Ctx.getSourceManager(), "_object"))
+    return false;
+  const auto *Attached = attachmentCheck(Body.body_front(), Ctx);
+  const auto *Claim = directCall(returnedValue(Body.body_back()));
+  if (!Attached || !Claim || Claim->getNumArgs() != 1 ||
+      !isCPythonPointer(Claim->getType(), SM, "_object"))
+    return false;
+  if (operation(Claim, Ctx) == Operation::Retain) {
+    const auto *Address = addressExpression(Claim->getArg(0));
+    const auto *Singleton = Address ? directVariable(Address->getSubExpr()) : nullptr;
+    if (!Singleton || !Singleton->getIdentifier() || Singleton->getName() != "_Py_NoneStruct" ||
+        !Singleton->hasExternalStorage() || !llvm::all_of(Singleton->redecls(), [&](const VarDecl *Decl) {
+          return inCPythonHeaders(SM, Decl->getLocation(), "object.h");
+        }))
+      return false;
+    Operations.insert(Address);
+    Operations.insert(Address->getSubExpr()->IgnoreParenImpCasts());
+  } else if (!fromCPython(*Claim, Ctx, "object.h") || Claim->getDirectCallee()->getName() != "Py_GetConstant" ||
+             !isInteger(Claim->getArg(0), 0)) {
+    return false;
+  }
+  Operations.insert(Attached);
+  Operations.insert(Claim);
+  return true;
+}
+
+static bool proveWriteAddressCapsule(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                     llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  if (Fn.getNumParams() != 1 || Body.size() != 3 || !isCPythonPointer(Fn.getReturnType(), Ctx.getSourceManager(), "_object"))
+    return false;
+  const auto *Input = Fn.getParamDecl(0);
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Guard = dyn_cast<IfStmt>(Items[1]);
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *Empty = Guard ? directCall(returnedValue(Guard->getThen())) : nullptr;
+  const auto *EmptyCallee = Empty ? Empty->getDirectCallee() : nullptr;
+  const auto *Claim = directCall(returnedValue(Items[2]));
+  if (!Attached || !Ctx.hasSameType(Input->getType(), Ctx.VoidPtrTy) || !Test ||
+      Test->getOpcode() != BO_EQ || directVariable(Test->getLHS()) != Input || !isNullLiteral(Test->getRHS()) ||
+      !EmptyCallee || Empty->getNumArgs() != 0 || adapterKind(*EmptyCallee) != AdapterKind::NoneReference ||
+      !Ctx.hasSameType(Empty->getType(), Fn.getReturnType()) || !hasProvenCPythonAdapter(*EmptyCallee) ||
+      !Claim || !fromCPython(*Claim, Ctx, "pycapsule.h") || Claim->getDirectCallee()->getName() != "PyCapsule_New" ||
+      Claim->getNumArgs() != 3 || directVariable(Claim->getArg(0)) != Input || !isNullLiteral(Claim->getArg(2)) ||
+      !isCPythonPointer(Claim->getType(), Ctx.getSourceManager(), "_object"))
+    return false;
+  const auto *Name = staticAddressCapsuleName(Claim->getArg(1), Ctx);
+  if (!Name)
+    return false;
+  // The result owns a Python reference. The payload is a caller-provided
+  // address with no destructor; its storage ownership is not transferred.
+  Operations.insert(Attached);
+  Operations.insert(Empty);
+  Operations.insert(Claim);
+  Operations.insert(Name);
+  return true;
+}
+
+static bool returnsTrue(const Stmt *Item) {
+  const auto *Result = returnedValue(Item);
+  const auto *True = Result ? dyn_cast<CXXBoolLiteralExpr>(Result->IgnoreParenImpCasts()) : nullptr;
+  return True && True->getValue();
+}
+
+static const CallExpr *capsuleNoneGuard(const Stmt *Item, const FunctionDecl &Fn, const ASTContext &Ctx) {
+  const auto *Guard = dyn_cast<IfStmt>(Item);
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *Block = Guard ? dyn_cast<CompoundStmt>(Guard->getThen()) : nullptr;
+  const auto *Set = Block && Block->size() == 2 ? dyn_cast<BinaryOperator>(Block->body_front()) : nullptr;
+  if (!Test || Test->getOpcode() != BO_LAnd || directVariable(Test->getLHS()) != Fn.getParamDecl(2) ||
+      !Set || Set->getOpcode() != BO_Assign || directVariable(Set->getLHS()) != Fn.getParamDecl(1) ||
+      !isNullLiteral(Set->getRHS()) || !returnsTrue(Block->body_back()))
+    return nullptr;
+  const auto *Check = directCall(Test->getRHS());
+  return Check && fromCPython(*Check, Ctx, "object.h") && Check->getDirectCallee()->getName() == "Py_IsNone" &&
+                 Check->getNumArgs() == 1 && directVariable(Check->getArg(0)) == Fn.getParamDecl(0) ? Check : nullptr;
+}
+
+static bool proveReadAddressCapsule(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                    llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  if (Fn.getNumParams() != 3 || (Body.size() != 8 && Body.size() != 9) ||
+      !Ctx.hasSameType(Fn.getReturnType(), Ctx.BoolTy) ||
+      !Ctx.hasSameType(Fn.getParamDecl(1)->getType(), Ctx.getLValueReferenceType(Ctx.VoidPtrTy)) ||
+      !Ctx.hasSameType(Fn.getParamDecl(2)->getType(), Ctx.BoolTy))
+    return false;
+  const auto Items = Body.body_begin();
+  const auto *Input = Fn.getParamDecl(0);
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *None = capsuleNoneGuard(Items[2], Fn, Ctx);
+  if (!Attached || !None || !isCPythonPointer(Input->getType(), Ctx.getSourceManager(), "_object") ||
+      !returnsFalseOnNull(Items[1], Input))
+    return false;
+  llvm::SmallPtrSet<const Expr *, 16> Verified;
+  const auto *Capture = Input->getAttr<LifetimeCaptureByAttr>();
+  if (!Capture || Capture->params_size() != 1 || Capture->params_begin()[0] != 1)
+    return false;
+  const auto *Payload = localVariable(Items[3]);
+  if (!Payload || !Ctx.hasSameType(Payload->getType(), Ctx.VoidPtrTy) ||
+      !isNullLiteral(Payload->getInit()))
+    return false;
+  const Stmt *Access = nullptr;
+  if (Body.size() == 9 && provesLegacyPythonVersion(Items[4], Ctx))
+    Access = Items[5];
+  if (Body.size() == 8)
+    if (const auto *Block = dyn_cast<CompoundStmt>(Items[4]))
+      Access = protectedCPythonAccess(*Block, *Input, Ctx, Verified);
+  const auto *Read = dyn_cast_or_null<BinaryOperator>(Access);
+  const auto *Choice = Read ? dyn_cast<ConditionalOperator>(Read->getRHS()->IgnoreParenImpCasts()) : nullptr;
+  if (!Read || Read->getOpcode() != BO_Assign || directVariable(Read->getLHS()) != Payload ||
+      !Choice || !isNullLiteral(Choice->getFalseExpr()))
+    return false;
+  const auto *Check = directCall(Choice->getCond());
+  const auto *Lookup = directCall(Choice->getTrueExpr());
+  if (!Check || !Lookup || !fromCPython(*Check, Ctx, "pycapsule.h") || !fromCPython(*Lookup, Ctx, "pycapsule.h") ||
+      Check->getDirectCallee()->getName() != "PyCapsule_IsValid" || Check->getNumArgs() != 2 ||
+      Lookup->getDirectCallee()->getName() != "PyCapsule_GetPointer" || Lookup->getNumArgs() != 2 ||
+      !Ctx.hasSameType(Lookup->getType(), Ctx.VoidPtrTy) ||
+      directVariable(Check->getArg(0)) != Input || directVariable(Lookup->getArg(0)) != Input)
+    return false;
+  const auto *CheckName = staticAddressCapsuleName(Check->getArg(1), Ctx);
+  const auto *LookupName = staticAddressCapsuleName(Lookup->getArg(1), Ctx);
+  const auto *Set = dyn_cast<BinaryOperator>(Items[Body.size() - 2]);
+  if (!CheckName || !LookupName || CheckName->getDecl() != LookupName->getDecl() ||
+      !returnsFalseOnNull(Items[Body.size() - 3], Payload) || !Set || Set->getOpcode() != BO_Assign ||
+      directVariable(Set->getLHS()) != Fn.getParamDecl(1) || directVariable(Set->getRHS()) != Payload ||
+      !returnsTrue(Body.body_back()))
+    return false;
+  // These operations validate the capsule container; they do not establish
+  // the provenance, size or lifetime of its opaque payload.
+  Operations.insert(Verified.begin(), Verified.end());
+  Operations.insert(Attached);
+  Operations.insert(None);
+  Operations.insert(Check);
+  Operations.insert(Lookup);
+  Operations.insert(CheckName);
+  Operations.insert(LookupName);
+  return true;
 }
 
 static bool proveExactBytesGuard(const Stmt *Item, const VarDecl &Object,
@@ -4407,7 +4571,7 @@ static bool proveBytesView(const FunctionDecl &Fn, const CompoundStmt &Body,
     Access = Items[ReadIndex + 1];
   else if (Body.size() == BaseSize)
     if (const auto *Block = dyn_cast<CompoundStmt>(Items[ReadIndex]))
-      Access = protectedBytesRead(*Block, *Object, Ctx, Verified);
+      Access = protectedCPythonAccess(*Block, *Object, Ctx, Verified);
   const auto *Assign = dyn_cast_or_null<BinaryOperator>(Access);
   const auto *API = Assign ? directCall(Assign->getRHS()) : nullptr;
   if (!Assign || Assign->getOpcode() != BO_Assign || directVariable(Assign->getLHS()) != Status ||
@@ -4584,6 +4748,12 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveRaiseError(Function, *Body, Operations);
   if (Kind == AdapterKind::IsNone || Kind == AdapterKind::AsDouble)
     return proveScalarAdapter(Function, *Body, Kind, Operations);
+  if (Kind == AdapterKind::NoneReference)
+    return proveNoneReference(Function, *Body, Operations);
+  if (Kind == AdapterKind::WriteAddressCapsule)
+    return proveWriteAddressCapsule(Function, *Body, Operations);
+  if (Kind == AdapterKind::ReadAddressCapsule)
+    return proveReadAddressCapsule(Function, *Body, Operations);
   if (Kind == AdapterKind::ReadCharacter)
     return proveReadCharacter(Function, *Body, Operations);
   if (Kind == AdapterKind::MakeBytes)
@@ -4627,6 +4797,9 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::RaiseError:
   case AdapterKind::IsNone:
   case AdapterKind::AsDouble:
+  case AdapterKind::NoneReference:
+  case AdapterKind::WriteAddressCapsule:
+  case AdapterKind::ReadAddressCapsule:
   case AdapterKind::ReadCharacter:
   case AdapterKind::MakeBytes:
   case AdapterKind::BytesView:
@@ -4711,7 +4884,8 @@ bool hasIndependentClaimResult(const CallExpr &Call) {
   }
   AdapterKind Kind = adapterKind(*Callee);
   if ((Kind == AdapterKind::CallOne || Kind == AdapterKind::MethodNoArgs ||
-       Kind == AdapterKind::Allocate || Kind == AdapterKind::ReferenceRelease) &&
+       Kind == AdapterKind::Allocate || Kind == AdapterKind::ReferenceRelease ||
+       Kind == AdapterKind::NoneReference || Kind == AdapterKind::WriteAddressCapsule) &&
       hasProvenCPythonAdapter(*Callee))
     return true;
   const auto *Method = dyn_cast<CXXMethodDecl>(Callee);
@@ -4725,10 +4899,14 @@ bool hasIndependentClaimResult(const CallExpr &Call) {
 
 bool provesIndependentClaimResult(const FunctionDecl &Function,
                                   const CallExpr &Call) {
+  llvm::SmallPtrSet<const Expr *, 8> Operations;
+  const AdapterKind Kind = adapterKind(Function);
+  if ((Kind == AdapterKind::NoneReference || Kind == AdapterKind::WriteAddressCapsule) &&
+      isCPythonPointer(Call.getType(), Function.getASTContext().getSourceManager(), "_object"))
+    return proveAdapter(Function, Operations) && Operations.contains(&Call);
   if (!hasIndependentClaimResult(Call))
     return false;
-  llvm::SmallPtrSet<const Expr *, 8> Operations;
-  if (adapterKind(Function) == AdapterKind::DescriptorSlot) {
+  if (Kind == AdapterKind::DescriptorSlot) {
     const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
     return Body && proveDescriptorSlot(Function, *Body, Operations) &&
            Operations.contains(&Call);
