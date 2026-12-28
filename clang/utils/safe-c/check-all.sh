@@ -66,6 +66,9 @@ GATES=(
   # Every attribute spelling in Attr.td, on each kind of declaration: the ones Safe C++ accepts are exactly
   # clang/utils/safe-cxx/attrs/accepted.txt, and none crashes the compiler.
   "attrs|bun clang/utils/safe-cxx/attrs/check.ts --clang $B/bin/clang"
+  # Every builtin in Builtins.td, called with each argument form and compiled to an object for two targets: the
+  # ones checked C and C++ can call are clang/utils/safe-c/builtins/accepted-*.txt, and none crashes the compiler.
+  "builtins|bun clang/utils/safe-c/builtins/check.ts --clang $B/bin/clang"
   "cxxconform|CXX=$B/bin/clang++ bun clang/utils/safe-cxx/conformance/gen.ts --check"
   # A borrow taken through a user function or a library member, a change below it, then a use: nothing a user
   # function returns is accepted (the proved rule), and nothing accepted through the library table fails under ASan.

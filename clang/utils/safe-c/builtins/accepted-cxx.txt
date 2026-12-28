@@ -1,0 +1,6 @@
+__builtin_assume (n) (p) (d) (s)
+__builtin_constant_p (n) (p) (d) (s)
+__builtin_counted_by_ref () (n) (p) (p, n) (p, p, n) (p, q) (n, n) (d) (d, d) (p, n, n) (s) (s, s) (s, n)
+__builtin_expect (n, n) (d, d)
+__builtin_is_constant_evaluated ()
+__builtin_unreachable ()

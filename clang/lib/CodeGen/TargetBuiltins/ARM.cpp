@@ -5507,6 +5507,12 @@ Value *CodeGenFunction::EmitAArch64BuiltinExpr(unsigned BuiltinID,
     return Result;
   }
 
+  // Safe C: a general builtin with no code anywhere also lands here
+  // ('__builtin_hlsl_resource_getpointer_typed()' in C); with no arguments it
+  // is no NEON intrinsic, and the caller reports it as unsupported.
+  if (E->getNumArgs() == 0)
+    return nullptr;
+
   const Expr *Arg = E->getArg(E->getNumArgs()-1);
   NeonTypeFlags Type(0);
   if (std::optional<llvm::APSInt> Result =
