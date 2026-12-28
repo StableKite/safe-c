@@ -187,7 +187,7 @@ enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
-  IsNone, AsDouble, ReadCharacter, UnicodeType, UTF8View, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
+  IsNone, AsDouble, ReadCharacter, UnicodeType, UTF8View, WriteUTF8, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
   ObjectModuleReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean
 };
 
@@ -240,6 +240,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::UnicodeType;
   if (hasMarker(Function, "safe_cxx.cpython.utf8_view"))
     return AdapterKind::UTF8View;
+  if (hasMarker(Function, "safe_cxx.cpython.write_utf8"))
+    return AdapterKind::WriteUTF8;
   if (hasMarker(Function, "safe_cxx.cpython.make_bytes"))
     return AdapterKind::MakeBytes;
   if (hasMarker(Function, "safe_cxx.cpython.bytes_view"))
@@ -4217,14 +4219,15 @@ static const CXXMemberCallExpr *checkedBufferMember(const Expr *Expression, cons
                  directVariable(Call->getImplicitObjectArgument()) == Input ? Call : nullptr;
 }
 
-static bool proveMakeBytes(const FunctionDecl &Fn, const CompoundStmt &Body,
-                            llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+static bool proveCopyFromView(const FunctionDecl &Fn, const CompoundStmt &Body, AdapterKind Kind,
+                              llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const ASTContext &Ctx = Fn.getASTContext();
   const SourceManager &SM = Ctx.getSourceManager();
   if (Fn.getNumParams() != 1 || Body.size() != 5)
     return false;
   const auto *Input = Fn.getParamDecl(0);
-  const auto *Span = systemStdType(Input->getType(), "span", SM);
+  const bool Unicode = Kind == AdapterKind::WriteUTF8;
+  const auto *Span = Unicode ? nullptr : systemStdType(Input->getType(), "span", SM);
   const auto *View = Span ? Span : systemStdType(Input->getType(), "basic_string_view", SM);
   if (!View)
     return false;
@@ -4250,23 +4253,39 @@ static bool proveMakeBytes(const FunctionDecl &Fn, const CompoundStmt &Body,
 
   const auto *Guard = dyn_cast<IfStmt>(Items[3]);
   const auto *Compare = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
-  const auto *FailureExpr = Guard ? dyn_cast<Expr>(Guard->getThen()) : nullptr;
-  const auto *Failure = FailureExpr ? dyn_cast<CXXThrowExpr>(FailureExpr->IgnoreImplicit()) : nullptr;
   if (!Compare || Compare->getOpcode() != BO_GT || directVariable(Compare->getLHS()) != Length ||
-      directVariable(Compare->getRHS()) != Limit || !Failure || !Failure->getSubExpr())
+      directVariable(Compare->getRHS()) != Limit)
     return false;
 
   const auto *Result = returnedValue(Items[4]);
-  const auto *Adopt = Result ? directCall(Result->IgnoreImplicit()) : nullptr;
-  const auto *Adopter = Adopt ? Adopt->getDirectCallee() : nullptr;
-  llvm::SmallPtrSet<const Expr *, 4> Verified;
-  if (!Adopter || Adopt->getNumArgs() != 1 || !Ctx.hasSameType(Adopt->getType(), Fn.getReturnType()) ||
-      adapterKind(*Adopter) != AdapterKind::ReferenceAdopt || !proveReferenceAdopt(*Adopter, Verified))
+  const auto *Write = Result ? directCall(Result->IgnoreImplicit()) : nullptr;
+  if (!Write || !Ctx.hasSameType(Write->getType(), Fn.getReturnType()))
     return false;
-  const auto *Copy = directCall(Adopt->getArg(0));
-  if (!Copy || !fromCPython(*Copy, Ctx, "bytesobject.h") ||
-      Copy->getDirectCallee()->getName() != "PyBytes_FromStringAndSize" || Copy->getNumArgs() != 2 ||
-      !isCPythonPointer(Copy->getType(), SM, "_object"))
+  llvm::SmallPtrSet<const Expr *, 4> Verified;
+  const CallExpr *Copy = Write;
+  const CallExpr *Failure = nullptr;
+  if (Unicode) {
+    const auto *FailureValue = returnedValue(Guard->getThen());
+    Failure = FailureValue ? directCall(FailureValue->IgnoreImplicit()) : nullptr;
+    const auto *Error = Failure ? Failure->getDirectCallee() : nullptr;
+    const auto *Definition = Error ? Error->getDefinition() : nullptr;
+    const auto *ErrorBody = Definition ? dyn_cast<CompoundStmt>(Definition->getBody()) : nullptr;
+    if (!ErrorBody || !Ctx.hasSameType(Failure->getType(), Fn.getReturnType()) ||
+        adapterKind(*Definition) != AdapterKind::ErrorIndicator ||
+        !proveErrorIndicator(*Definition, *ErrorBody, Verified))
+      return false;
+  } else {
+    const auto *FailureExpr = dyn_cast<Expr>(Guard->getThen());
+    const auto *Failure = FailureExpr ? dyn_cast<CXXThrowExpr>(FailureExpr->IgnoreImplicit()) : nullptr;
+    const auto *Adopter = Write->getDirectCallee();
+    if (!Failure || !Failure->getSubExpr() || !Adopter || Write->getNumArgs() != 1 ||
+        adapterKind(*Adopter) != AdapterKind::ReferenceAdopt || !proveReferenceAdopt(*Adopter, Verified))
+      return false;
+    Copy = directCall(Write->getArg(0));
+  }
+  if (!Copy || !fromCPython(*Copy, Ctx, Unicode ? "unicodeobject.h" : "bytesobject.h") ||
+      Copy->getDirectCallee()->getName() != (Unicode ? "PyUnicode_FromStringAndSize" : "PyBytes_FromStringAndSize") ||
+      Copy->getNumArgs() != 2 || !isCPythonPointer(Copy->getType(), SM, "_object"))
     return false;
 
   QualType SignedSize = Copy->getDirectCallee()->getParamDecl(1)->getType();
@@ -4294,7 +4313,9 @@ static bool proveMakeBytes(const FunctionDecl &Fn, const CompoundStmt &Body,
   Operations.insert(Data);
   Operations.insert(Cast);
   Operations.insert(Copy);
-  Operations.insert(Adopt);
+  Operations.insert(Write);
+  if (Failure)
+    Operations.insert(Failure);
   return true;
 }
 
@@ -4939,8 +4960,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveUTF8View(Function, *Body, Operations) != nullptr;
   if (Kind == AdapterKind::ReadCharacter)
     return proveReadCharacter(Function, *Body, Operations);
-  if (Kind == AdapterKind::MakeBytes)
-    return proveMakeBytes(Function, *Body, Operations);
+  if (Kind == AdapterKind::MakeBytes || Kind == AdapterKind::WriteUTF8)
+    return proveCopyFromView(Function, *Body, Kind, Operations);
   if (Kind == AdapterKind::BytesView)
     return proveBytesView(Function, *Body, Operations);
   if (Kind == AdapterKind::DescriptorSlot)
@@ -4987,6 +5008,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::ReadAddressCapsule:
   case AdapterKind::UnicodeType:
   case AdapterKind::UTF8View:
+  case AdapterKind::WriteUTF8:
   case AdapterKind::ReadCharacter:
   case AdapterKind::MakeBytes:
   case AdapterKind::BytesView:
@@ -5072,7 +5094,8 @@ bool hasIndependentClaimResult(const CallExpr &Call) {
   AdapterKind Kind = adapterKind(*Callee);
   if ((Kind == AdapterKind::CallOne || Kind == AdapterKind::MethodNoArgs ||
        Kind == AdapterKind::Allocate || Kind == AdapterKind::ReferenceRelease ||
-       Kind == AdapterKind::NoneReference || Kind == AdapterKind::WriteAddressCapsule || Kind == AdapterKind::WriteBoolean) &&
+       Kind == AdapterKind::NoneReference || Kind == AdapterKind::WriteAddressCapsule || Kind == AdapterKind::WriteBoolean ||
+       Kind == AdapterKind::WriteUTF8) &&
       hasProvenCPythonAdapter(*Callee))
     return true;
   const auto *Method = dyn_cast<CXXMethodDecl>(Callee);
@@ -5088,7 +5111,9 @@ bool provesIndependentClaimResult(const FunctionDecl &Function,
                                   const CallExpr &Call) {
   llvm::SmallPtrSet<const Expr *, 8> Operations;
   const AdapterKind Kind = adapterKind(Function);
-  if ((Kind == AdapterKind::NoneReference || Kind == AdapterKind::WriteAddressCapsule || Kind == AdapterKind::WriteBoolean) &&
+  if ((Kind == AdapterKind::NoneReference || Kind == AdapterKind::WriteAddressCapsule || Kind == AdapterKind::WriteBoolean ||
+       (Kind == AdapterKind::WriteUTF8 && fromCPython(Call, Function.getASTContext(), "unicodeobject.h") &&
+        Call.getDirectCallee()->getName() == "PyUnicode_FromStringAndSize")) &&
       isCPythonPointer(Call.getType(), Function.getASTContext().getSourceManager(), "_object"))
     return proveAdapter(Function, Operations) && Operations.contains(&Call);
   if (!hasIndependentClaimResult(Call))
