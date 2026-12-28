@@ -480,6 +480,114 @@ bool namesStorage(const Expr *Value, const FieldDecl &Storage) {
          isa<CXXThisExpr>(Member->getBase()->IgnoreParenImpCasts());
 }
 
+const FieldDecl *threadDetachField(const CXXRecordDecl &Record) {
+  const auto *Definition = Record.getDefinition();
+  if (!Definition || !hasMarker(*Definition, "safe_cxx.cpython.thread_detach_scope") ||
+      !Definition->hasAttr<FinalAttr>() || Definition->isUnion() || Definition->getNumBases() ||
+      !isa<FunctionDecl>(Definition->getDeclContext()) ||
+      Definition->friend_begin() != Definition->friend_end())
+    return nullptr;
+  auto Field = Definition->field_begin();
+  const auto *Storage = Field == Definition->field_end() ? nullptr : *Field;
+  const ASTContext &Ctx = Definition->getASTContext();
+  if (!Storage || ++Field != Definition->field_end() || Storage->getAccess() != AS_private ||
+      !Storage->getType().isConstQualified() || Storage->getType().isVolatileQualified() ||
+      !isCPythonPointer(Storage->getType(), Ctx.getSourceManager(), "_ts") ||
+      !Storage->hasInClassInitializer())
+    return nullptr;
+  return Storage;
+}
+
+const CallExpr *saveThreadState(const CXXConstructorDecl &Ctor, const FieldDecl &Storage) {
+  const ASTContext &Ctx = Ctor.getASTContext();
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Ctor.getBody());
+  if (Ctor.getNumParams() != 0 || Ctor.getNumCtorInitializers() != 1 ||
+      !Body || !Body->body_empty())
+    return nullptr;
+  const auto *Init = *Ctor.init_begin();
+  const auto *Save = Init->getMember() == &Storage ? directCall(Init->getInit()) : nullptr;
+  return Save && fromCPython(*Save, Ctx, "ceval.h") && Save->getNumArgs() == 0 &&
+                 Save->getDirectCallee()->getName() == "PyEval_SaveThread" &&
+                 isCPythonPointer(Save->getType(), Ctx.getSourceManager(), "_ts") ? Save : nullptr;
+}
+
+const CallExpr *restoreThreadState(const CXXDestructorDecl &Dtor, const FieldDecl &Storage) {
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Dtor.getBody());
+  const auto *Restore = Body && Body->size() == 1 ? directCall(Body->body_front()) : nullptr;
+  return Restore && fromCPython(*Restore, Dtor.getASTContext(), "ceval.h") &&
+                 Restore->getNumArgs() == 1 && Restore->getDirectCallee()->getName() == "PyEval_RestoreThread" &&
+                 Restore->getType()->isVoidType() && namesStorage(Restore->getArg(0), Storage) ? Restore : nullptr;
+}
+
+struct ThreadDetachOperations {
+  const CXXConstructorDecl *Constructor;
+  const CallExpr *Save;
+  const CallExpr *Restore;
+};
+
+std::optional<ThreadDetachOperations> verifyThreadDetachMembers(const CXXRecordDecl &Record) {
+  const auto *Storage = threadDetachField(Record);
+  if (!Storage || !isNullLiteral(Storage->getInClassInitializer()))
+    return std::nullopt;
+  const auto *Definition = Record.getDefinition();
+  const CXXConstructorDecl *Ctor = nullptr;
+  const CXXDestructorDecl *Dtor = nullptr;
+  for (const Decl *D : Definition->decls()) {
+    if (D == Storage || D->isImplicit() || isa<AccessSpecDecl>(D))
+      continue;
+    const auto *Method = dyn_cast<CXXMethodDecl>(D);
+    if (!Method)
+      return std::nullopt;
+    if (Method->isDeleted())
+      continue;
+    if (const auto *C = dyn_cast<CXXConstructorDecl>(Method); C && !Ctor)
+      Ctor = C;
+    else if (const auto *D = dyn_cast<CXXDestructorDecl>(Method); D && !Dtor)
+      Dtor = D;
+    else
+      return std::nullopt;
+  }
+  if (!Ctor || !Dtor ||
+      Definition->hasSimpleCopyConstructor() || Definition->hasSimpleMoveConstructor() ||
+      Definition->hasSimpleCopyAssignment() || Definition->hasSimpleMoveAssignment())
+    return std::nullopt;
+  const auto *Save = saveThreadState(*Ctor, *Storage);
+  const auto *Restore = restoreThreadState(*Dtor, *Storage);
+  if (!Save || !Restore)
+    return std::nullopt;
+  return ThreadDetachOperations{Ctor, Save, Restore};
+}
+
+std::optional<ThreadDetachOperations> scopedThreadDetach(const CXXRecordDecl &Record) {
+  const auto Operations = verifyThreadDetachMembers(Record);
+  const auto *Function = dyn_cast<FunctionDecl>(Record.getDeclContext());
+  const auto *Body = Function ? dyn_cast_or_null<CompoundStmt>(Function->getBody()) : nullptr;
+  if (!Operations || !Body || Body->size() != 3 || Function->getNumParams() != 1)
+    return std::nullopt;
+  auto Items = Body->body_begin();
+  const auto *LocalClass = dyn_cast<DeclStmt>(Items[0]);
+  const auto *Local = dyn_cast<DeclStmt>(Items[1]);
+  const auto *Guard = Local && Local->isSingleDecl() ? dyn_cast<VarDecl>(Local->getSingleDecl()) : nullptr;
+  const auto *Init = Guard && Guard->getInit()
+                         ? dyn_cast<CXXConstructExpr>(Guard->getInit()->IgnoreImplicit()) : nullptr;
+  if (!LocalClass || !LocalClass->isSingleDecl() || LocalClass->getSingleDecl() != &Record ||
+      !Guard || !Guard->hasLocalStorage() || Guard->getType()->getAsCXXRecordDecl() != &Record)
+    return std::nullopt;
+  const bool DeferredDefaultInit = Function->isDependentContext() && !Guard->getInit();
+  if (!DeferredDefaultInit && (!Init || Init->getNumArgs() != 0 ||
+      Init->getConstructor()->getCanonicalDecl() != Operations->Constructor->getCanonicalDecl()))
+    return std::nullopt;
+
+  const auto *Return = dyn_cast<ReturnStmt>(Items[2]);
+  const auto *Expression = Return ? Return->getRetValue() : nullptr;
+  const auto *Call = Expression ? directCall(Expression->IgnoreImplicit()) : nullptr;
+  const auto *Operator = dyn_cast_or_null<CXXOperatorCallExpr>(Call);
+  const auto *Callable = Operator ? (Operator->getOperator() == OO_Call && Operator->getNumArgs() == 1
+                                         ? Operator->getArg(0) : nullptr)
+                                 : (Call && Call->getNumArgs() == 0 ? Call->getCallee() : nullptr);
+  return directVariable(Callable) == Function->getParamDecl(0) ? Operations : std::nullopt;
+}
+
 bool namesParameterStorage(const Expr *Value, const FieldDecl &Storage,
                            const ParmVarDecl *Parameter) {
   const auto *Member = Value ? dyn_cast<MemberExpr>(Value->IgnoreParenImpCasts()) : nullptr;
@@ -1378,6 +1486,10 @@ const FieldDecl *referenceStorage(const CXXRecordDecl &Record) {
   if (const FieldDecl *Slot = ownerField(Record, /*VerifyInitializer=*/false))
     return Slot;
   return moduleReferenceField(Record);
+}
+
+const FieldDecl *threadDetachStorage(const CXXRecordDecl &Record) {
+  return threadDetachField(Record);
 }
 
 bool hasProvenModuleReferenceOperations(const CXXRecordDecl &Record) {
@@ -2834,6 +2946,7 @@ class CPythonRegistrationCheck : public RecursiveASTVisitor<CPythonRegistrationC
   llvm::SmallPtrSet<const DeclRefExpr *, 32> TableConsumers;
   llvm::SmallVector<const DeclRefExpr *, 32> TableReferences;
   llvm::SmallVector<const VarDecl *, 16> Tables;
+  llvm::SmallVector<const CXXRecordDecl *, 4> ThreadDetachScopes;
   llvm::DenseMap<const VarDecl *, const DeclRefExpr *> SpecSlots;
   llvm::SmallPtrSet<const DeclRefExpr *, 16> SpecConstructorUses;
   llvm::SmallVector<const DeclRefExpr *, 16> LocalUses;
@@ -2873,6 +2986,13 @@ public:
       if (Result)
         acceptSDKTableArgument(Result, "PySlot");
     }
+    return true;
+  }
+
+  bool VisitCXXRecordDecl(CXXRecordDecl *Record) {
+    if (Record->isThisDeclarationADefinition() &&
+        hasMarker(*Record, "safe_cxx.cpython.thread_detach_scope"))
+      ThreadDetachScopes.push_back(Record);
     return true;
   }
 
@@ -3009,6 +3129,9 @@ public:
   }
 
   void check(llvm::SmallVectorImpl<const Decl *> &Invalid) const {
+    for (const CXXRecordDecl *Record : ThreadDetachScopes)
+      if (!scopedThreadDetach(*Record))
+        Invalid.push_back(Record);
     for (const DeclRefExpr *Ref : EntryReferences)
       if (!SlotReferences.contains(Ref))
         Invalid.push_back(Ref->getDecl());
@@ -4221,7 +4344,30 @@ void collectClosedReferenceOperations(
   MethodEntryOperands(Out).TraverseStmt(Function.getBody());
   AttachedLiteralErrors(Function.getASTContext(), Out).TraverseStmt(Function.getBody());
   proveReturningAdoption(Function, Out);
+  // The enclosing function's visitor also reaches the local class's methods.
+  // Model those calls only when the whole stack scope is verified.
+  if (const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody()); Body && Body->size() == 3) {
+    const auto *Statement = dyn_cast<DeclStmt>(Body->body_front());
+    const auto *Record = Statement && Statement->isSingleDecl()
+                             ? dyn_cast<CXXRecordDecl>(Statement->getSingleDecl()) : nullptr;
+    if (Record)
+      if (const auto Scope = scopedThreadDetach(*Record)) {
+        Out.insert(Scope->Save);
+        Out.insert(Scope->Restore);
+      }
+  }
   if (const auto *Method = dyn_cast<CXXMethodDecl>(&Function)) {
+    if (const auto *Storage = threadDetachField(*Method->getParent())) {
+      // Local class members can be checked before the enclosing function is
+      // complete. Its stack scope and paired operations are checked at TU end.
+      if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(Method)) {
+        if (const auto *Save = saveThreadState(*Ctor, *Storage))
+          Out.insert(Save);
+      } else if (const auto *Dtor = dyn_cast<CXXDestructorDecl>(Method)) {
+        if (const auto *Restore = restoreThreadState(*Dtor, *Storage))
+          Out.insert(Restore);
+      }
+    }
     const FieldDecl *Storage = ownerField(*Method->getParent());
     if (!Storage)
       Storage = moduleReferenceField(*Method->getParent());

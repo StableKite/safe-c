@@ -40,6 +40,7 @@ bool hasProvenScopedReferenceOperations(const CXXRecordDecl &Record);
 bool isProvenEmptyOwnerInitialization(const CXXConstructExpr &Init);
 bool hasProvenModuleReferenceOperations(const CXXRecordDecl &Record);
 bool isProvenReferenceMember(const CXXMethodDecl &Method);
+const FieldDecl *threadDetachStorage(const CXXRecordDecl &Record);
 bool declaresOwnedReturn(const FunctionDecl &Function);
 bool declaresCPythonAdapter(const FunctionDecl &Function);
 void collectInvalidCPythonRegistrations(const ASTContext &Ctx,

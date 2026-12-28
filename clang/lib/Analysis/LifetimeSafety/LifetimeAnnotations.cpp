@@ -3070,6 +3070,10 @@ containsSafeCXXBorrow(QualType T, unsigned Depth,
   if (safe_cxx::cpython::hasProvenScopedReferenceOperations(*RD) ||
       safe_cxx::cpython::hasProvenModuleReferenceOperations(*RD))
     return false;
+  // The local guard owns a restoration obligation for a detached CPython
+  // thread. No pointer can be read by its enclosing callable.
+  if (safe_cxx::cpython::threadDetachStorage(*RD))
+    return false;
   // A plain library class (TrustedInterface) holds no borrows through
   // its fields: they are the library's business, as for an owner.
   if (N.empty() && !isSafeCXXOwnerClass(RD) && !isSafeCXXLibraryClass(RD) &&
