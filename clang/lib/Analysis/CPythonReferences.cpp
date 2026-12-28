@@ -187,7 +187,7 @@ enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
-  IsNone, AsDouble, ReadCharacter, UnicodeType, UTF8View, WriteUTF8, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
+  IsNone, AsDouble, ReadCharacter, UnicodeType, UTF8View, UTF8CString, WriteUTF8, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
   ObjectModuleReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean
 };
 
@@ -240,6 +240,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::UnicodeType;
   if (hasMarker(Function, "safe_cxx.cpython.utf8_view"))
     return AdapterKind::UTF8View;
+  if (hasMarker(Function, "safe_cxx.cpython.utf8_cstring"))
+    return AdapterKind::UTF8CString;
   if (hasMarker(Function, "safe_cxx.cpython.write_utf8"))
     return AdapterKind::WriteUTF8;
   if (hasMarker(Function, "safe_cxx.cpython.make_bytes"))
@@ -4706,15 +4708,47 @@ static const CallExpr *proveUTF8View(const FunctionDecl &Fn, const CompoundStmt 
   return Read;
 }
 
+static const CallExpr *proveUTF8CString(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                         llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  if (Fn.getNumParams() != 1 || Body.size() != 3 ||
+      !Ctx.hasSameType(Fn.getReturnType(), Ctx.getPointerType(Ctx.CharTy.withConst())))
+    return nullptr;
+  const auto *Input = Fn.getParamDecl(0);
+  // This SDK function returns the internal UTF-8 cache. Require the adapter
+  // to expose the input lifetime even when raw-pointer inference is enabled.
+  const auto *Lifetime = Input->getAttr<LifetimeBoundAttr>();
+  if (!Lifetime || Lifetime->isImplicit() || !isCPythonPointer(Input->getType(), Ctx.getSourceManager(), "_object"))
+    return nullptr;
+
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Guard = dyn_cast<IfStmt>(Items[1]);
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *Read = directCall(returnedValue(Items[2]));
+  if (!Attached || !Test || Test->getOpcode() != BO_EQ || directVariable(Test->getLHS()) != Input ||
+      !isNullLiteral(Test->getRHS()) || !isNullLiteral(returnedValue(Guard->getThen())) ||
+      !Read || !fromCPython(*Read, Ctx, "unicodeobject.h") ||
+      Read->getDirectCallee()->getName() != "PyUnicode_AsUTF8AndSize" || Read->getNumArgs() != 2 ||
+      !Ctx.hasSameType(Read->getType(), Fn.getReturnType()) || directVariable(Read->getArg(0)) != Input ||
+      !isNullLiteral(Read->getArg(1)))
+    return nullptr;
+  Operations.insert(Attached);
+  Operations.insert(Read);
+  return Read;
+}
+
 bool provesUTF8BufferBorrow(const FunctionDecl &Function, const CallExpr &Call) {
-  if (adapterKind(Function) != AdapterKind::UTF8View)
+  const auto Kind = adapterKind(Function);
+  if (Kind != AdapterKind::UTF8View && Kind != AdapterKind::UTF8CString)
     return false;
   const auto *Callee = Call.getDirectCallee();
   if (!Callee || !Callee->getIdentifier() || Callee->getName() != "PyUnicode_AsUTF8AndSize")
     return false;
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
   llvm::SmallPtrSet<const Expr *, 8> Operations;
-  return Body && proveUTF8View(Function, *Body, Operations) == &Call;
+  return Body && (Kind == AdapterKind::UTF8View ? proveUTF8View(Function, *Body, Operations)
+                                                : proveUTF8CString(Function, *Body, Operations)) == &Call;
 }
 
 static bool proveBytesView(const FunctionDecl &Fn, const CompoundStmt &Body,
@@ -4958,6 +4992,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveUnicodeType(Function, *Body, Operations);
   if (Kind == AdapterKind::UTF8View)
     return proveUTF8View(Function, *Body, Operations) != nullptr;
+  if (Kind == AdapterKind::UTF8CString)
+    return proveUTF8CString(Function, *Body, Operations) != nullptr;
   if (Kind == AdapterKind::ReadCharacter)
     return proveReadCharacter(Function, *Body, Operations);
   if (Kind == AdapterKind::MakeBytes || Kind == AdapterKind::WriteUTF8)
@@ -5008,6 +5044,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::ReadAddressCapsule:
   case AdapterKind::UnicodeType:
   case AdapterKind::UTF8View:
+  case AdapterKind::UTF8CString:
   case AdapterKind::WriteUTF8:
   case AdapterKind::ReadCharacter:
   case AdapterKind::MakeBytes:
