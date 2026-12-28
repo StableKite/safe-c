@@ -188,7 +188,7 @@ enum class AdapterKind {
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
   IsNone, AsDouble, ReadCharacter, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
-  ObjectModuleReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule
+  ObjectModuleReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -232,6 +232,10 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::WriteAddressCapsule;
   if (hasMarker(Function, "safe_cxx.cpython.read_address_capsule"))
     return AdapterKind::ReadAddressCapsule;
+  if (hasMarker(Function, "safe_cxx.cpython.exact_boolean"))
+    return AdapterKind::ExactBoolean;
+  if (hasMarker(Function, "safe_cxx.cpython.write_boolean"))
+    return AdapterKind::WriteBoolean;
   if (hasMarker(Function, "safe_cxx.cpython.make_bytes"))
     return AdapterKind::MakeBytes;
   if (hasMarker(Function, "safe_cxx.cpython.bytes_view"))
@@ -4325,6 +4329,67 @@ static const Stmt *protectedCPythonAccess(const CompoundStmt &Block, const VarDe
   return Items[2];
 }
 
+static bool returnsNegativeOne(const Stmt *Item) {
+  const auto *Result = returnedValue(Item);
+  const auto *Minus = Result ? dyn_cast<UnaryOperator>(Result->IgnoreParenImpCasts()) : nullptr;
+  return Minus && Minus->getOpcode() == UO_Minus && isInteger(Minus->getSubExpr(), 1);
+}
+
+static const CallExpr *booleanIdentity(const Stmt *Item, const ParmVarDecl *Input, bool Value,
+                                       const ASTContext &Ctx) {
+  const auto *Guard = dyn_cast<IfStmt>(Item);
+  const auto *Check = directCall(simpleGuardCondition(Guard));
+  const auto *Result = Guard ? returnedValue(Guard->getThen()) : nullptr;
+  if (!Result || !Check || !fromCPython(*Check, Ctx, "boolobject.h") || Check->getNumArgs() != 1 ||
+      Check->getDirectCallee()->getName() != (Value ? "Py_IsTrue" : "Py_IsFalse") ||
+      directVariable(Check->getArg(0)) != Input ||
+      !Ctx.hasSameType(Check->getType(), Ctx.IntTy) || !isInteger(Result, Value))
+    return nullptr;
+  return Check;
+}
+
+static bool proveExactBoolean(const FunctionDecl &Fn, const CompoundStmt &Body,
+                             llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  if (Fn.getNumParams() != 1 || Body.size() != 5 || !Ctx.hasSameType(Fn.getReturnType(), Ctx.IntTy))
+    return false;
+  const auto *Input = Fn.getParamDecl(0);
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Guard = dyn_cast<IfStmt>(Items[1]);
+  const auto *Missing = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  if (!Attached || !isCPythonPointer(Input->getType(), Ctx.getSourceManager(), "_object") ||
+      !Missing || Missing->getOpcode() != BO_EQ || directVariable(Missing->getLHS()) != Input ||
+      !isNullLiteral(Missing->getRHS()) || !returnsNegativeOne(Guard->getThen()) ||
+      !returnsNegativeOne(Items[4]))
+    return false;
+  const auto *True = booleanIdentity(Items[2], Input, true, Ctx);
+  const auto *False = booleanIdentity(Items[3], Input, false, Ctx);
+  if (!True || !False)
+    return false;
+  Operations.insert(Attached);
+  Operations.insert(True);
+  Operations.insert(False);
+  return true;
+}
+
+static bool proveWriteBoolean(const FunctionDecl &Fn, const CompoundStmt &Body,
+                              llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  if (Fn.getNumParams() != 1 || Body.size() != 2 || !Ctx.hasSameType(Fn.getParamDecl(0)->getType(), Ctx.BoolTy))
+    return false;
+  const auto *Attached = attachmentCheck(Body.body_front(), Ctx);
+  const auto *Claim = directCall(returnedValue(Body.body_back()));
+  if (!Attached || !Claim || operation(Claim, Ctx) != Operation::Scalar ||
+      Claim->getDirectCallee()->getName() != "PyBool_FromLong" ||
+      directVariable(Claim->getArg(0)) != Fn.getParamDecl(0) ||
+      !Ctx.hasSameType(Claim->getType(), Fn.getReturnType()))
+    return false;
+  Operations.insert(Attached);
+  Operations.insert(Claim);
+  return true;
+}
+
 static const DeclRefExpr *staticAddressCapsuleName(const Expr *Input, const ASTContext &Ctx) {
   const auto *Reference = dyn_cast<DeclRefExpr>(Input->IgnoreParenImpCasts());
   const auto *Name = Reference ? dyn_cast<VarDecl>(Reference->getDecl()) : nullptr;
@@ -4748,6 +4813,10 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveRaiseError(Function, *Body, Operations);
   if (Kind == AdapterKind::IsNone || Kind == AdapterKind::AsDouble)
     return proveScalarAdapter(Function, *Body, Kind, Operations);
+  if (Kind == AdapterKind::ExactBoolean)
+    return proveExactBoolean(Function, *Body, Operations);
+  if (Kind == AdapterKind::WriteBoolean)
+    return proveWriteBoolean(Function, *Body, Operations);
   if (Kind == AdapterKind::NoneReference)
     return proveNoneReference(Function, *Body, Operations);
   if (Kind == AdapterKind::WriteAddressCapsule)
@@ -4797,6 +4866,8 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::RaiseError:
   case AdapterKind::IsNone:
   case AdapterKind::AsDouble:
+  case AdapterKind::ExactBoolean:
+  case AdapterKind::WriteBoolean:
   case AdapterKind::NoneReference:
   case AdapterKind::WriteAddressCapsule:
   case AdapterKind::ReadAddressCapsule:
@@ -4885,7 +4956,7 @@ bool hasIndependentClaimResult(const CallExpr &Call) {
   AdapterKind Kind = adapterKind(*Callee);
   if ((Kind == AdapterKind::CallOne || Kind == AdapterKind::MethodNoArgs ||
        Kind == AdapterKind::Allocate || Kind == AdapterKind::ReferenceRelease ||
-       Kind == AdapterKind::NoneReference || Kind == AdapterKind::WriteAddressCapsule) &&
+       Kind == AdapterKind::NoneReference || Kind == AdapterKind::WriteAddressCapsule || Kind == AdapterKind::WriteBoolean) &&
       hasProvenCPythonAdapter(*Callee))
     return true;
   const auto *Method = dyn_cast<CXXMethodDecl>(Callee);
@@ -4901,7 +4972,7 @@ bool provesIndependentClaimResult(const FunctionDecl &Function,
                                   const CallExpr &Call) {
   llvm::SmallPtrSet<const Expr *, 8> Operations;
   const AdapterKind Kind = adapterKind(Function);
-  if ((Kind == AdapterKind::NoneReference || Kind == AdapterKind::WriteAddressCapsule) &&
+  if ((Kind == AdapterKind::NoneReference || Kind == AdapterKind::WriteAddressCapsule || Kind == AdapterKind::WriteBoolean) &&
       isCPythonPointer(Call.getType(), Function.getASTContext().getSourceManager(), "_object"))
     return proveAdapter(Function, Operations) && Operations.contains(&Call);
   if (!hasIndependentClaimResult(Call))
