@@ -2,7 +2,7 @@ name: Safe C++ CPython qualification
 
 on:
   push:
-    branches: [codex/cpython-ci-0.5.32-windows]
+    branches: [codex/cpython-ci-0.5.32-linux]
   workflow_dispatch:
 
 permissions:
@@ -20,9 +20,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: windows-2022
-            asset: safe-cxx-windows-x64.zip
-            sha256: 234ea494f396eb57774957958788608d286a5331640cb8fa0954f84413f520c7
+          - runner: ubuntu-22.04
+            asset: safe-c-linux-x86_64.tar.gz
+            sha256: 84099e5d9c83bf6b674fc1f85389134b9a2193083616210cdbd33601dd8b69d7
+          - runner: ubuntu-22.04-arm
+            asset: safe-c-linux-arm64.tar.gz
+            sha256: 5d537df858e47d33d1d92c83a092e59e0feed9a4b80e580bc47170a4227dce49
     env:
       SDK_ASSET: ${{ matrix.asset }}
       SDK_SHA256: ${{ matrix.sha256 }}
@@ -61,6 +64,7 @@ jobs:
             -DCLANG_VENDOR='StableKite Safe C++ CPython 0.5.32' \
             -DLLVM_ENABLE_PROJECTS=clang -DCLANG_ENABLE_CIR=ON \
             '-DLLVM_TARGETS_TO_BUILD=X86;AArch64' -DLLVM_USE_LINKER=lld \
+            '-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc' \
             -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_ZSTD=OFF \
             -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
             -DLLVM_OPTIMIZED_TABLEGEN=ON
