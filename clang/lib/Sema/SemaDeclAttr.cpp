@@ -8951,9 +8951,10 @@ static bool isSafeCUnsafeDeclForAttr(const Decl *D) {
 static void handleNoSanitizeAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   if (!AL.checkAtLeastNumArgs(S, 1))
     return;
-  if (S.getLangOpts().SafeC && !isSafeCUnsafeDeclForAttr(D))
+  const bool Safe = S.getLangOpts().SafeC || S.getLangOpts().SafeCXX;
+  if (Safe && !isSafeCUnsafeDeclForAttr(D))
     S.Diag(AL.getLoc(), diag::warn_safe_c_escape) << "'no_sanitize'";
-  else if (S.getLangOpts().SafeC) // what the '__unsafe' is for
+  else if (Safe) // what the '__unsafe' is for
     S.noteSafeCUnsafeRegionUsed(AL.getLoc());
 
   std::vector<StringRef> Sanitizers;
@@ -9186,7 +9187,7 @@ static void handleUninitializedAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   assert(cast<VarDecl>(D)->getStorageDuration() == SD_Automatic &&
          "uninitialized is only valid on automatic duration variables");
   // A local inside an __unsafe block is covered by SemaBase's region check.
-  if (S.getLangOpts().SafeC)
+  if (S.getLangOpts().SafeC || S.getLangOpts().SafeCXX)
     S.Diag(AL.getLoc(), diag::warn_safe_c_escape) << "'uninitialized'";
   D->addAttr(::new (S.Context) UninitializedAttr(S.Context, AL));
 }
@@ -9606,8 +9607,39 @@ ProcessDeclAttribute(Sema &S, Decl *D, const ParsedAttr &AL,
                      const Sema::ProcessDeclAttributeOptions &Options) {
   if (AL.isInvalid() || AL.getKind() == ParsedAttr::IgnoredAttribute)
     return;
+  // Promises Safe C checks and Safe C++ does not. Safe C refuses a null
+  // argument when it compiles the call, checks the body of a 'pure' or 'const'
+  // function and follows what 'malloc' returns. Safe C++ checks null in the
+  // built program, and the optimizer deletes that check for a pointer it is
+  // told is never null; after a call it is told only reads memory it keeps a
+  // container's old size and buffer, so the bounds check passes on storage
+  // the call freed.
+  if (S.getLangOpts().SafeCXX &&
+      !S.getSourceManager().isInSystemHeader(
+          S.getSourceManager().getSpellingLoc(AL.getLoc())))
+    switch (AL.getKind()) {
+    case ParsedAttr::AT_NonNull:
+      S.SafeCDiag(AL.getLoc(), "escape-always")
+          << "'nonnull'"
+          << "remove it; a null argument is caught when the pointer is used";
+      break;
+    case ParsedAttr::AT_Pure:
+    case ParsedAttr::AT_Const:
+    case ParsedAttr::AT_Restrict:
+    case ParsedAttr::AT_Leaf:
+      if (!isSafeCUnsafeDeclForAttr(D))
+        S.Diag(AL.getLoc(), diag::warn_safe_c_escape)
+            << ("'" + AL.getAttrName()->getName() + "'").str();
+      else // what the '__unsafe' is for
+        S.noteSafeCUnsafeRegionUsed(AL.getLoc());
+      break;
+    default:
+      break;
+    }
   // Attributes that are believed, or that change what a symbol is.
-  if (S.getLangOpts().SafeC &&
+  // Safe C++ gets the same rule: its null and arithmetic checks run in the
+  // built program, so an attribute the optimizer believes deletes them.
+  if ((S.getLangOpts().SafeC || S.getLangOpts().SafeCXX) &&
       !S.getSourceManager().isInSystemHeader(
           S.getSourceManager().getSpellingLoc(AL.getLoc())))
     switch (AL.getKind()) {
@@ -9740,7 +9772,10 @@ ProcessDeclAttribute(Sema &S, Decl *D, const ParsedAttr &AL,
       break;
     default:
       // (Type attributes are checked where types are built.)
-      if (!AL.isTypeAttr() && AL.getKind() != ParsedAttr::UnknownAttribute)
+      // Safe C only for now: Safe C++ has its own annotations (gsl::Owner,
+      // lifetime_params, ...) that this list does not name yet.
+      if (S.getLangOpts().SafeC && !AL.isTypeAttr() &&
+          AL.getKind() != ParsedAttr::UnknownAttribute)
         S.SafeCDiag(AL.getLoc(), "attr-not-in-safe-c")
             << AL.getAttrName()->getName();
       break;

@@ -64,6 +64,7 @@ struct Conv { operator u64() const { return 1; } };
 // expected-note@+2 {{an input is not a local integer variable}}
 // expected-note@+1 {{use a library function}}
 void conversion(Conv c) { u64 r; asm("mov %0, %1" : "=r"(r) : "r"(static_cast<u64>(c))); }
+// expected-error@+4 {{'naked' can switch off Safe C's checks}}
 // expected-error@+3 {{this inline assembly is not allowed}}
 // expected-note@+2 {{a 'naked' function has no code to return}}
 // expected-note@+1 {{use a library function}}
