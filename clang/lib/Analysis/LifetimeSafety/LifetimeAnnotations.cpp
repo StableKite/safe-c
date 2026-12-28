@@ -3072,7 +3072,8 @@ containsSafeCXXBorrow(QualType T, unsigned Depth,
     return false;
   // The local guard owns a restoration obligation for a detached CPython
   // thread or a critical section. Its storage is private to the checked scope.
-  if (safe_cxx::cpython::threadDetachStorage(*RD) || safe_cxx::cpython::objectLockStorage(*RD))
+  if (safe_cxx::cpython::threadDetachStorage(*RD) || safe_cxx::cpython::objectLockStorage(*RD) ||
+      safe_cxx::cpython::hasProvenBufferExport(*RD))
     return false;
   // A plain library class (TrustedInterface) holds no borrows through
   // its fields: they are the library's business, as for an owner.

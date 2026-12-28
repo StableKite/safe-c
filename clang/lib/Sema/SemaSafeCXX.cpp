@@ -10401,6 +10401,8 @@ void clang::SafeCXXCheckFieldInit(Sema &S, const FieldDecl *Field,
   V.FieldInitOf = dyn_cast<CXXRecordDecl>(Field->getParent());
   if (const auto *Checked = safe_cxx::cpython::objectLockInitialization(*Field, *Init))
     V.ClosedCPythonReferenceOperations.insert(Checked);
+  if (const auto *Checked = safe_cxx::cpython::bufferExportInitialization(*Field, *Init))
+    V.ClosedCPythonReferenceOperations.insert(Checked);
   V.TraverseStmt(const_cast<Expr *>(Init));
   checkInitUsesOnlyBuiltMembers(S, Field, Init);
   checkSafeCXXDefaultBounds(S, Init);
@@ -10697,6 +10699,7 @@ void clang::SafeCXXCheckRecord(Sema &S, const CXXRecordDecl *RD) {
         safe_cxx::cpython::referenceStorage(*RD) != F &&
         safe_cxx::cpython::threadDetachStorage(*RD) != F &&
         safe_cxx::cpython::objectLockStorage(*RD) != F &&
+        !safe_cxx::cpython::isBufferExportStorage(*F) &&
         !lifetimes::isSafeCXXPmrDefaultField(F))
       // A borrow stored in an object outlives anything the analysis can
       // follow. Owning types and indices can be stored.
@@ -11016,10 +11019,16 @@ void clang::SafeCXXCheckContractRedecls(Sema &S) {
         ban(S, Rule::NotOnLibraryList, D->getLocation(),
             "a CPython static table has an unproven initializer or escapes its registration",
             "use an exact SDK table and pass it only into its CPython registration");
-      else if (isa<CXXRecordDecl>(D))
-        ban(S, Rule::NotOnLibraryList, D->getLocation(),
-            "a CPython synchronization guard lacks a verified synchronous scope",
-            "keep the guard local to the call and finish the SDK operation in the destructor");
+      else if (const auto *Record = dyn_cast<CXXRecordDecl>(D)) {
+        if (safe_cxx::cpython::declaresBufferExport(*Record))
+          ban(S, Rule::NotOnLibraryList, D->getLocation(),
+              "a CPython buffer owner lacks verified export and release operations",
+              "acquire the SDK buffer once and release it in the matching destructor");
+        else
+          ban(S, Rule::NotOnLibraryList, D->getLocation(),
+              "a CPython synchronization guard lacks a verified synchronous scope",
+              "keep the guard local to the call and finish the SDK operation in the destructor");
+      }
       else
         ban(S, Rule::NotOnLibraryList, D->getLocation(),
             "a CPython ABI entry lacks a verified module layout, deallocation slot or traversal slot",

@@ -36,6 +36,10 @@ namespace clang::safe_cxx::cpython {
 const FieldDecl *referenceStorage(const CXXRecordDecl &Record);
 bool declaresReferenceOwner(const CXXRecordDecl &Record);
 bool isModuleReferenceStorage(const FieldDecl &Field);
+bool declaresBufferExport(const CXXRecordDecl &Record);
+bool hasProvenBufferExport(const CXXRecordDecl &Record);
+const Expr *bufferExportInitialization(const FieldDecl &Field, const Expr &Init);
+bool isBufferExportStorage(const FieldDecl &Field);
 bool hasProvenScopedReferenceOperations(const CXXRecordDecl &Record);
 bool isProvenEmptyOwnerInitialization(const CXXConstructExpr &Init);
 bool hasProvenModuleReferenceOperations(const CXXRecordDecl &Record);
@@ -58,6 +62,7 @@ bool hasProvenOwnedReturn(const FunctionDecl &Function);
 // The result's lifetime does not depend on argument or receiver storage.
 // This trait alone does not grant permission to adopt, drop or transfer it.
 bool provesUTF8BufferBorrow(const FunctionDecl &Function, const CallExpr &Call);
+bool provesBufferElementBorrow(const FunctionDecl &Function, const CallExpr &Call);
 bool hasIndependentClaimResult(const CallExpr &Call);
 bool provesIndependentClaimResult(const FunctionDecl &Function,
                                   const CallExpr &Call);

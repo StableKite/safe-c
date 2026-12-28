@@ -4184,7 +4184,8 @@ void FactsGenerator::handleFunctionCall(const Expr *Call,
     if (CallExpression && Function) {
       if (safe_cxx::cpython::provesIndependentClaimResult(*Function, *CallExpression))
         return;
-      if (safe_cxx::cpython::provesUTF8BufferBorrow(*Function, *CallExpression)) {
+      if (safe_cxx::cpython::provesUTF8BufferBorrow(*Function, *CallExpression) ||
+          safe_cxx::cpython::provesBufferElementBorrow(*Function, *CallExpression)) {
         if (OriginList *Source = getOriginsList(*Args[0]))
           CurrentBlockFacts.push_back(FactMgr.createFact<OriginFlowFact>(
               CallList->getOuterOriginID(), Source->getOuterOriginID(),

@@ -3019,6 +3019,7 @@ class CPythonRegistrationCheck : public RecursiveASTVisitor<CPythonRegistrationC
   llvm::SmallVector<const VarDecl *, 16> Tables;
   llvm::SmallVector<const CXXRecordDecl *, 4> ThreadDetachScopes;
   llvm::SmallVector<const CXXRecordDecl *, 4> ObjectLockScopes;
+  llvm::SmallVector<const CXXRecordDecl *, 4> BufferOwners;
   llvm::DenseMap<const VarDecl *, const DeclRefExpr *> SpecSlots;
   llvm::SmallPtrSet<const DeclRefExpr *, 16> SpecConstructorUses;
   llvm::SmallVector<const DeclRefExpr *, 16> LocalUses;
@@ -3068,6 +3069,8 @@ public:
     if (Record->isThisDeclarationADefinition() &&
         hasMarker(*Record, "safe_cxx.cpython.object_lock_scope"))
       ObjectLockScopes.push_back(Record);
+    if (Record->isThisDeclarationADefinition() && declaresBufferExport(*Record))
+      BufferOwners.push_back(Record);
     return true;
   }
 
@@ -3204,6 +3207,9 @@ public:
   }
 
   void check(llvm::SmallVectorImpl<const Decl *> &Invalid) const {
+    for (const CXXRecordDecl *Record : BufferOwners)
+      if (!hasProvenBufferExport(*Record))
+        Invalid.push_back(Record);
     for (const CXXRecordDecl *Record : ThreadDetachScopes)
       if (!scopedThreadDetach(*Record))
         Invalid.push_back(Record);
@@ -5164,6 +5170,703 @@ bool provesIndependentClaimResult(const FunctionDecl &Function,
   return Operations.contains(&Call);
 }
 
+namespace {
+
+bool isBufferDescription(QualType Type, const SourceManager &SM) {
+  const auto *Record = Type->getAsRecordDecl();
+  const auto *Name = Record ? Record->getTypedefNameForAnonDecl() : nullptr;
+  return Name && Name->getName() == "Py_buffer" &&
+         inCPythonHeaders(SM, Name->getLocation(), "pybuffer.h") &&
+         inCPythonHeaders(SM, Record->getLocation(), "pybuffer.h");
+}
+
+bool exactCurrentInterpreter(const CallExpr *Call, const ASTContext &Ctx,
+                             llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  if (!Call || Call->getNumArgs() != 1 || !fromCPython(*Call, Ctx, "pystate.h") ||
+      Call->getDirectCallee()->getName() != "PyThreadState_GetInterpreter" ||
+      !isCPythonPointer(Call->getType(), Ctx.getSourceManager(), "_is"))
+    return false;
+  const auto *Thread = directCall(Call->getArg(0));
+  if (operation(Thread, Ctx) != Operation::AttachCheck)
+    return false;
+  Operations.insert(Thread);
+  Operations.insert(Call);
+  return true;
+}
+
+struct BufferFields {
+  const FieldDecl *Buffer;
+  const FieldDecl *Interpreter;
+  const FieldDecl *Flags;
+  const InitListExpr *InitialBuffer;
+};
+
+std::optional<BufferFields> bufferFields(const CXXRecordDecl &Record, bool VerifyInitializer = true) {
+  const auto *Definition = Record.getDefinition();
+  if (!Definition || !declaresBufferExport(*Definition) ||
+      !Definition->hasAttr<FinalAttr>() || Definition->isUnion() || Definition->getNumBases() ||
+      Definition->friend_begin() != Definition->friend_end())
+    return std::nullopt;
+  llvm::SmallVector<const FieldDecl *, 3> Fields;
+  for (const auto *Field : Definition->fields()) {
+    if (Field->getAccess() != AS_private || Field->isMutable() || Field->getType().isVolatileQualified())
+      return std::nullopt;
+    Fields.push_back(Field);
+  }
+  const auto &SM = Definition->getASTContext().getSourceManager();
+  if (Fields.size() != 3 || Fields[0]->getType().hasQualifiers() || Fields[1]->getType().hasQualifiers() ||
+      !isBufferDescription(Fields[0]->getType(), SM) || !isCPythonPointer(Fields[1]->getType(), SM, "_is") ||
+      !Definition->getASTContext().hasSameType(Fields[2]->getType(), Definition->getASTContext().IntTy.withConst()) ||
+      !Fields[0]->hasInClassInitializer() || !Fields[1]->hasInClassInitializer())
+    return std::nullopt;
+  if (!VerifyInitializer)
+    return BufferFields{Fields[0], Fields[1], Fields[2], nullptr};
+  if (!isNullLiteral(Fields[1]->getInClassInitializer()))
+    return std::nullopt;
+  const auto *Initializer = Fields[0]->getInClassInitializer();
+  const auto *List = Initializer ? dyn_cast<InitListExpr>(Initializer->IgnoreImplicit()) : nullptr;
+  const auto *Written = List && List->isSemanticForm() && List->getSyntacticForm()
+                            ? List->getSyntacticForm() : List;
+  if (!Written || Written->getNumInits())
+    return std::nullopt;
+  const auto *Semantic = List->isSemanticForm() ? List : List->getSemanticForm();
+  if (!Semantic)
+    return std::nullopt;
+  return BufferFields{Fields[0], Fields[1], Fields[2], Semantic};
+}
+
+const BinaryOperator *bufferGuard(const Stmt *Item) {
+  return dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(dyn_cast<IfStmt>(Item)));
+}
+
+bool acquireBuffer(const CXXConstructorDecl &Ctor, const BufferFields &Fields,
+                   llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Ctor.getBody());
+  if (!Body || Body->size() != 4 || Ctor.getNumParams() != 2 ||
+      !Ctor.getParamDecl(1)->getType()->isSpecificBuiltinType(BuiltinType::Int) ||
+      Ctor.getNumCtorInitializers() != 3)
+    return false;
+  for (const auto *Init : Ctor.inits()) {
+    if (Init->getMember() == Fields.Flags) {
+      if (!Init->isWritten() || directVariable(Init->getInit()) != Ctor.getParamDecl(1))
+        return false;
+    } else if (Init->isWritten()) {
+      return false;
+    }
+  }
+  auto Items = Body->body_begin();
+  const auto &Ctx = Ctor.getASTContext();
+  const auto *Object = localConstant(Items[0]);
+  const auto *Owner = Ctor.getParamDecl(0);
+  const auto *OwnerRecord = Owner->getType().getNonReferenceType()->getAsCXXRecordDecl();
+  const auto *OwnerDefinition = OwnerRecord ? OwnerRecord->getDefinition() : nullptr;
+  if (!Object || !OwnerDefinition || OwnerDefinition->field_empty() ||
+      std::next(OwnerDefinition->field_begin()) != OwnerDefinition->field_end() ||
+      !isCPythonPointer(Object->getType(), Ctx.getSourceManager(), "_object"))
+    return false;
+  const auto *Get = checkedCarrierRead(*Object, *Owner, *OwnerRecord);
+  const auto *Assignment = dyn_cast<BinaryOperator>(Items[2]);
+  if (!Get || !nullClaimThrows(Items[1], Object) || !Assignment ||
+      Assignment->getOpcode() != BO_Assign || !namesStorage(Assignment->getLHS(), *Fields.Interpreter) ||
+      !exactCurrentInterpreter(directCall(Assignment->getRHS()), Ctx, Operations))
+    return false;
+  const auto *Test = bufferGuard(Items[3]);
+  const auto *Guard = dyn_cast<IfStmt>(Items[3]);
+  const auto *Call = Test ? directCall(Test->getLHS()) : nullptr;
+  const auto *FailureExpr = Guard ? dyn_cast<Expr>(Guard->getThen()) : nullptr;
+  const auto *Failure = FailureExpr ? dyn_cast<CXXThrowExpr>(FailureExpr->IgnoreImplicit()) : nullptr;
+  if (!Test || Test->getOpcode() != BO_LT || !isInteger(Test->getRHS(), 0) ||
+      !Call || Call->getNumArgs() != 3 || !fromCPython(*Call, Ctx, "pybuffer.h") ||
+      Call->getDirectCallee()->getName() != "PyObject_GetBuffer" ||
+      directVariable(Call->getArg(0)) != Object || directVariable(Call->getArg(2)) != Ctor.getParamDecl(1) ||
+      !Failure || !Failure->getSubExpr())
+    return false;
+  const auto *Slot = addressExpression(Call->getArg(1));
+  if (!Slot || !namesStorage(Slot->getSubExpr(), *Fields.Buffer))
+    return false;
+  Operations.insert(Fields.InitialBuffer);
+  Operations.insert(Get);
+  Operations.insert(Slot);
+  Operations.insert(Call);
+  return true;
+}
+
+bool releaseBuffer(const CXXDestructorDecl &Dtor, const BufferFields &Fields,
+                   llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Dtor.getBody());
+  if (!Body || Body->size() != 2)
+    return false;
+  const auto &Ctx = Dtor.getASTContext();
+  const auto *Guard = dyn_cast<IfStmt>(Body->body_front());
+  const auto *Test = bufferGuard(Body->body_front());
+  const auto *Terminate = Guard ? directCall(Guard->getThen()) : nullptr;
+  const auto *Call = directCall(Body->body_back());
+  if (!Test || Test->getOpcode() != BO_NE || !namesStorage(Test->getRHS(), *Fields.Interpreter) ||
+      !exactCurrentInterpreter(directCall(Test->getLHS()), Ctx, Operations) || !isTerminatingCall(Terminate, Ctx) ||
+      !Call || Call->getNumArgs() != 1 || !fromCPython(*Call, Ctx, "pybuffer.h") ||
+      Call->getDirectCallee()->getName() != "PyBuffer_Release")
+    return false;
+  const auto *Slot = addressExpression(Call->getArg(0));
+  if (!Slot || !namesStorage(Slot->getSubExpr(), *Fields.Buffer))
+    return false;
+  Operations.insert(Terminate);
+  Operations.insert(Slot);
+  Operations.insert(Call);
+  return true;
+}
+
+bool bindsBufferReceiver(const CXXMethodDecl &Method) {
+  const auto *Info = Method.getTypeSourceInfo();
+  if (!Info)
+    return false;
+  for (TypeLoc Location = Info->getTypeLoc(); auto Attr = Location.getAsAdjusted<AttributedTypeLoc>();
+       Location = Attr.getModifiedLoc())
+    if (const auto *Lifetime = Attr.getAttrAs<LifetimeBoundAttr>(); Lifetime && !Lifetime->isImplicit())
+      return true;
+  return false;
+}
+
+StringRef bufferMetadataField(const CXXMethodDecl &Method) {
+  if (!Method.getIdentifier())
+    return {};
+  const auto Name = Method.getName();
+  if (Name == "dimensions")
+    return "shape";
+  if (Name == "strides" || Name == "format")
+    return Name;
+  return {};
+}
+
+bool namesBufferField(const Expr *Expression, const FieldDecl &Storage, StringRef Name) {
+  const auto *Member = Expression ? dyn_cast<MemberExpr>(Expression->IgnoreParenImpCasts()) : nullptr;
+  const auto *Field = Member ? dyn_cast<FieldDecl>(Member->getMemberDecl()) : nullptr;
+  return Field && Field->getIdentifier() && Field->getName() == Name &&
+         Field->getParent()->getCanonicalDecl() == Storage.getType()->getAsRecordDecl()->getCanonicalDecl() &&
+         namesStorage(Member->getBase(), Storage);
+}
+
+const CXXConstructExpr *bufferMetadataResult(const Stmt *Item) {
+  const auto *Value = returnedValue(Item);
+  const auto *Expression = Value ? Value->IgnoreImplicit() : nullptr;
+  if (const auto *Cast = dyn_cast_or_null<CXXFunctionalCastExpr>(Expression))
+    Expression = Cast->getSubExpr()->IgnoreImplicit();
+  return dyn_cast_or_null<CXXConstructExpr>(Expression);
+}
+
+bool proveBufferMetadata(const CXXMethodDecl &Method, const BufferFields &Fields,
+                         llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto Name = bufferMetadataField(Method);
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Method.getBody());
+  if (Name.empty() || !Body || Body->size() != 2 || !Method.isConst() || Method.isVirtual() ||
+      Method.getNumParams() || !bindsBufferReceiver(Method))
+    return false;
+  const auto &Ctx = Method.getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  const bool Format = Name == "format";
+  const auto *View = systemStdType(Method.getReturnType(), Format ? "basic_string_view" : "span", SM);
+  const auto *Guard = dyn_cast<IfStmt>(Body->body_front());
+  const auto *Test = bufferGuard(Body->body_front());
+  const auto *Empty = Guard ? bufferMetadataResult(Guard->getThen()) : nullptr;
+  const auto *Result = bufferMetadataResult(Body->body_back());
+  if (!View || !Test || !Empty || Empty->getNumArgs() || !Result || Result->getNumArgs() != (Format ? 1 : 2) ||
+      Empty->getConstructor()->getParent()->getCanonicalDecl() != View->getCanonicalDecl() ||
+      Result->getConstructor()->getParent()->getCanonicalDecl() != View->getCanonicalDecl() ||
+      !namesBufferField(Result->getArg(0), *Fields.Buffer, Name))
+    return false;
+  const auto &Args = View->getTemplateArgs();
+  if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type)
+    return false;
+  const auto *Null = Test;
+  if (Format) {
+    if (!Ctx.hasSameType(Args[0].getAsType(), Ctx.CharTy) || Args[1].getKind() != TemplateArgument::Type ||
+        !isStandardCharTraits(Args[1].getAsType(), Ctx))
+      return false;
+  } else {
+    if (Test->getOpcode() != BO_LOr || Args[1].getKind() != TemplateArgument::Integral ||
+        !Args[1].getAsIntegral().isAllOnes())
+      return false;
+    Null = dyn_cast<BinaryOperator>(Test->getRHS()->IgnoreParenImpCasts());
+    const auto *Bounds = dyn_cast<BinaryOperator>(Test->getLHS()->IgnoreParenImpCasts());
+    const auto *NonPositive = Bounds ? dyn_cast<BinaryOperator>(Bounds->getLHS()->IgnoreParenImpCasts()) : nullptr;
+    const auto *Oversized = Bounds ? dyn_cast<BinaryOperator>(Bounds->getRHS()->IgnoreParenImpCasts()) : nullptr;
+    const auto *Size = dyn_cast<CXXStaticCastExpr>(Result->getArg(1)->IgnoreParenImpCasts());
+    const auto *Data = Result->getArg(0)->getType()->getAs<PointerType>();
+    if (!Bounds || Bounds->getOpcode() != BO_LOr || !NonPositive || NonPositive->getOpcode() != BO_LE ||
+        !namesBufferField(NonPositive->getLHS(), *Fields.Buffer, "ndim") || !isInteger(NonPositive->getRHS(), 0) ||
+        !Oversized || Oversized->getOpcode() != BO_GT || !isInteger(Oversized->getRHS(), 64) ||
+        !namesBufferField(Oversized->getLHS(), *Fields.Buffer, "ndim") ||
+        !Size || !Ctx.hasSameType(Size->getType(), Ctx.getSizeType()) ||
+        !namesBufferField(Size->getSubExpr(), *Fields.Buffer, "ndim") || !Data ||
+        !Ctx.hasSameType(Args[0].getAsType(), Data->getPointeeType().withConst()))
+      return false;
+  }
+  if (!Null || Null->getOpcode() != BO_EQ || !namesBufferField(Null->getLHS(), *Fields.Buffer, Name) ||
+      !isNullLiteral(Null->getRHS()))
+    return false;
+  Operations.insert(Result);
+  Operations.insert(Result->getArg(0)->IgnoreParenImpCasts());
+  return true;
+}
+
+bool matchesBufferConstant(const Expr *Value, unsigned Expected, const ASTContext &Ctx) {
+  Expr::EvalResult Result;
+  return Value && Value->EvaluateAsInt(Result, Ctx) && Result.Val.getInt() == Expected;
+}
+
+bool raisesBufferError(const Stmt *Item) {
+  const auto *Guard = dyn_cast<IfStmt>(Item);
+  const auto *Failure = Guard ? directCall(Guard->getThen()) : nullptr;
+  const auto *Callee = Failure ? Failure->getDirectCallee() : nullptr;
+  return Callee && Callee->isNoReturn() && adapterKind(*Callee) == AdapterKind::RaiseError &&
+         hasProvenCPythonAdapter(*Callee);
+}
+
+bool bufferSpanTypes(QualType Return, bool Writable, const ASTContext &Ctx,
+                     const ClassTemplateSpecializationDecl *&View, QualType &Element) {
+  const auto &SM = Ctx.getSourceManager();
+  View = systemStdType(Return, "span", SM);
+  if (!View)
+    return false;
+  const auto &Args = View->getTemplateArgs();
+  if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type ||
+      Args[1].getKind() != TemplateArgument::Integral || !Args[1].getAsIntegral().isAllOnes())
+    return false;
+  Element = Args[0].getAsType();
+  const auto *Enum = Element->getAs<EnumType>();
+  const auto *Decl = Enum ? Enum->getDecl() : nullptr;
+  return Decl && Decl->getName() == "byte" && Decl->isInStdNamespace() && SM.isInSystemHeader(Decl->getLocation()) &&
+         !Element.isVolatileQualified() && !Element.isRestrictQualified() && Element.isConstQualified() != Writable;
+}
+
+bool proveContiguousBufferBytes(const CXXMethodDecl &Method, const BufferFields &Fields,
+                                llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  if (!Method.getIdentifier() || Method.getNumParams() || Method.isVirtual() || !bindsBufferReceiver(Method))
+    return false;
+  const auto Name = Method.getName();
+  const bool Writable = Name == "writable_bytes";
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Method.getBody());
+  if ((Name != "contiguous_bytes" && !Writable) || Method.isConst() == Writable ||
+      !Body || Body->size() != (Writable ? 6 : 4))
+    return false;
+  const auto &Ctx = Method.getASTContext();
+  const ClassTemplateSpecializationDecl *View = nullptr;
+  QualType Element;
+  if (!bufferSpanTypes(Method.getReturnType(), Writable, Ctx, View, Element))
+    return false;
+
+  auto Items = Body->body_begin();
+  const auto *Mask = Writable ? localConstant(*Items++) : nullptr;
+  const auto *Flags = bufferGuard(*Items);
+  const auto *Masked = Flags ? dyn_cast<BinaryOperator>(Flags->getLHS()->IgnoreParenImpCasts()) : nullptr;
+  constexpr unsigned Contiguous = 0x38, ContiguousWrite = 0x39;
+  if (!Flags || Flags->getOpcode() != BO_NE || !Masked || Masked->getOpcode() != BO_And ||
+      !namesStorage(Masked->getLHS(), *Fields.Flags) || !raisesBufferError(*Items++) ||
+      (Writable ? (!Mask || !Mask->isConstexpr() || !matchesBufferConstant(Mask->getInit(), ContiguousWrite, Ctx) ||
+                   directVariable(Masked->getRHS()) != Mask || directVariable(Flags->getRHS()) != Mask)
+                : (!matchesBufferConstant(Masked->getRHS(), Contiguous, Ctx) ||
+                   !matchesBufferConstant(Flags->getRHS(), Contiguous, Ctx))))
+    return false;
+  if (Writable) {
+    const auto *ReadOnly = bufferGuard(*Items);
+    if (!ReadOnly || ReadOnly->getOpcode() != BO_NE || !namesBufferField(ReadOnly->getLHS(), *Fields.Buffer, "readonly") ||
+        !isInteger(ReadOnly->getRHS(), 0) || !raisesBufferError(*Items++))
+      return false;
+  }
+  const auto *Zero = bufferGuard(*Items);
+  const auto *EmptyGuard = dyn_cast<IfStmt>(*Items++);
+  const auto *Empty = EmptyGuard ? bufferMetadataResult(EmptyGuard->getThen()) : nullptr;
+  if (!Zero || Zero->getOpcode() != BO_EQ || !namesBufferField(Zero->getLHS(), *Fields.Buffer, "len") ||
+      !isInteger(Zero->getRHS(), 0) || !Empty || Empty->getNumArgs() ||
+      Empty->getConstructor()->getParent()->getCanonicalDecl() != View->getCanonicalDecl())
+    return false;
+  const auto *Invalid = bufferGuard(*Items);
+  if (!Invalid || Invalid->getOpcode() != BO_LOr || !raisesBufferError(*Items++))
+    return false;
+  const auto *Negative = dyn_cast<BinaryOperator>(Invalid->getLHS()->IgnoreParenImpCasts());
+  const auto *Null = dyn_cast<BinaryOperator>(Invalid->getRHS()->IgnoreParenImpCasts());
+  if (!Negative || Negative->getOpcode() != BO_LT || !namesBufferField(Negative->getLHS(), *Fields.Buffer, "len") ||
+      !isInteger(Negative->getRHS(), 0) || !Null || Null->getOpcode() != BO_EQ ||
+      !namesBufferField(Null->getLHS(), *Fields.Buffer, "buf") || !isNullLiteral(Null->getRHS()))
+    return false;
+
+  const auto *Result = bufferMetadataResult(*Items);
+  if (!Result || Result->getNumArgs() != 2 ||
+      Result->getConstructor()->getParent()->getCanonicalDecl() != View->getCanonicalDecl())
+    return false;
+  const auto *Data = dyn_cast<CXXStaticCastExpr>(Result->getArg(0)->IgnoreParenImpCasts());
+  const auto *Length = dyn_cast<CXXStaticCastExpr>(Result->getArg(1)->IgnoreParenImpCasts());
+  if (!Data || !Ctx.hasSameType(Data->getType(), Ctx.getPointerType(Element)) ||
+      !namesBufferField(Data->getSubExpr(), *Fields.Buffer, "buf") ||
+      !Length || !Ctx.hasSameType(Length->getType(), Ctx.getSizeType()) ||
+      !namesBufferField(Length->getSubExpr(), *Fields.Buffer, "len"))
+    return false;
+  Operations.insert(Data);
+  Operations.insert(Result);
+  return true;
+}
+
+const BinaryOperator *bufferComparison(const Expr *Expression, BinaryOperatorKind Opcode) {
+  const auto *Op = Expression ? dyn_cast<BinaryOperator>(Expression->IgnoreParenImpCasts()) : nullptr;
+  return Op && Op->getOpcode() == Opcode ? Op : nullptr;
+}
+
+void bufferDisjunction(const Expr *Expression, llvm::SmallVectorImpl<const Expr *> &Terms) {
+  if (const auto *Or = bufferComparison(Expression, BO_LOr)) {
+    bufferDisjunction(Or->getLHS(), Terms);
+    bufferDisjunction(Or->getRHS(), Terms);
+  } else if (Expression) {
+    Terms.push_back(Expression);
+  }
+}
+
+bool bufferFieldConstant(const Expr *Expression, BinaryOperatorKind Opcode, const FieldDecl &Storage,
+                         StringRef Name, unsigned Value) {
+  const auto *Op = bufferComparison(Expression, Opcode);
+  return Op && namesBufferField(Op->getLHS(), Storage, Name) && isInteger(Op->getRHS(), Value);
+}
+
+bool bufferVarConstant(const Expr *Expression, BinaryOperatorKind Opcode, const VarDecl *Variable,
+                       unsigned Value) {
+  const auto *Op = bufferComparison(Expression, Opcode);
+  return Op && directVariable(Op->getLHS()) == Variable && isInteger(Op->getRHS(), Value);
+}
+
+bool bufferExtremum(const Expr *Expression, QualType Width, bool Minimum, const ASTContext &Ctx) {
+  Expr::EvalResult Value;
+  if (!Expression || !Ctx.hasSameUnqualifiedType(Width, Expression->getType()) ||
+      !Expression->EvaluateAsInt(Value, Ctx))
+    return false;
+  const auto &Int = Value.Val.getInt();
+  return Int.isSigned() && (Minimum ? Int.isMinSignedValue() : Int.isMaxSignedValue());
+}
+
+const CXXMemberCallExpr *bufferContainerMember(const Expr *Expression, const VarDecl &Container,
+                                            StringRef Name, const SourceManager &SM) {
+  const auto *Call = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Expression));
+  const auto *Method = Call ? Call->getMethodDecl() : nullptr;
+  const auto *Record = Container.getType()->getAsCXXRecordDecl();
+  return Method && Record && Method->getIdentifier() && Method->getName() == Name &&
+                 Method->getParent()->getCanonicalDecl() == Record->getCanonicalDecl() &&
+                 SM.isInSystemHeader(Method->getLocation()) && Call->getNumArgs() == 0 &&
+                 directVariable(Call->getImplicitObjectArgument()) == &Container ? Call : nullptr;
+}
+
+bool bufferIndex(const Expr *Expression, const VarDecl &Container, const VarDecl &Axis,
+                 const SourceManager &SM) {
+  const auto *Call = dyn_cast_or_null<CXXOperatorCallExpr>(directCall(Expression));
+  const auto *Method = Call ? dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee()) : nullptr;
+  const auto *Record = Container.getType()->getAsCXXRecordDecl();
+  return Method && Record && Method->getParent()->getCanonicalDecl() == Record->getCanonicalDecl() &&
+         SM.isInSystemHeader(Method->getLocation()) && Call->getOperator() == OO_Subscript &&
+         Call->getNumArgs() == 2 && directVariable(Call->getArg(0)) == &Container &&
+         directVariable(Call->getArg(1)) == &Axis;
+}
+
+bool bufferMetadataLocal(const VarDecl &Variable, const CXXMethodDecl &Method, const BufferFields &Fields,
+                         StringRef Name) {
+  const auto *Call = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Variable.getInit()));
+  const auto *Get = Call ? Call->getMethodDecl() : nullptr;
+  llvm::SmallPtrSet<const Expr *, 4> Operations;
+  return Get && Get->getParent()->getCanonicalDecl() == Method.getParent()->getCanonicalDecl() &&
+         Get->getIdentifier() && Get->getName() == Name && Call->getNumArgs() == 0 &&
+         isa<CXXThisExpr>(Call->getImplicitObjectArgument()->IgnoreParenImpCasts()) &&
+         proveBufferMetadata(*Get, Fields, Operations);
+}
+
+bool bufferRankGuard(const Stmt *Item, const FieldDecl &Storage, const VarDecl &Indices,
+                     const VarDecl &Shape, const VarDecl &Strides, const ASTContext &Ctx) {
+  llvm::SmallVector<const Expr *, 5> Terms;
+  bufferDisjunction(simpleGuardCondition(dyn_cast<IfStmt>(Item)), Terms);
+  if (Terms.size() != 5 || !raisesBufferError(Item) ||
+      !bufferFieldConstant(Terms[0], BO_LT, Storage, "ndim", 0) ||
+      !bufferFieldConstant(Terms[1], BO_GT, Storage, "ndim", 64))
+    return false;
+  const auto &SM = Ctx.getSourceManager();
+  const auto *Rank = bufferComparison(Terms[2], BO_NE);
+  const auto *Cast = Rank ? dyn_cast<CXXStaticCastExpr>(Rank->getLHS()->IgnoreParenImpCasts()) : nullptr;
+  const auto *DimensionCount = bufferComparison(Terms[3], BO_NE);
+  const auto *StrideCount = bufferComparison(Terms[4], BO_NE);
+  return Cast && Ctx.hasSameType(Cast->getType(), Ctx.getSizeType()) &&
+         namesBufferField(Cast->getSubExpr(), Storage, "ndim") &&
+         bufferContainerMember(Rank->getRHS(), Indices, "size", SM) &&
+         DimensionCount && bufferContainerMember(DimensionCount->getLHS(), Shape, "size", SM) &&
+         bufferContainerMember(DimensionCount->getRHS(), Indices, "size", SM) &&
+         StrideCount && bufferContainerMember(StrideCount->getLHS(), Strides, "size", SM) &&
+         bufferContainerMember(StrideCount->getRHS(), Indices, "size", SM);
+}
+
+bool bufferDirectGuard(const Stmt *Item, const FieldDecl &Storage) {
+  llvm::SmallVector<const Expr *, 4> Terms;
+  bufferDisjunction(simpleGuardCondition(dyn_cast<IfStmt>(Item)), Terms);
+  if (Terms.size() != 4 || !raisesBufferError(Item))
+    return false;
+  const auto *Indirect = bufferComparison(Terms[0], BO_NE);
+  const auto *Null = bufferComparison(Terms[1], BO_EQ);
+  const auto *Short = bufferComparison(Terms[3], BO_LT);
+  return Indirect && namesBufferField(Indirect->getLHS(), Storage, "suboffsets") &&
+         isNullLiteral(Indirect->getRHS()) && Null && namesBufferField(Null->getLHS(), Storage, "buf") &&
+         isNullLiteral(Null->getRHS()) && bufferFieldConstant(Terms[2], BO_LE, Storage, "itemsize", 0) &&
+         Short && namesBufferField(Short->getLHS(), Storage, "len") &&
+         namesBufferField(Short->getRHS(), Storage, "itemsize");
+}
+
+bool bufferOffsetBudget(const FunctionDecl &Fn, QualType Width) {
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Fn.getBody());
+  const auto &Ctx = Fn.getASTContext();
+  if (!Body || Body->size() != 5 || Fn.getNumParams() != 3 ||
+      !Ctx.hasSameType(Fn.getParamDecl(0)->getType(), Ctx.getLValueReferenceType(Width)) ||
+      !Ctx.hasSameType(Fn.getParamDecl(1)->getType(), Width) ||
+      !Ctx.hasSameType(Fn.getParamDecl(2)->getType(), Width))
+    return false;
+  const auto *Remaining = Fn.getParamDecl(0);
+  const auto *Count = Fn.getParamDecl(1);
+  const auto *Stride = Fn.getParamDecl(2);
+  const auto Items = Body->body_begin();
+  const auto *Empty = bufferGuard(Items[0]);
+  const auto *Early = dyn_cast<IfStmt>(Items[0]);
+  const auto *Return = Early ? dyn_cast<ReturnStmt>(Early->getThen()) : nullptr;
+  if (!Empty || Empty->getOpcode() != BO_LOr || !Return || Return->getRetValue() ||
+      !bufferVarConstant(Empty->getLHS(), BO_EQ, Count, 0) ||
+      !bufferVarConstant(Empty->getRHS(), BO_EQ, Stride, 0))
+    return false;
+  const auto *Minimum = bufferGuard(Items[1]);
+  if (!Minimum || Minimum->getOpcode() != BO_EQ || directVariable(Minimum->getLHS()) != Stride ||
+      !bufferExtremum(Minimum->getRHS(), Width, /*Minimum=*/true, Ctx) || !raisesBufferError(Items[1]))
+    return false;
+  const auto *Magnitude = localConstant(Items[2]);
+  const auto *Abs = Magnitude ? dyn_cast<ConditionalOperator>(Magnitude->getInit()->IgnoreImplicit()) : nullptr;
+  const auto *Negate = Abs ? dyn_cast<UnaryOperator>(Abs->getTrueExpr()->IgnoreParenImpCasts()) : nullptr;
+  if (!Abs || !Negate || Negate->getOpcode() != UO_Minus || directVariable(Negate->getSubExpr()) != Stride ||
+      !bufferVarConstant(Abs->getCond(), BO_LT, Stride, 0) || directVariable(Abs->getFalseExpr()) != Stride)
+    return false;
+  const auto *Overflow = bufferGuard(Items[3]);
+  const auto *Quotient = Overflow ? bufferComparison(Overflow->getRHS(), BO_Div) : nullptr;
+  const auto *Update = dyn_cast<CompoundAssignOperator>(Items[4]);
+  const auto *Cost = Update ? bufferComparison(Update->getRHS(), BO_Mul) : nullptr;
+  return Overflow && Overflow->getOpcode() == BO_GT && directVariable(Overflow->getLHS()) == Count &&
+         Quotient && directVariable(Quotient->getLHS()) == Remaining &&
+         directVariable(Quotient->getRHS()) == Magnitude && raisesBufferError(Items[3]) &&
+         Update && Update->getOpcode() == BO_SubAssign && directVariable(Update->getLHS()) == Remaining &&
+         Cost && directVariable(Cost->getLHS()) == Count && directVariable(Cost->getRHS()) == Magnitude;
+}
+
+bool fillBufferCoordinates(const Stmt *Item, const VarDecl &Indices, const VarDecl &Shape, const VarDecl &Strides,
+                           const VarDecl &Coordinates, const VarDecl &Forward, const VarDecl &Backward,
+                           const ASTContext &Ctx) {
+  const auto &SM = Ctx.getSourceManager();
+  const auto *Loop = dyn_cast<ForStmt>(Item);
+  const auto *Body = Loop ? dyn_cast<CompoundStmt>(Loop->getBody()) : nullptr;
+  const auto *Axis = Loop && Loop->getInit() ? localVariable(Loop->getInit()) : nullptr;
+  const auto *Test = Loop ? bufferComparison(Loop->getCond(), BO_LT) : nullptr;
+  const auto *Step = Loop ? dyn_cast_or_null<UnaryOperator>(Loop->getInc()) : nullptr;
+  if (!Body || Body->size() != 8 || !Axis || !Axis->getInit() || !isInteger(Axis->getInit(), 0) ||
+      !Ctx.hasSameType(Axis->getType(), Ctx.getSizeType()) || !Test || directVariable(Test->getLHS()) != Axis ||
+      !bufferContainerMember(Test->getRHS(), Indices, "size", SM) ||
+      !Step || Step->getOpcode() != UO_PreInc || directVariable(Step->getSubExpr()) != Axis)
+    return false;
+  const auto Items = Body->body_begin();
+  llvm::SmallVector<const Expr *, 3> Bounds;
+  bufferDisjunction(simpleGuardCondition(dyn_cast<IfStmt>(Items[0])), Bounds);
+  if (Bounds.size() != 3 || !raisesBufferError(Items[0]))
+    return false;
+  const VarDecl *const Arrays[] = {&Coordinates, &Shape, &Strides};
+  for (unsigned I = 0; I < Bounds.size(); ++I) {
+    const auto *Bound = bufferComparison(Bounds[I], BO_GE);
+    if (!Bound || directVariable(Bound->getLHS()) != Axis ||
+        !bufferContainerMember(Bound->getRHS(), *Arrays[I], "size", SM))
+      return false;
+  }
+  const auto *Dimension = localConstant(Items[1]);
+  const auto *Index = localConstant(Items[2]);
+  if (!Dimension || !Index || !bufferIndex(Dimension->getInit(), Shape, *Axis, SM) ||
+      !bufferIndex(Index->getInit(), Indices, *Axis, SM))
+    return false;
+  llvm::SmallVector<const Expr *, 2> Limits;
+  bufferDisjunction(simpleGuardCondition(dyn_cast<IfStmt>(Items[3])), Limits);
+  const auto *OutOfRange = Limits.size() == 2 ? bufferComparison(Limits[1], BO_GE) : nullptr;
+  const auto *Limit = OutOfRange ? dyn_cast<CXXStaticCastExpr>(OutOfRange->getRHS()->IgnoreParenImpCasts()) : nullptr;
+  if (!OutOfRange || !bufferVarConstant(Limits[0], BO_LE, Dimension, 0) ||
+      directVariable(OutOfRange->getLHS()) != Index || !Limit ||
+      !Ctx.hasSameType(Limit->getType(), Ctx.getSizeType()) || directVariable(Limit->getSubExpr()) != Dimension ||
+      !raisesBufferError(Items[3]))
+    return false;
+  const auto *Coordinate = localConstant(Items[4]);
+  const auto *Cast = Coordinate ? dyn_cast<CXXStaticCastExpr>(Coordinate->getInit()->IgnoreImplicit()) : nullptr;
+  const auto *Stride = localConstant(Items[5]);
+  const auto *Charge = directCall(Items[6]);
+  const auto *BudgetCheck = Charge ? Charge->getDirectCallee() : nullptr;
+  const auto *Budget = Charge && Charge->getNumArgs() == 3
+                           ? dyn_cast<ConditionalOperator>(Charge->getArg(0)->IgnoreParenImpCasts()) : nullptr;
+  const auto *Assign = dyn_cast<BinaryOperator>(Items[7]);
+  const auto Width = Forward.getType();
+  return Cast && Ctx.hasSameType(Cast->getType(), Width) && directVariable(Cast->getSubExpr()) == Index &&
+         Stride && bufferIndex(Stride->getInit(), Strides, *Axis, SM) && Budget &&
+         bufferVarConstant(Budget->getCond(), BO_LT, Stride, 0) &&
+         directVariable(Budget->getTrueExpr()) == &Backward && directVariable(Budget->getFalseExpr()) == &Forward &&
+         directVariable(Charge->getArg(1)) == Coordinate && directVariable(Charge->getArg(2)) == Stride &&
+         BudgetCheck && bufferOffsetBudget(*BudgetCheck, Width) &&
+         Assign && Assign->getOpcode() == BO_Assign && bufferIndex(Assign->getLHS(), Coordinates, *Axis, SM) &&
+         directVariable(Assign->getRHS()) == Coordinate;
+}
+
+const CallExpr *proveStridedBufferElement(const CXXMethodDecl &Method, const BufferFields &Fields,
+                                         llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Method.getBody());
+  if (!Method.getIdentifier() || Method.getName() != "element" || Method.getNumParams() != 1 ||
+      !Method.isConst() || Method.isVirtual() || !Body || Body->size() != 10 || !bindsBufferReceiver(Method))
+    return nullptr;
+  const auto &Ctx = Method.getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  const auto *Indices = Method.getParamDecl(0);
+  const auto *IndexSpan = systemStdType(Indices->getType(), "span", SM);
+  if (!IndexSpan || IndexSpan->getTemplateArgs().size() != 2 ||
+      IndexSpan->getTemplateArgs()[0].getKind() != TemplateArgument::Type ||
+      !Ctx.hasSameType(IndexSpan->getTemplateArgs()[0].getAsType(), Ctx.getSizeType().withConst()))
+    return nullptr;
+  const ClassTemplateSpecializationDecl *View = nullptr;
+  QualType Element;
+  if (!bufferSpanTypes(Method.getReturnType(), /*Writable=*/false, Ctx, View, Element))
+    return nullptr;
+
+  const auto Items = Body->body_begin();
+  const auto *Shape = localConstant(Items[0]);
+  const auto *Strides = localConstant(Items[1]);
+  if (!Shape || !Strides || !bufferMetadataLocal(*Shape, Method, Fields, "dimensions") ||
+      !bufferMetadataLocal(*Strides, Method, Fields, "strides") ||
+      !bufferRankGuard(Items[2], *Fields.Buffer, *Indices, *Shape, *Strides, Ctx) ||
+      !bufferDirectGuard(Items[3], *Fields.Buffer))
+    return nullptr;
+  const auto *Coordinates = localVariable(Items[4]);
+  const auto *Array = Coordinates ? systemStdType(Coordinates->getType(), "array", SM) : nullptr;
+  const auto *Init = Coordinates && Coordinates->getInit()
+                         ? dyn_cast<InitListExpr>(Coordinates->getInit()->IgnoreImplicit()) : nullptr;
+  const auto *Written = Init && Init->isSemanticForm() && Init->getSyntacticForm() ? Init->getSyntacticForm() : Init;
+  const auto *Forward = localVariable(Items[5]);
+  const auto *Backward = localVariable(Items[6]);
+  if (!Array || !Written || Written->getNumInits() || !Forward || !Backward ||
+      !Forward->getInit() || !Backward->getInit())
+    return nullptr;
+  const auto &Args = Array->getTemplateArgs();
+  const auto Width = Forward->getType();
+  const auto *High = bufferComparison(Forward->getInit(), BO_Sub);
+  const auto *WidthMinusOne = High ? bufferComparison(High->getRHS(), BO_Sub) : nullptr;
+  if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type || Args[1].getKind() != TemplateArgument::Integral ||
+      Args[1].getAsIntegral() != 64 || !Ctx.hasSameType(Args[0].getAsType(), Width) ||
+      !Width->isSignedIntegerType() || !Ctx.hasSameType(Width, Backward->getType()) ||
+      !High || !bufferExtremum(High->getLHS(), Width, /*Minimum=*/false, Ctx) ||
+      !WidthMinusOne || !namesBufferField(WidthMinusOne->getLHS(), *Fields.Buffer, "itemsize") ||
+      !isInteger(WidthMinusOne->getRHS(), 1) || !bufferExtremum(Backward->getInit(), Width, /*Minimum=*/false, Ctx) ||
+      !fillBufferCoordinates(Items[7], *Indices, *Shape, *Strides, *Coordinates, *Forward, *Backward, Ctx))
+    return nullptr;
+
+  const auto *Address = localConstant(Items[8]);
+  const auto *Lookup = Address ? directCall(Address->getInit()) : nullptr;
+  if (!Lookup || Lookup->getNumArgs() != 2 || !fromCPython(*Lookup, Ctx, "pybuffer.h") ||
+      Lookup->getDirectCallee()->getName() != "PyBuffer_GetPointer" ||
+      !Ctx.hasSameType(Lookup->getType(), Ctx.getPointerType(Ctx.VoidTy)))
+    return nullptr;
+  const auto *Slot = addressExpression(Lookup->getArg(0));
+  const auto *Data = bufferContainerMember(Lookup->getArg(1), *Coordinates, "data", SM);
+  const auto *Result = bufferMetadataResult(Items[9]);
+  if (!Slot || !namesStorage(Slot->getSubExpr(), *Fields.Buffer) || !Data ||
+      !Result || Result->getNumArgs() != 2 ||
+      Result->getConstructor()->getParent()->getCanonicalDecl() != View->getCanonicalDecl())
+    return nullptr;
+  const auto *Bytes = dyn_cast<CXXStaticCastExpr>(Result->getArg(0)->IgnoreParenImpCasts());
+  const auto *Length = dyn_cast<CXXStaticCastExpr>(Result->getArg(1)->IgnoreParenImpCasts());
+  if (!Bytes || !Ctx.hasSameType(Bytes->getType(), Ctx.getPointerType(Element)) ||
+      directVariable(Bytes->getSubExpr()) != Address || !Length ||
+      !Ctx.hasSameType(Length->getType(), Ctx.getSizeType()) ||
+      !namesBufferField(Length->getSubExpr(), *Fields.Buffer, "itemsize"))
+    return nullptr;
+
+  // Every operand passed to CPython describes this export. The coordinate
+  // array has one verified index per active dimension and lives through the
+  // lookup. The result belongs to the export, not that array.
+  Operations.insert(Slot);
+  Operations.insert(Data);
+  Operations.insert(Lookup);
+  Operations.insert(Bytes);
+  Operations.insert(Result);
+  return Lookup;
+}
+
+bool checkBufferOwner(const CXXRecordDecl &Record, const BufferFields &Fields) {
+  const auto *Definition = Record.getDefinition();
+  if (Definition->hasSimpleCopyConstructor() || Definition->hasSimpleMoveConstructor() ||
+      Definition->hasSimpleCopyAssignment() || Definition->hasSimpleMoveAssignment())
+    return false;
+  bool Acquire = false, Release = false, Borrow = false;
+  for (const auto *Member : Definition->methods()) {
+    if (Member->isDeleted() || Member->isImplicit())
+      continue;
+    llvm::SmallPtrSet<const Expr *, 8> Operations;
+    if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(Member); Ctor && !Acquire) {
+      if (!acquireBuffer(*Ctor, Fields, Operations))
+        return false;
+      Acquire = true;
+    } else if (const auto *Dtor = dyn_cast<CXXDestructorDecl>(Member); Dtor && !Release) {
+      if (!releaseBuffer(*Dtor, Fields, Operations))
+        return false;
+      Release = true;
+    } else if (!Borrow && Member->getIdentifier() && Member->getName() == "view" &&
+               Member->getNumParams() == 0 && Member->isConst() && !Member->isVirtual()) {
+      const auto &Ctx = Member->getASTContext();
+      const auto *Body = dyn_cast_or_null<CompoundStmt>(Member->getBody());
+      if (!bindsBufferReceiver(*Member) || !Body || Body->size() != 1 ||
+          !Ctx.hasSameType(Member->getReturnType(), Ctx.getLValueReferenceType(Fields.Buffer->getType().withConst())) ||
+          !namesStorage(returnedValue(Body->body_front()), *Fields.Buffer))
+        return false;
+      Borrow = true;
+    } else if (!proveBufferMetadata(*Member, Fields, Operations) &&
+               !proveContiguousBufferBytes(*Member, Fields, Operations) &&
+               !proveStridedBufferElement(*Member, Fields, Operations)) {
+      return false;
+    }
+  }
+  return Acquire && Release && Borrow;
+}
+
+} // namespace
+
+bool hasProvenBufferExport(const CXXRecordDecl &Record) {
+  const auto Fields = bufferFields(Record);
+  return Fields && checkBufferOwner(Record, *Fields);
+}
+
+bool provesBufferElementBorrow(const FunctionDecl &Function, const CallExpr &Call) {
+  const auto *Method = dyn_cast<CXXMethodDecl>(&Function);
+  const auto *Callee = Call.getDirectCallee();
+  if (!Method || !Callee || !Callee->getIdentifier() || Callee->getName() != "PyBuffer_GetPointer")
+    return false;
+  const auto Fields = bufferFields(*Method->getParent());
+  llvm::SmallPtrSet<const Expr *, 8> Operations;
+  return Fields && proveStridedBufferElement(*Method, *Fields, Operations) == &Call;
+}
+
+bool declaresBufferExport(const CXXRecordDecl &Record) {
+  return hasMarker(Record, "safe_cxx.cpython.buffer_export");
+}
+
+bool isBufferExportStorage(const FieldDecl &Field) {
+  const auto *Record = dyn_cast<CXXRecordDecl>(Field.getParent());
+  const auto Fields = Record ? bufferFields(*Record, /*VerifyInitializer=*/false) : std::nullopt;
+  return Fields && (Fields->Buffer == &Field || Fields->Interpreter == &Field);
+}
+
+const Expr *bufferExportInitialization(const FieldDecl &Field, const Expr &Init) {
+  const auto *Record = dyn_cast<CXXRecordDecl>(Field.getParent());
+  const auto Fields = Record ? bufferFields(*Record, /*VerifyInitializer=*/false) : std::nullopt;
+  if (!Fields || Fields->Buffer != &Field)
+    return nullptr;
+  const auto *List = dyn_cast<InitListExpr>(Init.IgnoreImplicit());
+  const auto *Written = List && List->isSemanticForm() && List->getSyntacticForm()
+                            ? List->getSyntacticForm() : List;
+  if (!Written || Written->getNumInits())
+    return nullptr;
+  return List->isSemanticForm() ? List : List->getSemanticForm();
+}
+
 void collectClosedReferenceOperations(
     const FunctionDecl &Function, llvm::SmallPtrSetImpl<const Expr *> &Out) {
   if (declaresCPythonAdapter(Function)) {
@@ -5199,6 +5902,17 @@ void collectClosedReferenceOperations(
     }
   }
   if (const auto *Method = dyn_cast<CXXMethodDecl>(&Function)) {
+    if (const auto Fields = bufferFields(*Method->getParent())) {
+      llvm::SmallPtrSet<const Expr *, 8> Operations;
+      const auto *Ctor = dyn_cast<CXXConstructorDecl>(Method);
+      const auto *Dtor = dyn_cast<CXXDestructorDecl>(Method);
+      if ((Ctor && acquireBuffer(*Ctor, *Fields, Operations)) ||
+          (Dtor && releaseBuffer(*Dtor, *Fields, Operations)) ||
+          proveBufferMetadata(*Method, *Fields, Operations) ||
+          proveContiguousBufferBytes(*Method, *Fields, Operations) ||
+          proveStridedBufferElement(*Method, *Fields, Operations))
+        Out.insert(Operations.begin(), Operations.end());
+    }
     if (const auto *Storage = threadDetachField(*Method->getParent())) {
       // Local class members can be checked before the enclosing function is
       // complete. Its stack scope and paired operations are checked at TU end.
