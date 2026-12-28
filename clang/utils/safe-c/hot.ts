@@ -15,8 +15,11 @@ function tool(cc: string): string | undefined {
   try {
     const bin = dirname(cc), exe = join(bin, "safe-c-hot");
     if (realpathSync(cc) !== realpathSync(join(bin, "clang"))) return;
-    const n = Bun.spawnSync(["ninja", "-C", join(bin, ".."), "-n", "clang", "safe-c-hot"]);
-    if (existsSync(exe) && n.exitCode === 0 && n.stdout.toString().includes("no work to do")) return exe;
+    const n = Bun.spawnSync(["ninja", "-C", join(bin, ".."), "-n", "-d", "explain", "clang", "safe-c-hot"]);
+    // Why Ninja would build something. A new commit is no reason: it only changes the revision in the version text.
+    const why = (n.stdout.toString() + n.stderr.toString()).split("\n").filter((l) => l.startsWith("ninja explain:"))
+      .filter((l) => !l.endsWith(" is dirty") && !/ (\S*\/)?(VCSRevision\.h|VCSVersion\.inc) older than /.test(l));
+    if (existsSync(exe) && n.exitCode === 0 && why.length === 0) return exe;
   } catch {}
   console.log("checking one program at a time; faster after: ninja -C build.noindex clang safe-c-hot");
 }
