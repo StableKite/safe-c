@@ -6268,11 +6268,140 @@ bool hasProvenCPythonGCTraversal(const FunctionDecl &Fn) {
   return collectGCOperations(Fn, Operations);
 }
 
+namespace {
+
+bool isPublicDetachCall(const FunctionDecl *Fn) {
+  return Fn && hasMarker(*Fn, "safe_cxx.cpython.public_detached_call");
+}
+
+class DetachedNativeEffects : public RecursiveASTVisitor<DetachedNativeEffects> {
+  llvm::SmallPtrSet<const FunctionDecl *, 16> Checked;
+
+public:
+  bool check(const FunctionDecl *Fn) {
+    if (!Fn || Fn->isDependentContext() || isPublicDetachCall(Fn) ||
+        inCPythonHeaders(Fn->getASTContext().getSourceManager(), Fn->getLocation()))
+      return false;
+    if (Fn->getBuiltinID())
+      return true;
+    if (const auto *Method = dyn_cast<CXXMethodDecl>(Fn); Method && Method->isVirtual() &&
+        !Method->hasAttr<FinalAttr>() && !Method->getParent()->hasAttr<FinalAttr>())
+      return false;
+    const FunctionDecl *Definition = nullptr;
+    const auto *Body = Fn->getBody(Definition);
+    if (!Body)
+      return false;
+    if (!Checked.insert(Fn->getCanonicalDecl()).second)
+      return true;
+    if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(Definition))
+      for (const auto *Init : Ctor->inits())
+        if (!TraverseStmt(Init->getInit()))
+          return false;
+    if (const auto *Dtor = dyn_cast<CXXDestructorDecl>(Definition)) {
+      // Compiler-generated member/base teardown may call a destructor even
+      // when the written destructor body is empty.
+      const auto *Owner = Dtor->getParent();
+      for (const auto &Base : Owner->bases())
+        if (!checkTeardown(Base.getType(), Dtor->getASTContext()))
+          return false;
+      for (const auto *Field : Owner->fields())
+        if (!checkTeardown(Field->getType(), Dtor->getASTContext()))
+          return false;
+    }
+    return TraverseStmt(const_cast<Stmt *>(Body));
+  }
+
+  bool checkTeardown(QualType Type, const ASTContext &Ctx) {
+    const auto *Record = Ctx.getBaseElementType(Type)->getAsCXXRecordDecl();
+    return !Record || (Record->hasDefinition() &&
+                       (Record->hasTrivialDestructor() || check(Record->getDestructor())));
+  }
+
+  bool VisitCallExpr(const CallExpr *Call) { return check(Call->getDirectCallee()); }
+
+  bool VisitCXXConstructExpr(const CXXConstructExpr *Construction) {
+    const auto *Ctor = Construction->getConstructor();
+    return Ctor->isTrivial() || check(Ctor);
+  }
+
+  bool VisitVarDecl(const VarDecl *Variable) {
+    return checkTeardown(Variable->getType(), Variable->getASTContext());
+  }
+
+  bool VisitCXXBindTemporaryExpr(const CXXBindTemporaryExpr *Temporary) {
+    const auto *Dtor = Temporary->getTemporary()->getDestructor();
+    return Dtor->isTrivial() || check(Dtor);
+  }
+
+  bool VisitDeclRefExpr(const DeclRefExpr *Reference) {
+    const auto *Variable = dyn_cast<VarDecl>(Reference->getDecl());
+    return !Variable || !inCPythonHeaders(Variable->getASTContext().getSourceManager(),
+                                          Variable->getLocation());
+  }
+};
+
+class PublicDetachUses : public RecursiveASTVisitor<PublicDetachUses> {
+  const SourceManager &SM;
+  llvm::SmallVectorImpl<const Decl *> &Invalid;
+  llvm::SmallPtrSet<const DeclRefExpr *, 16> DirectCalls;
+  llvm::SmallVector<const DeclRefExpr *, 16> References;
+
+public:
+  PublicDetachUses(const SourceManager &SM, llvm::SmallVectorImpl<const Decl *> &Invalid)
+      : SM(SM), Invalid(Invalid) {}
+  bool shouldVisitTemplateInstantiations() const { return true; }
+
+  bool TraverseDecl(Decl *D) {
+    if (D && !isa<TranslationUnitDecl>(D) && SM.isInSystemHeader(D->getLocation()))
+      return true;
+    return RecursiveASTVisitor::TraverseDecl(D);
+  }
+
+  bool VisitCallExpr(const CallExpr *Call) {
+    const auto *Adapter = Call->getDirectCallee();
+    if (!isPublicDetachCall(Adapter) || Call->getNumArgs() != 1)
+      return true;
+    if (const auto *Direct = dyn_cast<DeclRefExpr>(Call->getCallee()->IgnoreParenImpCasts()))
+      DirectCalls.insert(Direct);
+    const auto *Body = dyn_cast_or_null<CompoundStmt>(Adapter->getBody());
+    const auto *Local = Body && !Body->body_empty() ? dyn_cast<DeclStmt>(Body->body_front()) : nullptr;
+    const auto *Guard = Local && Local->isSingleDecl() ? dyn_cast<CXXRecordDecl>(Local->getSingleDecl()) : nullptr;
+    const Expr *Argument = Call->getArg(0)->IgnoreImplicit();
+    const auto *Lambda = dyn_cast<LambdaExpr>(Argument->IgnoreParens());
+    const auto *Named = dyn_cast<DeclRefExpr>(Argument->IgnoreParenImpCasts());
+    const auto *Callable = Lambda ? Lambda->getCallOperator() :
+                           Named ? dyn_cast<FunctionDecl>(Named->getDecl()) : nullptr;
+    const auto Result = Adapter->getReturnType();
+    if ((!Result->isVoidType() && !Result->isArithmeticType() && !Result->isEnumeralType()) ||
+        !Guard || !scopedThreadDetach(*Guard) || !DetachedNativeEffects().check(Callable))
+      Invalid.push_back(Lambda ? static_cast<const Decl *>(Lambda->getLambdaClass()) :
+                        Guard ? static_cast<const Decl *>(Guard) : Adapter);
+    return true;
+  }
+
+  bool VisitDeclRefExpr(const DeclRefExpr *Reference) {
+    if (isPublicDetachCall(dyn_cast<FunctionDecl>(Reference->getDecl())))
+      References.push_back(Reference);
+    return true;
+  }
+
+  void check() const {
+    for (const auto *Reference : References)
+      if (!DirectCalls.contains(Reference))
+        Invalid.push_back(Reference->getDecl());
+  }
+};
+
+} // namespace
+
 void collectInvalidCPythonRegistrations(const ASTContext &Ctx,
                                        llvm::SmallVectorImpl<const Decl *> &Out) {
   CPythonRegistrationCheck Check(Ctx.getSourceManager());
   Check.TraverseDecl(Ctx.getTranslationUnitDecl());
   Check.check(Out);
+  PublicDetachUses Detach(Ctx.getSourceManager(), Out);
+  Detach.TraverseDecl(Ctx.getTranslationUnitDecl());
+  Detach.check();
 }
 
 } // namespace clang::safe_cxx::cpython
