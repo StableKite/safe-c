@@ -505,7 +505,8 @@ const FieldDecl *objectLockField(const CXXRecordDecl &Record) {
   const auto *Storage = scopedResourceField(Record, "safe_cxx.cpython.object_lock_scope");
   const auto *Type = Storage ? Storage->getType()->getAsRecordDecl() : nullptr;
   const ASTContext &Ctx = Record.getASTContext();
-  return Type && Type->getIdentifier() && Type->getName() == "PyCriticalSection" &&
+  return Type && Type->getIdentifier() && (Type->getName() == "PyCriticalSection" ||
+                                           Type->getName() == "PyCriticalSection2") &&
                  !Storage->getType().hasQualifiers() && Storage->getType().isTriviallyCopyableType(Ctx) &&
                  inCPythonHeaders(Ctx.getSourceManager(), Type->getLocation(), "critical_section.h") ? Storage : nullptr;
 }
@@ -3552,16 +3553,24 @@ static const CXXMemberCallExpr *readOwnedReference(const Expr *Expression, const
                  directVariable(Read->getImplicitObjectArgument()) == Owner ? Read : nullptr;
 }
 
+static bool isPairObjectLock(const FieldDecl &Storage) {
+  return Storage.getType()->getAsRecordDecl()->getName() == "PyCriticalSection2";
+}
+
 static bool proveObjectLockMember(const CXXMethodDecl &Method, const FieldDecl &Storage,
                                   llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const ASTContext &Ctx = Method.getASTContext();
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Method.getBody());
   const auto *Call = Body && Body->size() == 1 ? directCall(Body->body_front()) : nullptr;
   const bool Begin = isa<CXXConstructorDecl>(Method);
+  const bool Pair = isPairObjectLock(Storage);
+  const unsigned Owners = Pair ? 2 : 1;
+  const StringRef Expected = Pair ? (Begin ? "PyCriticalSection2_Begin" : "PyCriticalSection2_End")
+                                  : (Begin ? "PyCriticalSection_Begin" : "PyCriticalSection_End");
   if ((!Begin && !isa<CXXDestructorDecl>(Method)) || !Call ||
       !fromCPython(*Call, Ctx, "critical_section.h") ||
-      Call->getDirectCallee()->getName() != (Begin ? "PyCriticalSection_Begin" : "PyCriticalSection_End") ||
-      Call->getNumArgs() != (Begin ? 2 : 1) || !Call->getType()->isVoidType())
+      Call->getDirectCallee()->getName() != Expected ||
+      Call->getNumArgs() != (Begin ? Owners + 1 : 1) || !Call->getType()->isVoidType())
     return false;
   const auto *Slot = addressExpression(Call->getArg(0));
   if (!Slot || !namesStorage(Slot->getSubExpr(), Storage))
@@ -3571,25 +3580,57 @@ static bool proveObjectLockMember(const CXXMethodDecl &Method, const FieldDecl &
     const bool DefaultSection = Ctor.getNumCtorInitializers() == 1 &&
         (*Ctor.init_begin())->getMember() == &Storage && !(*Ctor.init_begin())->isWritten();
     const bool DeferredDefaultSection = Ctor.isDependentContext() && Ctor.getNumCtorInitializers() == 0;
-    if (Ctor.getNumParams() != 1 || (!DefaultSection && !DeferredDefaultSection))
+    if (Ctor.getNumParams() != Owners || (!DefaultSection && !DeferredDefaultSection))
       return false;
-    const auto *Owner = Ctor.getParamDecl(0);
-    const auto *Ref = Owner->getType()->getAs<LValueReferenceType>();
-    const QualType Pointee = Ref ? Ref->getPointeeType() : QualType();
-    const auto *Reference = Ref ? Pointee->getAsCXXRecordDecl() : nullptr;
-    const auto Claim = Call->getArg(1)->getType();
-    const auto *Read = Reference ? readOwnedReference(Call->getArg(1), Owner, Reference, Claim) : nullptr;
-    if (!Read || !Pointee.isConstQualified() || Pointee.isVolatileQualified() ||
-        !isProvenOwner(*Reference) || !isCPythonPointer(Claim, Ctx.getSourceManager(), "_object"))
-      return false;
+    llvm::SmallVector<const Expr *, 2> Reads;
+    for (unsigned I = 0; I < Owners; ++I) {
+      const auto *Owner = Ctor.getParamDecl(I);
+      const auto *Ref = Owner->getType()->getAs<LValueReferenceType>();
+      const QualType Pointee = Ref ? Ref->getPointeeType() : QualType();
+      const auto *Reference = Ref ? Pointee->getAsCXXRecordDecl() : nullptr;
+      const auto Claim = Call->getArg(I + 1)->getType();
+      const auto *Read = Reference ? readOwnedReference(Call->getArg(I + 1), Owner, Reference, Claim) : nullptr;
+      if (!Read || !Pointee.isConstQualified() || Pointee.isVolatileQualified() ||
+          !isProvenOwner(*Reference) || !isCPythonPointer(Claim, Ctx.getSourceManager(), "_object"))
+        return false;
+      Reads.push_back(Read);
+    }
     if (const auto *Init = Storage.getInClassInitializer())
       if (const auto *Checked = objectLockInitialization(Storage, *Init))
         Operations.insert(Checked);
-    Operations.insert(Read);
+    Operations.insert(Reads.begin(), Reads.end());
   }
   Operations.insert(Slot);
   Operations.insert(Call);
   return true;
+}
+
+static const CallExpr *rejectEqualObjects(const Stmt *Item, const VarDecl *First,
+                                          const VarDecl *Second, const ASTContext &Ctx) {
+  const auto *Guard = dyn_cast<IfStmt>(Item);
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *Terminate = Guard ? directCall(Guard->getThen()) : nullptr;
+  if (!Test || Test->getOpcode() != BO_EQ || directVariable(Test->getLHS()) != First ||
+      !isTerminatingCall(Terminate, Ctx))
+    return nullptr;
+  return (Second ? directVariable(Test->getRHS()) == Second : isNullLiteral(Test->getRHS()))
+             ? Terminate : nullptr;
+}
+
+static const VarDecl *retainLockOwner(const Stmt *Item, const ParmVarDecl *Object,
+                                     const ASTContext &Ctx,
+                                     llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Owner = localConstant(Item);
+  const auto *Reference = Owner ? Owner->getType()->getAsCXXRecordDecl() : nullptr;
+  const auto *Adopt = Owner ? dyn_cast<CXXConstructExpr>(Owner->getInit()->IgnoreImplicit()) : nullptr;
+  const auto *Retain = Adopt && Adopt->getNumArgs() == 1 ? directCall(Adopt->getArg(0)) : nullptr;
+  if (!Reference || !isProvenOwner(*Reference) || !Retain || operation(Retain, Ctx) != Operation::Retain ||
+      directVariable(Retain->getArg(0)) != Object ||
+      ownerMethod(*Adopt->getConstructor(), Retain->getType()) != OwnerMethod::Adopt)
+    return nullptr;
+  Operations.insert(Retain);
+  Operations.insert(Adopt);
+  return Owner;
 }
 
 static bool proveScopedObjectLock(const CXXRecordDecl &Record,
@@ -3599,47 +3640,65 @@ static bool proveScopedObjectLock(const CXXRecordDecl &Record,
   const auto *EmptySection = Init ? objectLockInitialization(*Storage, *Init) : nullptr;
   const auto *Function = dyn_cast<FunctionDecl>(Record.getDeclContext());
   const auto *Body = Function ? dyn_cast_or_null<CompoundStmt>(Function->getBody()) : nullptr;
-  if (!EmptySection || !Body || Body->size() != 6 || Function->getNumParams() != 2)
+  if (!EmptySection || !Body)
+    return false;
+  const bool Pair = isPairObjectLock(*Storage);
+  const unsigned Count = Pair ? 2 : 1;
+  if (Body->size() != (Pair ? 9 : 6) || Function->getNumParams() != Count + 1)
     return false;
   const ASTContext &Ctx = Function->getASTContext();
-  const auto *Object = Function->getParamDecl(0);
-  auto Items = Body->body_begin();
-  const auto *Attached = attachmentCheck(Items[0], Ctx);
-  const auto *Guard = dyn_cast<IfStmt>(Items[1]);
-  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
-  const auto *Terminate = Guard ? directCall(Guard->getThen()) : nullptr;
-  const auto *Owner = localConstant(Items[2]);
-  const auto *Reference = Owner ? Owner->getType()->getAsCXXRecordDecl() : nullptr;
-  const auto *Adopt = Owner ? dyn_cast<CXXConstructExpr>(Owner->getInit()->IgnoreImplicit()) : nullptr;
-  const auto *Retain = Adopt && Adopt->getNumArgs() == 1 ? directCall(Adopt->getArg(0)) : nullptr;
-  if (!Attached || !Test || Test->getOpcode() != BO_EQ || directVariable(Test->getLHS()) != Object ||
-      !isNullLiteral(Test->getRHS()) || !isTerminatingCall(Terminate, Ctx) ||
-      !Reference || !isProvenOwner(*Reference) || !Retain || operation(Retain, Ctx) != Operation::Retain ||
-      directVariable(Retain->getArg(0)) != Object ||
-      ownerMethod(*Adopt->getConstructor(), Retain->getType()) != OwnerMethod::Adopt)
+  auto Item = Body->body_begin();
+  const auto *Attached = attachmentCheck(*Item++, Ctx);
+  if (!Attached)
     return false;
 
-  const auto *LocalClass = dyn_cast<DeclStmt>(Items[3]);
-  const auto *Lock = localConstant(Items[4]);
+  llvm::SmallPtrSet<const Expr *, 16> Verified;
+  for (unsigned I = 0; I < Count; ++I) {
+    const auto *Terminate = rejectEqualObjects(*Item++, Function->getParamDecl(I), nullptr, Ctx);
+    if (!Terminate)
+      return false;
+    Verified.insert(Terminate);
+  }
+  if (Pair) {
+    const auto *Terminate = rejectEqualObjects(*Item++, Function->getParamDecl(0), Function->getParamDecl(1), Ctx);
+    if (!Terminate)
+      return false;
+    Verified.insert(Terminate);
+  }
+  llvm::SmallVector<const VarDecl *, 2> Owners;
+  for (unsigned I = 0; I < Count; ++I) {
+    const auto *Owner = retainLockOwner(*Item++, Function->getParamDecl(I), Ctx, Verified);
+    if (!Owner)
+      return false;
+    Owners.push_back(Owner);
+  }
+
+  const auto *LocalClass = dyn_cast<DeclStmt>(*Item++);
+  const auto *Lock = localConstant(*Item++);
   if (!LocalClass || !LocalClass->isSingleDecl() || LocalClass->getSingleDecl() != &Record ||
       !Lock || Lock->getType()->getAsCXXRecordDecl() != &Record ||
-      returnedCallable(Items[5]) != Function->getParamDecl(1))
+      returnedCallable(*Item) != Function->getParamDecl(Count))
     return false;
   const auto Members = scopedResourceMembers(*Record.getDefinition(), *Storage);
   if (!Members)
     return false;
   const auto *Constructor = Lock->getInit()->IgnoreImplicit();
-  const Expr *Input = nullptr;
   if (const auto *Call = dyn_cast<CXXConstructExpr>(Constructor)) {
-    if (Call->getNumArgs() == 1 && Call->getConstructor()->getCanonicalDecl() == Members->Constructor->getCanonicalDecl())
-      Input = Call->getArg(0);
-  } else if (const auto *Args = dyn_cast<ParenListExpr>(Constructor);
-             Args && Function->isDependentContext() && Args->getNumExprs() == 1) {
-    Input = Args->getExpr(0);
-  }
-  if (directVariable(Input) != Owner)
+    if (Call->getNumArgs() != Count ||
+        Call->getConstructor()->getCanonicalDecl() != Members->Constructor->getCanonicalDecl())
+      return false;
+    for (unsigned I = 0; I < Count; ++I)
+      if (directVariable(Call->getArg(I)) != Owners[I])
+        return false;
+  } else if (const auto *Args = dyn_cast<ParenListExpr>(Constructor); Args && Function->isDependentContext()) {
+    if (Args->getNumExprs() != Count)
+      return false;
+    for (unsigned I = 0; I < Count; ++I)
+      if (directVariable(Args->getExpr(I)) != Owners[I])
+        return false;
+  } else {
     return false;
-  llvm::SmallPtrSet<const Expr *, 8> Verified;
+  }
   if (!proveObjectLockMember(*Members->Constructor, *Storage, Verified) ||
       !proveObjectLockMember(*Members->Destructor, *Storage, Verified))
     return false;
@@ -3647,9 +3706,6 @@ static bool proveScopedObjectLock(const CXXRecordDecl &Record,
   Operations.insert(Verified.begin(), Verified.end());
   Operations.insert(EmptySection);
   Operations.insert(Attached);
-  Operations.insert(Terminate);
-  Operations.insert(Retain);
-  Operations.insert(Adopt);
   return true;
 }
 
@@ -4512,12 +4568,15 @@ void collectClosedReferenceOperations(
         Out.insert(Scope->Restore);
       }
   }
-  if (const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody()); Body && Body->size() == 6) {
-    const auto *Statement = dyn_cast<DeclStmt>(Body->body_begin()[3]);
-    const auto *Record = Statement && Statement->isSingleDecl()
-                             ? dyn_cast<CXXRecordDecl>(Statement->getSingleDecl()) : nullptr;
-    if (Record)
-      proveScopedObjectLock(*Record, Out);
+  if (const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
+      Body && (Body->size() == 6 || Body->size() == 9)) {
+    for (const Stmt *Item : Body->body()) {
+      const auto *Statement = dyn_cast<DeclStmt>(Item);
+      const auto *Record = Statement && Statement->isSingleDecl()
+                               ? dyn_cast<CXXRecordDecl>(Statement->getSingleDecl()) : nullptr;
+      if (Record)
+        proveScopedObjectLock(*Record, Out);
+    }
   }
   if (const auto *Method = dyn_cast<CXXMethodDecl>(&Function)) {
     if (const auto *Storage = threadDetachField(*Method->getParent())) {
