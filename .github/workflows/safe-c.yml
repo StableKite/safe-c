@@ -204,7 +204,8 @@ jobs:
         # -fsafe-cxx (issue 37); the system's copies reject those flags.
         # LTO: on macOS the driver always passes -lto_library <clang>/../lib/libLTO.dylib, and ld warns when it is missing.
         # opt, llvm-tblgen: for the gates (macOS only), lit tests of the Safe C llvm passes and the asmtable gate.
-        run: ninja -C build clang clangd clang-scan-deps FileCheck count not split-file llvm-config $([ "$RUNNER_OS" = macOS ] && echo LTO opt llvm-tblgen runtimes) $([ "$RUNNER_OS" = Linux ] && echo lld runtimes)
+        # safe-c-hot: the corpus gates check programs faster with it (macOS only; not in the packages).
+        run: ninja -C build clang clangd clang-scan-deps FileCheck count not split-file llvm-config $([ "$RUNNER_OS" = macOS ] && echo LTO opt llvm-tblgen safe-c-hot runtimes) $([ "$RUNNER_OS" = Linux ] && echo lld runtimes)
 
       # Each run saves a new ccache entry (keyed by time) after the job; older entries of this platform only push the
       # other platforms' caches out of the repo's 10 GB, so drop them once this build has used them.
