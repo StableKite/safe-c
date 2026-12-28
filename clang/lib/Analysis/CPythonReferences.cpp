@@ -191,7 +191,9 @@ enum class AdapterKind {
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError, PublishExportNames,
   IsNone, IsExactInt, IsExactTuple, AsDouble, AsInt64, SequenceSize, SequenceItem, ReadCharacter, UnicodeType, UTF8View, UTF8CString, WriteUTF8, WriteUTF16, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
   ObjectModuleReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean,
-  EncodeUnicode
+  EncodeUnicode, SequenceSnapshot, BytesReference, WriteBytes, WriteList,
+  ReadNamedAttribute, WriteNamedAttribute, WriteFilesystemUTF8,
+  RetainRegistrationObject, RetainModuleName, PublishNamedMember
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -221,6 +223,10 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::SetTypeAttribute;
   if (hasMarker(Function, "safe_cxx.cpython.get_attribute"))
     return AdapterKind::GetAttribute;
+  if (hasMarker(Function, "safe_cxx.cpython.read_named_attribute"))
+    return AdapterKind::ReadNamedAttribute;
+  if (hasMarker(Function, "safe_cxx.cpython.write_named_attribute"))
+    return AdapterKind::WriteNamedAttribute;
   if (hasMarker(Function, "safe_cxx.cpython.raise_error"))
     return AdapterKind::RaiseError;
   if (hasMarker(Function, "safe_cxx.cpython.publish_export_names"))
@@ -239,6 +245,10 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::SequenceSize;
   if (hasMarker(Function, "safe_cxx.cpython.sequence_item"))
     return AdapterKind::SequenceItem;
+  if (hasMarker(Function, "safe_cxx.cpython.sequence_snapshot"))
+    return AdapterKind::SequenceSnapshot;
+  if (hasMarker(Function, "safe_cxx.cpython.write_list"))
+    return AdapterKind::WriteList;
   if (hasMarker(Function, "safe_cxx.cpython.read_character"))
     return AdapterKind::ReadCharacter;
   if (hasMarker(Function, "safe_cxx.cpython.none_reference"))
@@ -259,6 +269,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::UTF8CString;
   if (hasMarker(Function, "safe_cxx.cpython.write_utf8"))
     return AdapterKind::WriteUTF8;
+  if (hasMarker(Function, "safe_cxx.cpython.write_filesystem_utf8"))
+    return AdapterKind::WriteFilesystemUTF8;
   if (hasMarker(Function, "safe_cxx.cpython.write_utf16"))
     return AdapterKind::WriteUTF16;
   if (hasMarker(Function, "safe_cxx.cpython.encode_unicode"))
@@ -267,6 +279,10 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::MakeBytes;
   if (hasMarker(Function, "safe_cxx.cpython.bytes_view"))
     return AdapterKind::BytesView;
+  if (hasMarker(Function, "safe_cxx.cpython.bytes_reference"))
+    return AdapterKind::BytesReference;
+  if (hasMarker(Function, "safe_cxx.cpython.write_bytes"))
+    return AdapterKind::WriteBytes;
   if (hasMarker(Function, "safe_cxx.cpython.allocate"))
     return AdapterKind::Allocate;
   if (hasMarker(Function, "safe_cxx.cpython.free_instance"))
@@ -279,6 +295,12 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::ErrorIndicator;
   if (hasMarker(Function, "safe_cxx.cpython.module_member"))
     return AdapterKind::ModuleMember;
+  if (hasMarker(Function, "safe_cxx.cpython.publish_named_member"))
+    return AdapterKind::PublishNamedMember;
+  if (hasMarker(Function, "safe_cxx.cpython.retain_registration_object"))
+    return AdapterKind::RetainRegistrationObject;
+  if (hasMarker(Function, "safe_cxx.cpython.retain_module_name"))
+    return AdapterKind::RetainModuleName;
   return AdapterKind::None;
 }
 
@@ -3628,12 +3650,15 @@ static const VarDecl *localConstant(const Stmt *Item) {
                  !Var->getType().isVolatileQualified() ? Var : nullptr;
 }
 
-static const BinaryOperator *falseReturnCondition(const Stmt *Item) {
+static const Expr *returnsFalseOn(const Stmt *Item) {
   const auto *Guard = dyn_cast<IfStmt>(Item);
   const auto *Result = Guard ? returnedValue(Guard->getThen()) : nullptr;
   const auto *Boolean = Result ? dyn_cast<CXXBoolLiteralExpr>(Result->IgnoreParenImpCasts()) : nullptr;
-  return Boolean && !Boolean->getValue()
-             ? dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard)) : nullptr;
+  return Boolean && !Boolean->getValue() ? simpleGuardCondition(Guard) : nullptr;
+}
+
+static const BinaryOperator *falseReturnCondition(const Stmt *Item) {
+  return dyn_cast_or_null<BinaryOperator>(returnsFalseOn(Item));
 }
 
 static bool returnsFalseOnNull(const Stmt *Item, const VarDecl *Value) {
@@ -4051,16 +4076,15 @@ static bool proveScopedObjectLock(const CXXRecordDecl &Record,
   return true;
 }
 
-static bool checksUnicodeType(const Stmt *Item, const VarDecl *Type, const ASTContext &Ctx,
-                               llvm::SmallPtrSetImpl<const Expr *> &Operations) {
-  const auto *Test = falseReturnCondition(Item);
+static bool checksBuiltinSubtype(const BinaryOperator *Test, const VarDecl *Type, unsigned SubtypeBit,
+                                 const ASTContext &Ctx, llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto *Mask = Test ? dyn_cast<BinaryOperator>(Test->getLHS()->IgnoreParenImpCasts()) : nullptr;
   if (!Test || Test->getOpcode() != BO_EQ || !isInteger(Test->getRHS(), 0) ||
       !Mask || Mask->getOpcode() != BO_And)
     return false;
   const auto Flag = Mask->getRHS()->getIntegerConstantExpr(Ctx);
   const auto *Flags = directCall(Mask->getLHS());
-  if (!Flag || *Flag != (1ULL << 28) || !Flags || !fromCPython(*Flags, Ctx, "object.h") ||
+  if (!Flag || *Flag != (1ULL << SubtypeBit) || !Flags || !fromCPython(*Flags, Ctx, "object.h") ||
       Flags->getDirectCallee()->getName() != "PyType_GetFlags" || Flags->getNumArgs() != 1 ||
       !Ctx.hasSameType(Flags->getType(), Ctx.UnsignedLongTy))
     return false;
@@ -4095,7 +4119,8 @@ static const VarDecl *proveUnicodeTypePrefix(const ParmVarDecl *Input, const Stm
     return nullptr;
   const auto *TypeObject = localConstant(Items[4]);
   const auto *ReadType = TypeObject ? readOwnedReference(TypeObject->getInit(), Type, Record, Input->getType()) : nullptr;
-  if (!ReadType || !returnsFalseOnNull(Items[5], TypeObject) || !checksUnicodeType(Items[6], TypeObject, Ctx, Verified))
+  if (!ReadType || !returnsFalseOnNull(Items[5], TypeObject) ||
+      !checksBuiltinSubtype(falseReturnCondition(Items[6]), TypeObject, 28, Ctx, Verified))
     return nullptr;
 
   Verified.insert(Attached);
@@ -4330,13 +4355,17 @@ static bool proveConstructorError(const FunctionDecl &Fn, const CompoundStmt &Bo
   return true;
 }
 
-static const BinaryOperator *emptyReferenceGuard(const Stmt *Item, const FunctionDecl &Fn) {
+static const Expr *returnsEmptyReferenceOn(const Stmt *Item, const FunctionDecl &Fn) {
   const auto *Guard = dyn_cast<IfStmt>(Item);
-  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *Test = simpleGuardCondition(Guard);
   const auto *Empty = Guard ? returnedClaimConstruction(Guard->getThen()) : nullptr;
-  return Test && Test->getOpcode() == BO_EQ && isNullLiteral(Test->getRHS()) && Empty &&
-                 Empty->getNumArgs() == 1 && isNullLiteral(Empty->getArg(0)) &&
+  return Test && Empty && Empty->getNumArgs() == 1 && isNullLiteral(Empty->getArg(0)) &&
                  Fn.getASTContext().hasSameType(Empty->getType(), Fn.getReturnType()) ? Test : nullptr;
+}
+
+static const BinaryOperator *emptyReferenceGuard(const Stmt *Item, const FunctionDecl &Fn) {
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(returnsEmptyReferenceOn(Item, Fn));
+  return Test && Test->getOpcode() == BO_EQ && isNullLiteral(Test->getRHS()) ? Test : nullptr;
 }
 
 static bool proveTypeModuleReference(const FunctionDecl &Fn, const CompoundStmt &Body,
@@ -4475,6 +4504,156 @@ static bool proveUnicodeEncoder(const FunctionDecl &Fn, const CompoundStmt &Body
   return true;
 }
 
+static bool proveRegistrationReference(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                       AdapterKind Kind, llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto &Ctx = Fn.getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  const auto *Owner = Fn.getReturnType()->getAsCXXRecordDecl();
+  if (!Owner || !isProvenOwner(*Owner) || Body.size() != 3 || Fn.getNumParams() != 1)
+    return false;
+  const auto *Input = Fn.getParamDecl(0);
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Missing = emptyReferenceGuard(Items[1], Fn);
+  const auto *Result = returnedClaimConstruction(Items[2]);
+  const auto *Acquire = Result && Result->getNumArgs() == 1 ? directCall(Result->getArg(0)) : nullptr;
+  if (!Attached || !Missing || directVariable(Missing->getLHS()) != Input ||
+      !isCPythonPointer(Input->getType(), SM, "_object") || !Acquire || Acquire->getNumArgs() != 1 ||
+      directVariable(Acquire->getArg(0)) != Input || !isCPythonPointer(Acquire->getType(), SM, "_object") ||
+      !Ctx.hasSameType(Result->getType(), Fn.getReturnType()) ||
+      ownerMethod(*Result->getConstructor(), Acquire->getType()) != OwnerMethod::Adopt)
+    return false;
+  if (Kind == AdapterKind::RetainModuleName) {
+    if (!fromCPython(*Acquire, Ctx, "moduleobject.h") ||
+        Acquire->getDirectCallee()->getName() != "PyModule_GetNameObject")
+      return false;
+  } else if (operation(Acquire, Ctx) != Operation::Retain) {
+    return false;
+  }
+  Operations.insert(Attached);
+  Operations.insert(Acquire);
+  Operations.insert(Result);
+  return true;
+}
+
+static bool proveBytesReference(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                 llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const auto *Owner = Fn.getReturnType()->getAsCXXRecordDecl();
+  if (!Owner || !isProvenOwner(*Owner) || Body.size() != 7 || Fn.getNumParams() != 1)
+    return false;
+  const auto *Input = Fn.getParamDecl(0);
+  QualType Claim = Input->getType();
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *MissingInput = emptyReferenceGuard(Items[1], Fn);
+  if (!Attached || !MissingInput || directVariable(MissingInput->getLHS()) != Input ||
+      !isCPythonPointer(Claim, Ctx.getSourceManager(), "_object"))
+    return false;
+
+  const auto *TypeOwner = localConstant(Items[2]);
+  const auto *AcquireType = TypeOwner ? dyn_cast_or_null<CXXConstructExpr>(TypeOwner->getInit()) : nullptr;
+  const auto *TypeCall = AcquireType && AcquireType->getNumArgs() == 1 ? directCall(AcquireType->getArg(0)) : nullptr;
+  if (!TypeCall || !fromCPython(*TypeCall, Ctx, "abstract.h") || TypeCall->getDirectCallee()->getName() != "PyObject_Type" ||
+      TypeCall->getNumArgs() != 1 || directVariable(TypeCall->getArg(0)) != Input ||
+      !Ctx.hasSameType(TypeCall->getType(), Claim) ||
+      !Ctx.hasSameType(TypeOwner->getType().getUnqualifiedType(), Fn.getReturnType()) ||
+      ownerMethod(*AcquireType->getConstructor(), Claim) != OwnerMethod::Adopt)
+    return false;
+
+  const auto *Type = localConstant(Items[3]);
+  const auto *ReadType = Type ? readOwnedReference(Type->getInit(), TypeOwner, Owner, Claim) : nullptr;
+  const auto *MissingType = emptyReferenceGuard(Items[4], Fn);
+  const auto *WrongType = dyn_cast_or_null<BinaryOperator>(returnsEmptyReferenceOn(Items[5], Fn));
+  llvm::SmallPtrSet<const Expr *, 8> Verified;
+  if (!ReadType || !MissingType || directVariable(MissingType->getLHS()) != Type ||
+      !checksBuiltinSubtype(WrongType, Type, 27, Ctx, Verified))
+    return false;
+
+  const auto *Result = returnedClaimConstruction(Items[6]);
+  const auto *Retain = Result && Result->getNumArgs() == 1 ? directCall(Result->getArg(0)) : nullptr;
+  if (!Retain || operation(Retain, Ctx) != Operation::Retain || directVariable(Retain->getArg(0)) != Input ||
+      !Ctx.hasSameType(Result->getType(), Fn.getReturnType()) ||
+      ownerMethod(*Result->getConstructor(), Claim) != OwnerMethod::Adopt)
+    return false;
+  Operations.insert(Verified.begin(), Verified.end());
+  const Expr *Proved[] = {Attached, AcquireType, TypeCall, ReadType, Result, Retain};
+  Operations.insert(std::begin(Proved), std::end(Proved));
+  return true;
+}
+
+static bool proveSequenceSnapshot(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                   llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const auto *Owner = Fn.getReturnType()->getAsCXXRecordDecl();
+  if (!Owner || !isProvenOwner(*Owner) || Body.size() != 9 || Fn.getNumParams() != 1)
+    return false;
+  const auto *Input = Fn.getParamDecl(0);
+  QualType Claim = Input->getType();
+  if (!isCPythonPointer(Claim, Ctx.getSourceManager(), "_object"))
+    return false;
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Null = emptyReferenceGuard(Items[1], Fn);
+  if (!Attached || !Null || directVariable(Null->getLHS()) != Input)
+    return false;
+
+  const auto InspectClaim = [&](const CXXConstructExpr *Construction) -> const CallExpr * {
+    if (!Construction || Construction->getNumArgs() != 1 ||
+        !Ctx.hasSameType(Construction->getType().getUnqualifiedType(), Fn.getReturnType()) ||
+        ownerMethod(*Construction->getConstructor(), Claim) != OwnerMethod::Adopt)
+      return nullptr;
+    const auto *Call = directCall(Construction->getArg(0));
+    return Call && Call->getNumArgs() == 1 && Ctx.hasSameType(Call->getType(), Claim) ? Call : nullptr;
+  };
+  const auto RetainsInput = [&](const CallExpr *Call) {
+    return Call && operation(Call, Ctx) == Operation::Retain && directVariable(Call->getArg(0)) == Input;
+  };
+
+  llvm::SmallPtrSet<const Expr *, 16> Verified;
+  const auto *Tuple = dyn_cast<IfStmt>(Items[2]);
+  const auto *List = dyn_cast<IfStmt>(Items[3]);
+  if (!proveExactBuiltinType(simpleGuardCondition(Tuple), Input, "PyTuple_Type", "tupleobject.h", Ctx, Verified) ||
+      !proveExactBuiltinType(simpleGuardCondition(List), Input, "PyList_Type", "listobject.h", Ctx, Verified))
+    return false;
+  const auto *TupleClaim = returnedClaimConstruction(Tuple->getThen());
+  const auto *ListClaim = returnedClaimConstruction(List->getThen());
+  const auto *Retain = InspectClaim(TupleClaim);
+  const auto *CopyList = InspectClaim(ListClaim);
+  if (!RetainsInput(Retain) || !CopyList || !fromCPython(*CopyList, Ctx, "listobject.h") ||
+      CopyList->getDirectCallee()->getName() != "PyList_AsTuple" || directVariable(CopyList->getArg(0)) != Input)
+    return false;
+
+  const auto *Unicode = dyn_cast<IfStmt>(Items[4]);
+  const auto *Bytes = dyn_cast<IfStmt>(Items[5]);
+  const auto *NonSequence = dyn_cast<IfStmt>(Items[6]);
+  const auto *Check = directCall(negatedOperand(simpleGuardCondition(NonSequence)));
+  if (!returnsEmptyReferenceOn(Unicode, Fn) || !returnsEmptyReferenceOn(Bytes, Fn) ||
+      !returnsEmptyReferenceOn(NonSequence, Fn) ||
+      !proveExactBuiltinType(simpleGuardCondition(Unicode), Input, "PyUnicode_Type", "unicodeobject.h", Ctx, Verified) ||
+      !proveExactBuiltinType(simpleGuardCondition(Bytes), Input, "PyBytes_Type", "bytesobject.h", Ctx, Verified) ||
+      !Check || !fromCPython(*Check, Ctx, "abstract.h") || Check->getDirectCallee()->getName() != "PySequence_Check" ||
+      Check->getNumArgs() != 1 || !Ctx.hasSameType(Check->getType(), Ctx.IntTy) || directVariable(Check->getArg(0)) != Input)
+    return false;
+
+  const auto *Receiver = localConstant(Items[7]);
+  const auto *Keep = Receiver ? dyn_cast_or_null<CXXConstructExpr>(Receiver->getInit()) : nullptr;
+  const auto *KeepInput = InspectClaim(Keep);
+  const auto *Result = returnedClaimConstruction(Items[8]);
+  const auto *Snapshot = InspectClaim(Result);
+  if (!RetainsInput(KeepInput) || !Snapshot || !fromCPython(*Snapshot, Ctx, "abstract.h") ||
+      Snapshot->getDirectCallee()->getName() != "PySequence_Tuple")
+    return false;
+  const auto *Read = readOwnedReference(Snapshot->getArg(0), Receiver, Owner, Claim);
+  if (!Read)
+    return false;
+
+  Operations.insert(Verified.begin(), Verified.end());
+  const Expr *Proved[] = {Attached, TupleClaim, Retain, ListClaim, CopyList, Check, Keep, KeepInput, Result, Snapshot, Read};
+  Operations.insert(std::begin(Proved), std::end(Proved));
+  return true;
+}
+
 static const CXXMemberCallExpr *checkedBufferMember(const Expr *Expression, const ParmVarDecl *Input,
                                                    const CXXRecordDecl &View, StringRef Member,
                                                    const SourceManager &SM) {
@@ -4486,6 +4665,16 @@ static const CXXMemberCallExpr *checkedBufferMember(const Expr *Expression, cons
                  directVariable(Call->getImplicitObjectArgument()) == Input ? Call : nullptr;
 }
 
+static bool isStandardConstByte(QualType Type, const ASTContext &Ctx) {
+  const auto *Enum = Type->getAs<EnumType>();
+  const auto *Declaration = Enum ? Enum->getDecl()->getDefinition() : nullptr;
+  return Declaration && Declaration->isScoped() && Declaration->getIdentifier() &&
+         Declaration->getName() == "byte" && Declaration->isInStdNamespace() &&
+         Ctx.getSourceManager().isInSystemHeader(Declaration->getLocation()) &&
+         Ctx.hasSameType(Declaration->getIntegerType(), Ctx.UnsignedCharTy) &&
+         Ctx.hasSameType(Type, Ctx.getCanonicalTagType(Declaration).withConst());
+}
+
 static bool proveCopyFromView(const FunctionDecl &Fn, const CompoundStmt &Body, AdapterKind Kind,
                               llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const ASTContext &Ctx = Fn.getASTContext();
@@ -4493,15 +4682,20 @@ static bool proveCopyFromView(const FunctionDecl &Fn, const CompoundStmt &Body, 
   if (Fn.getNumParams() != 1 || Body.size() != 5)
     return false;
   const auto *Input = Fn.getParamDecl(0);
-  const bool Unicode = Kind == AdapterKind::WriteUTF8;
+  const bool Filesystem = Kind == AdapterKind::WriteFilesystemUTF8;
+  const bool Unicode = Filesystem || Kind == AdapterKind::WriteUTF8;
+  const bool NativeBytes = Kind == AdapterKind::WriteBytes;
   const auto *Span = Unicode ? nullptr : systemStdType(Input->getType(), "span", SM);
   const auto *View = Span ? Span : systemStdType(Input->getType(), "basic_string_view", SM);
-  if (!View)
+  if (!View || (NativeBytes && !Span))
     return false;
   const TemplateArgumentList &Args = View->getTemplateArgs();
   if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type)
     return false;
-  if (Span ? (!Ctx.hasSameType(Args[0].getAsType(), Ctx.CharTy.withConst()) ||
+  const QualType Element = Args[0].getAsType();
+  const bool SpanElement = NativeBytes ? isStandardConstByte(Element, Ctx)
+                                       : Ctx.hasSameType(Element, Ctx.CharTy.withConst());
+  if (Span ? (!SpanElement ||
               Args[1].getKind() != TemplateArgument::Integral || !Args[1].getAsIntegral().isAllOnes())
            : (!Ctx.hasSameType(Args[0].getAsType(), Ctx.CharTy) || Args[1].getKind() != TemplateArgument::Type ||
               !isStandardCharTraits(Args[1].getAsType(), Ctx)))
@@ -4531,7 +4725,7 @@ static bool proveCopyFromView(const FunctionDecl &Fn, const CompoundStmt &Body, 
   llvm::SmallPtrSet<const Expr *, 4> Verified;
   const CallExpr *Copy = Write;
   const CallExpr *Failure = nullptr;
-  if (Unicode) {
+  if (Unicode || NativeBytes) {
     const auto *FailureValue = returnedValue(Guard->getThen());
     Failure = FailureValue ? directCall(FailureValue->IgnoreImplicit()) : nullptr;
     const auto *Error = Failure ? Failure->getDirectCallee() : nullptr;
@@ -4550,10 +4744,18 @@ static bool proveCopyFromView(const FunctionDecl &Fn, const CompoundStmt &Body, 
       return false;
     Copy = directCall(Write->getArg(0));
   }
+  const char *Entry = Unicode ? "PyUnicode_FromStringAndSize" : "PyBytes_FromStringAndSize";
+  if (Filesystem)
+    Entry = "PyUnicode_DecodeUTF8";
   if (!Copy || !fromCPython(*Copy, Ctx, Unicode ? "unicodeobject.h" : "bytesobject.h") ||
-      Copy->getDirectCallee()->getName() != (Unicode ? "PyUnicode_FromStringAndSize" : "PyBytes_FromStringAndSize") ||
-      Copy->getNumArgs() != 2 || !isCPythonPointer(Copy->getType(), SM, "_object"))
+      Copy->getDirectCallee()->getName() != Entry || Copy->getNumArgs() != (Filesystem ? 3u : 2u) ||
+      !isCPythonPointer(Copy->getType(), SM, "_object"))
     return false;
+  if (Filesystem) {
+    const auto *Errors = dyn_cast<StringLiteral>(Copy->getArg(2)->IgnoreParenImpCasts());
+    if (!Errors || !Errors->isOrdinary() || Errors->getString() != "surrogateescape")
+      return false;
+  }
 
   QualType SignedSize = Copy->getDirectCallee()->getParamDecl(1)->getType();
   const auto *Cast = dyn_cast<CXXStaticCastExpr>(Copy->getArg(1)->IgnoreParenImpCasts());
@@ -4567,10 +4769,21 @@ static bool proveCopyFromView(const FunctionDecl &Fn, const CompoundStmt &Body, 
   const auto *DataArg = dyn_cast<ConditionalOperator>(Copy->getArg(0)->IgnoreParenImpCasts());
   const auto *Zero = DataArg ? dyn_cast<BinaryOperator>(DataArg->getCond()->IgnoreParenImpCasts()) : nullptr;
   const auto *Empty = DataArg ? dyn_cast<StringLiteral>(DataArg->getTrueExpr()->IgnoreParenImpCasts()) : nullptr;
-  const auto *Data = DataArg ? checkedBufferMember(DataArg->getFalseExpr(), Input, *View, "data", SM) : nullptr;
+  const Expr *DataExpr = DataArg ? DataArg->getFalseExpr() : nullptr;
+  const QualType Chars = Ctx.getPointerType(Ctx.CharTy.withConst());
+  const CXXReinterpretCastExpr *Representation = nullptr;
+  if (NativeBytes) {
+    Representation = DataExpr ? dyn_cast<CXXReinterpretCastExpr>(DataExpr->IgnoreParenImpCasts()) : nullptr;
+    if (!Representation || Representation->getCastKind() != CK_BitCast ||
+        !Ctx.hasSameType(Representation->getType(), Chars))
+      return false;
+    DataExpr = Representation->getSubExpr();
+  }
+  const auto *Data = DataExpr ? checkedBufferMember(DataExpr, Input, *View, "data", SM) : nullptr;
+  const QualType ExpectedData = NativeBytes ? Ctx.getPointerType(Element) : Chars;
   if (!Zero || Zero->getOpcode() != BO_EQ || directVariable(Zero->getLHS()) != Length ||
       !isInteger(Zero->getRHS(), 0) || !Empty || !Empty->isOrdinary() || Empty->getLength() != 0 || !Data ||
-      !Ctx.hasSameType(Data->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())))
+      !Ctx.hasSameType(Data->getType(), ExpectedData))
     return false;
 
   // The byte count and data come from one view. The conversion fits the SDK
@@ -4581,6 +4794,8 @@ static bool proveCopyFromView(const FunctionDecl &Fn, const CompoundStmt &Body, 
   Operations.insert(Cast);
   Operations.insert(Copy);
   Operations.insert(Write);
+  if (Representation)
+    Operations.insert(Representation);
   if (Failure)
     Operations.insert(Failure);
   return true;
@@ -5061,6 +5276,13 @@ static bool returnsEmptyViewOnNull(const Stmt *Item, const VarDecl *Data, const 
   return returnsEmptyViewOnComparison(Item, Data, View, BO_EQ);
 }
 
+static bool assignsBoolean(const Stmt *Item, const ParmVarDecl *Parameter, bool Expected) {
+  const auto *Assign = dyn_cast<BinaryOperator>(Item);
+  const auto *Value = Assign ? dyn_cast<CXXBoolLiteralExpr>(Assign->getRHS()->IgnoreParenImpCasts()) : nullptr;
+  return Assign && Assign->getOpcode() == BO_Assign && directVariable(Assign->getLHS()) == Parameter &&
+         Value && Value->getValue() == Expected;
+}
+
 static const CallExpr *proveUTF8View(const FunctionDecl &Fn, const CompoundStmt &Body,
                                     llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const ASTContext &Ctx = Fn.getASTContext();
@@ -5087,13 +5309,8 @@ static const CallExpr *proveUTF8View(const FunctionDecl &Fn, const CompoundStmt 
       !Ctx.hasSameType(Read->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())) ||
       directVariable(Read->getArg(0)) != Input || !returnsEmptyViewOnNull(Items[5], Data, *View))
     return nullptr;
-  const auto SetsStatus = [&](const Stmt *Item, bool Expected) {
-    const auto *Assign = dyn_cast<BinaryOperator>(Item);
-    const auto *Value = Assign ? dyn_cast<CXXBoolLiteralExpr>(Assign->getRHS()->IgnoreParenImpCasts()) : nullptr;
-    return Assign && Assign->getOpcode() == BO_Assign && directVariable(Assign->getLHS()) == Fn.getParamDecl(1) &&
-           Value && Value->getValue() == Expected;
-  };
-  if (!SetsStatus(Items[1], false) || !SetsStatus(Items[6], true))
+  if (!assignsBoolean(Items[1], Fn.getParamDecl(1), false) ||
+      !assignsBoolean(Items[6], Fn.getParamDecl(1), true))
     return nullptr;
   const auto *LengthAddress = addressExpression(Read->getArg(1));
   if (!LengthAddress || directVariable(LengthAddress->getSubExpr()) != Length ||
@@ -5185,14 +5402,18 @@ static bool proveBytesView(const FunctionDecl &Fn, const CompoundStmt &Body,
       !isStandardCharTraits(View->getTemplateArgs()[1].getAsType(), Ctx))
     return false;
 
-  const bool DirectOwner = Params == 1 && isProvenOwner(*Record);
-  const unsigned BaseSize = FirstOutput + (DirectOwner ? 8 : 6);
+  const bool DirectOwner = isProvenOwner(*Record);
+  const auto *Valid = DirectOwner && Params == 2 ? Fn.getParamDecl(1) : nullptr;
+  if (Valid && !Ctx.hasSameType(Valid->getType(), Ctx.getLValueReferenceType(Ctx.BoolTy)))
+    return false;
+  const unsigned BaseSize = FirstOutput + (DirectOwner ? 8 : 6) + (Valid ? 1 : 0);
   if (Body.size() != BaseSize && Body.size() != BaseSize + 1)
     return false;
 
   auto Items = Body.body_begin();
+  const unsigned OwnerReadIndex = Valid ? 2 : 1;
   const auto *Attached = attachmentCheck(Items[0], Ctx);
-  const auto *Object = localConstant(Items[1]);
+  const auto *Object = localConstant(Items[OwnerReadIndex]);
   const auto *ReadObject = Object && !DirectOwner ? checkedCarrierRead(*Object, *Owner, *Record) : nullptr;
   if (Object && DirectOwner) {
     const auto *Get = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Object->getInit()));
@@ -5206,8 +5427,9 @@ static bool proveBytesView(const FunctionDecl &Fn, const CompoundStmt &Body,
   const auto *Data = localVariable(Items[FirstOutput]);
   const auto *Length = localVariable(Items[FirstOutput + 1]);
   const auto *Status = localVariable(Items[FirstOutput + 2]);
-  if (!Attached || !ReadObject ||
-      !(DirectOwner ? returnsEmptyViewOnNull(Items[2], Object, *View) : nullClaimThrows(Items[2], Object)) ||
+  const auto *NullGuard = Items[OwnerReadIndex + 1];
+  if (!Attached || !ReadObject || (Valid && !assignsBoolean(Items[1], Valid, false)) ||
+      !(DirectOwner ? returnsEmptyViewOnNull(NullGuard, Object, *View) : nullClaimThrows(NullGuard, Object)) ||
       !Data || !Ctx.hasSameType(Data->getType(), Ctx.getPointerType(Ctx.CharTy)) || !isNullLiteral(Data->getInit()) ||
       !Length || !Length->getInit() || !isInteger(Length->getInit(), 0) ||
       !Length->getType()->isSignedIntegerType() || Length->getType().hasQualifiers() ||
@@ -5217,7 +5439,7 @@ static bool proveBytesView(const FunctionDecl &Fn, const CompoundStmt &Body,
 
   const Stmt *Access = nullptr;
   llvm::SmallPtrSet<const Expr *, 8> Verified;
-  if (Params == 2 && !proveExactBytesGuard(Items[3], *Object, Ctx, Verified))
+  if (Params == 2 && !DirectOwner && !proveExactBytesGuard(Items[3], *Object, Ctx, Verified))
     return false;
   const unsigned ReadIndex = FirstOutput + 3;
   if (Body.size() == BaseSize + 1 && provesLegacyPythonVersion(Items[ReadIndex], Ctx))
@@ -5238,9 +5460,11 @@ static bool proveBytesView(const FunctionDecl &Fn, const CompoundStmt &Body,
       directVariable(LengthAddress->getSubExpr()) != Length)
     return false;
   if (DirectOwner) {
-    if (!returnsEmptyViewOnComparison(Items[Body.size() - 4], Status, *View, BO_LT) ||
-        !returnsEmptyViewOnNull(Items[Body.size() - 3], Data, *View) ||
-        !returnsEmptyViewOnComparison(Items[Body.size() - 2], Length, *View, BO_LT))
+    const unsigned Success = Body.size() - (Valid ? 2 : 1);
+    if (!returnsEmptyViewOnComparison(Items[Success - 3], Status, *View, BO_LT) ||
+        !returnsEmptyViewOnNull(Items[Success - 2], Data, *View) ||
+        !returnsEmptyViewOnComparison(Items[Success - 1], Length, *View, BO_LT) ||
+        (Valid && !assignsBoolean(Items[Success], Valid, true)))
       return false;
   } else {
     const auto *Guard = dyn_cast<IfStmt>(Items[Body.size() - 2]);
@@ -5316,15 +5540,15 @@ public:
 
 // PyModule_AddObjectRef installs its own claim on success. A const owner
 // lends its value to this call while keeping the original claim on both edges.
-static bool proveModuleMember(const FunctionDecl &Fn, const CompoundStmt &Body,
+static bool proveModuleMember(const FunctionDecl &Fn, const CompoundStmt &Body, bool Named,
                               llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   ASTContext &Ctx = Fn.getASTContext();
   const auto &SM = Ctx.getSourceManager();
-  if (Fn.getNumParams() != 2 || !Ctx.hasSameType(Fn.getReturnType(), Ctx.IntTy) ||
+  if (Fn.getNumParams() != (Named ? 3 : 2) || !Ctx.hasSameType(Fn.getReturnType(), Ctx.IntTy) ||
       Body.size() != 3)
     return false;
   const auto *Module = Fn.getParamDecl(0);
-  const auto *Owner = Fn.getParamDecl(1);
+  const auto *Owner = Fn.getParamDecl(Named ? 2 : 1);
   QualType OwnerReference = Owner->getType();
   QualType OwnerType = OwnerReference.getNonReferenceType();
   const auto *Record = OwnerType->getAsCXXRecordDecl();
@@ -5355,10 +5579,19 @@ static bool proveModuleMember(const FunctionDecl &Fn, const CompoundStmt &Body,
       !Ctx.hasSameType(API->getParamDecl(1)->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())) ||
       !isCPythonPointer(API->getParamDecl(2)->getType(), SM, "_object"))
     return false;
-  const auto *Name = dyn_cast<StringLiteral>(Add->getArg(1)->IgnoreParenImpCasts());
+  if (Named) {
+    const auto *Name = checkedCString(Add->getArg(1), Fn.getParamDecl(1), Ctx);
+    if (!Name)
+      return false;
+    Operations.insert(Name);
+  } else {
+    const auto *Name = dyn_cast<StringLiteral>(Add->getArg(1)->IgnoreParenImpCasts());
+    if (!Name || !Name->isOrdinary())
+      return false;
+  }
   const auto *Get = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Add->getArg(2)));
   const auto *Method = Get ? Get->getMethodDecl() : nullptr;
-  if (!Name || !Name->isOrdinary() || !Method ||
+  if (!Method ||
       Method->getParent()->getCanonicalDecl() != Record->getCanonicalDecl() ||
       !Method->getIdentifier() || Method->getName() != "get" || Get->getNumArgs() ||
       directVariable(Get->getImplicitObjectArgument()) != Owner)
@@ -5511,6 +5744,229 @@ static bool provePublishExportNames(const FunctionDecl &Fn, const CompoundStmt &
   return true;
 }
 
+struct NamedAttributeOwner {
+  const VarDecl *Variable;
+  const CXXRecordDecl *Record;
+  const CXXConstructExpr *Construction;
+  const CallExpr *Retain;
+};
+
+static std::optional<NamedAttributeOwner> proveNamedAttributeOwner(const Stmt *Statement,
+                                                                   const ParmVarDecl *Input,
+                                                                   Operation ExpectedRetain,
+                                                                   const ASTContext &Ctx) {
+  const auto *Owner = localConstant(Statement);
+  const auto *Record = Owner ? Owner->getType()->getAsCXXRecordDecl() : nullptr;
+  const QualType Claim = Input->getType();
+  const auto *Construction = Record && isProvenOwner(*Record) ? exportClaimConstruction(Owner, Record, Claim) : nullptr;
+  const auto *Retain = Construction ? directCall(Construction->getArg(0)) : nullptr;
+  if (!Retain || operation(Retain, Ctx) != ExpectedRetain || directVariable(Retain->getArg(0)) != Input)
+    return std::nullopt;
+  return NamedAttributeOwner{Owner, Record, Construction, Retain};
+}
+
+static std::optional<const ArraySubscriptExpr *> checkNamedAttributeGuard(const Stmt *Statement,
+                                                                        const ParmVarDecl *Receiver,
+                                                                        const ParmVarDecl *Name,
+                                                                        const ConstantArrayType *NameArray,
+                                                                        bool Setter,
+                                                                        const ASTContext &Ctx,
+                                                                        llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Guard = dyn_cast<IfStmt>(Statement);
+  if (!Guard)
+    return std::nullopt;
+  const auto *Condition = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *Failure = dyn_cast<CompoundStmt>(Guard->getThen());
+  const auto *Discard = Failure && Failure->size() == 2 ? dyn_cast<CStyleCastExpr>(Failure->body_front()) : nullptr;
+  const auto *Error = Discard && Discard->getCastKind() == CK_ToVoid ? directCall(Discard->getSubExpr()) : nullptr;
+  if (!Condition || !Error || !fromCPython(*Error, Ctx, "pyerrors.h") ||
+      Error->getDirectCallee()->getName() != "PyErr_BadArgument" || Error->getNumArgs())
+    return std::nullopt;
+  const auto *FailureResult = returnedValue(Failure->body_back());
+  if (!FailureResult || (Setter ? !returnsRegistrationFailure(Failure->body_back(), Ctx)
+                               : !isNullLiteral(FailureResult)))
+    return std::nullopt;
+
+  const auto *NullReceiver = Condition;
+  const ArraySubscriptExpr *Last = nullptr;
+  if (NameArray) {
+    if (Condition->getOpcode() != BO_LOr || NameArray->getSize().isZero() ||
+        !Ctx.hasSameType(NameArray->getElementType(), Ctx.CharTy.withConst()))
+      return std::nullopt;
+    NullReceiver = dyn_cast<BinaryOperator>(Condition->getLHS()->IgnoreParenImpCasts());
+    const auto *Termination = dyn_cast<BinaryOperator>(Condition->getRHS()->IgnoreParenImpCasts());
+    if (!Termination || Termination->getOpcode() != BO_NE || !isInteger(Termination->getRHS(), 0))
+      return std::nullopt;
+    Last = dyn_cast<ArraySubscriptExpr>(Termination->getLHS()->IgnoreParenImpCasts());
+    if (!Last || directVariable(Last->getBase()) != Name)
+      return std::nullopt;
+    const auto Index = Last->getIdx()->getIntegerConstantExpr(Ctx);
+    const auto Count = NameArray->getSize();
+    if (!Index || Index->isNegative() || Index->getActiveBits() > Count.getBitWidth() ||
+        Index->zextOrTrunc(Count.getBitWidth()) != Count - 1)
+      return std::nullopt;
+  }
+  if (!NullReceiver || NullReceiver->getOpcode() != BO_EQ ||
+      directVariable(NullReceiver->getLHS()) != Receiver || !isNullLiteral(NullReceiver->getRHS()))
+    return std::nullopt;
+  Operations.insert(Error);
+  return Last;
+}
+
+static bool proveNamedAttribute(const FunctionDecl &Fn, const CompoundStmt &Body, bool Setter,
+                                llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto &Ctx = Fn.getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  if (Fn.getNumParams() != (Setter ? 3 : 2) || Body.size() != (Setter ? 5 : 4))
+    return false;
+  const auto *Input = Fn.getParamDecl(0);
+  const auto *Name = Fn.getParamDecl(1);
+  const auto *Value = Setter ? Fn.getParamDecl(2) : nullptr;
+  const QualType Claim = Input->getType();
+  if (!isCPythonPointer(Claim, SM, "_object") ||
+      (Setter ? !Ctx.hasSameType(Fn.getReturnType(), Ctx.IntTy) || !Ctx.hasSameType(Value->getType(), Claim)
+              : !Ctx.hasSameType(Fn.getReturnType(), Claim)))
+    return false;
+  const auto *NameReference = Name->getType()->getAs<LValueReferenceType>();
+  if (!NameReference)
+    return false;
+  const auto *NameArray = Ctx.getAsConstantArrayType(NameReference->getPointeeType());
+
+  const auto Items = Body.body_begin();
+  llvm::SmallPtrSet<const Expr *, 8> Verified;
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  auto Last = checkNamedAttributeGuard(Items[1], Input, Name, NameArray, Setter, Ctx, Verified);
+  const auto Receiver = proveNamedAttributeOwner(Items[2], Input, Operation::Retain, Ctx);
+  if (!Attached || !Last || !Receiver)
+    return false;
+  const auto *Dispatch = directCall(returnedValue(Body.body_back()));
+  if (!Dispatch || !fromCPython(*Dispatch, Ctx, "object.h") ||
+      Dispatch->getDirectCallee()->getName() != (Setter ? "PyObject_SetAttrString" : "PyObject_GetAttrString") ||
+      Dispatch->getNumArgs() != Fn.getNumParams())
+    return false;
+  const auto *ReadReceiver = readOwnedReference(Dispatch->getArg(0), Receiver->Variable, Receiver->Record, Claim);
+  if (!ReadReceiver)
+    return false;
+  if (NameArray) {
+    if (directVariable(Dispatch->getArg(1)) != Name)
+      return false;
+    Verified.insert(*Last);
+  } else {
+    const auto *CString = checkedCString(Dispatch->getArg(1), Name, Ctx);
+    if (!CString)
+      return false;
+    Verified.insert(CString);
+  }
+  if (Setter) {
+    const auto Held = proveNamedAttributeOwner(Items[3], Value, Operation::RetainNullable, Ctx);
+    const auto *ReadValue = Held ? readOwnedReference(Dispatch->getArg(2), Held->Variable, Held->Record, Claim) : nullptr;
+    if (!ReadValue)
+      return false;
+    const Expr *Inputs[] = {Held->Construction, Held->Retain, ReadValue};
+    Verified.insert(std::begin(Inputs), std::end(Inputs));
+  }
+  const Expr *Calls[] = {Attached, Receiver->Construction, Receiver->Retain, ReadReceiver, Dispatch};
+  Operations.insert(std::begin(Calls), std::end(Calls));
+  Operations.insert(Verified.begin(), Verified.end());
+  return true;
+}
+
+static const CXXMemberCallExpr *releaseListReference(const Expr *Expression, const VarDecl *Variable,
+                                                     const CXXRecordDecl *Owner, QualType Claim) {
+  const auto *Call = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Expression));
+  const auto *Method = Call ? Call->getMethodDecl() : nullptr;
+  return Method && Method->getParent()->getCanonicalDecl() == Owner->getCanonicalDecl() &&
+                 ownerMethod(*Method, Claim) == OwnerMethod::Release && !Call->getNumArgs() &&
+                 directVariable(Call->getImplicitObjectArgument()) == Variable ? Call : nullptr;
+}
+
+static bool proveListWriter(const FunctionDecl &Fn, const CompoundStmt &Body,
+                            llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto &Ctx = Fn.getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  const auto Claim = Fn.getReturnType();
+  if (Fn.getNumParams() != 2 || Body.size() != 6 || !isCPythonPointer(Claim, SM, "_object"))
+    return false;
+  const auto *Count = Fn.getParamDecl(0);
+  const auto *Writer = Fn.getParamDecl(1);
+  if (!Ctx.hasSameType(Count->getType(), Ctx.getSizeType()) ||
+      !Writer->getType()->isRValueReferenceType() || !Writer->hasAttr<NoEscapeAttr>())
+    return false;
+
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Limit = dyn_cast<IfStmt>(Items[1]);
+  const auto *Compare = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Limit));
+  const auto *Failure = Compare ? directCall(returnedValue(Limit->getThen())) : nullptr;
+  const auto *Error = Failure ? Failure->getDirectCallee() : nullptr;
+  if (!Attached || !Compare || Compare->getOpcode() != BO_GT ||
+      directVariable(Compare->getLHS()) != Count || !Error || Failure->getNumArgs() ||
+      adapterKind(*Error) != AdapterKind::ErrorIndicator || !hasProvenCPythonAdapter(*Error))
+    return false;
+
+  const auto *List = localVariable(Items[2]);
+  const auto *Owner = List ? List->getType()->getAsCXXRecordDecl() : nullptr;
+  const auto *Init = Owner && isProvenOwner(*Owner) ? exportClaimConstruction(List, Owner, Claim) : nullptr;
+  const auto *Allocate = Init ? directCall(Init->getArg(0)) : nullptr;
+  if (!Allocate || !fromCPython(*Allocate, Ctx, "listobject.h") ||
+      Allocate->getDirectCallee()->getName() != "PyList_New" || Allocate->getNumArgs() != 1 ||
+      !Ctx.hasSameType(Allocate->getType(), Claim))
+    return false;
+  const auto *Length = dyn_cast<CXXStaticCastExpr>(Allocate->getArg(0)->IgnoreParenImpCasts());
+  const auto Maximum = Compare->getRHS()->getIntegerConstantExpr(Ctx);
+  if (!Length || !Length->getType()->isSignedIntegerType() || directVariable(Length->getSubExpr()) != Count ||
+      !Maximum || Maximum->isNegative() || Maximum->getActiveBits() >= Ctx.getIntWidth(Length->getType()))
+    return false;
+  const auto *ListGuard = nullReturnGuard(Items[3], BO_EQ);
+  const auto *CheckList = ListGuard && isNullLiteral(ListGuard->getRHS())
+                             ? readOwnedReference(ListGuard->getLHS(), List, Owner, Claim) : nullptr;
+
+  const auto *Loop = dyn_cast<ForStmt>(Items[4]);
+  const auto *LoopBody = Loop ? dyn_cast<CompoundStmt>(Loop->getBody()) : nullptr;
+  if (!CheckList || !LoopBody || LoopBody->size() != 3 || !Loop->getInit() || !Loop->getInc() ||
+      Loop->getConditionVariable())
+    return false;
+  const auto *Index = localVariable(Loop->getInit());
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(Loop->getCond());
+  const auto *Advance = dyn_cast<UnaryOperator>(Loop->getInc());
+  if (!Index || !Ctx.hasSameType(Index->getType(), Count->getType()) || !Index->getInit() ||
+      !isInteger(Index->getInit(), 0) || !Test || Test->getOpcode() != BO_LT ||
+      directVariable(Test->getLHS()) != Index || directVariable(Test->getRHS()) != Count ||
+      !Advance || Advance->getOpcode() != UO_PreInc || directVariable(Advance->getSubExpr()) != Index)
+    return false;
+
+  const auto Entries = LoopBody->body_begin();
+  const auto *Item = localVariable(Entries[0]);
+  const auto *Write = Item && Item->getInit() ? dyn_cast<CXXOperatorCallExpr>(Item->getInit()->IgnoreImplicit()) : nullptr;
+  if (!Write || Write->getOperator() != OO_Call || Write->getNumArgs() != 2 ||
+      directVariable(Write->getArg(0)) != Writer || directVariable(Write->getArg(1)) != Index ||
+      !Ctx.hasSameType(Item->getType(), List->getType()) || !Ctx.hasSameType(Write->getType(), List->getType()))
+    return false;
+  const auto *ItemGuard = nullReturnGuard(Entries[1], BO_EQ);
+  const auto *CheckItem = ItemGuard && isNullLiteral(ItemGuard->getRHS())
+                             ? readOwnedReference(ItemGuard->getLHS(), Item, Owner, Claim) : nullptr;
+  const auto *Status = nullReturnGuard(Entries[2], BO_LT);
+  const auto *Set = Status ? directCall(Status->getLHS()) : nullptr;
+  if (!CheckItem || !Set || !isInteger(Status->getRHS(), 0) || !fromCPython(*Set, Ctx, "listobject.h") ||
+      Set->getDirectCallee()->getName() != "PyList_SetItem" || Set->getNumArgs() != 3)
+    return false;
+  const auto *ReadList = readOwnedReference(Set->getArg(0), List, Owner, Claim);
+  const auto *Position = dyn_cast<CXXStaticCastExpr>(Set->getArg(1)->IgnoreParenImpCasts());
+  const auto *Transfer = releaseListReference(Set->getArg(2), Item, Owner, Claim);
+  const auto *Result = releaseListReference(returnedValue(Items[5]), List, Owner, Claim);
+  if (!ReadList || !Position || !Ctx.hasSameType(Position->getType(), Length->getType()) ||
+      directVariable(Position->getSubExpr()) != Index || !Transfer || !Result)
+    return false;
+
+  // The writer receives only the index and cannot obtain the list. Every slot
+  // acquires an item before the list claim can leave the function. The callback
+  // itself is still subject to the ordinary call and lifetime checks.
+  const Expr *Verified[] = {Attached, Failure, Init, Allocate, CheckList, CheckItem,
+                            ReadList, Transfer, Set, Result};
+  Operations.insert(std::begin(Verified), std::end(Verified));
+  return true;
+}
+
 static bool proveAdapter(const FunctionDecl &Function,
                          llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
@@ -5519,13 +5975,16 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveReferenceRelease(Function, Operations);
   if (Kind == AdapterKind::ReferenceAdopt)
     return proveReferenceAdopt(Function, Operations);
-  // Match a bytes reader against its concrete owner and compile-time policy.
-  const bool ConcreteBytesView =
-      Kind == AdapterKind::BytesView && !Function.isDependentContext() &&
+  // Stateful adapter templates must prove their body after instantiation.
+  // This includes the selected callback or the actual size of the name array.
+  const bool ConcreteAdapter =
+      (Kind == AdapterKind::BytesView || Kind == AdapterKind::WriteList ||
+       Kind == AdapterKind::ReadNamedAttribute || Kind == AdapterKind::WriteNamedAttribute) &&
+      !Function.isDependentContext() &&
       Function.getTemplatedKind() == FunctionDecl::TK_FunctionTemplateSpecialization;
   if (Kind == AdapterKind::None || !Body || Function.isCXXInstanceMember() ||
       Function.isVariadic() || Function.isExternC() ||
-      (Kind != AdapterKind::DeallocEntry && !ConcreteBytesView &&
+      (Kind != AdapterKind::DeallocEntry && !ConcreteAdapter &&
        Function.getTemplatedKind() != FunctionDecl::TK_NonTemplate))
     return false;
   if (Kind == AdapterKind::ModuleState)
@@ -5538,8 +5997,10 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveFinalizationAdapter(Function, *Body, Operations);
   if (Kind == AdapterKind::ErrorIndicator)
     return proveErrorIndicator(Function, *Body, Operations);
-  if (Kind == AdapterKind::ModuleMember)
-    return proveModuleMember(Function, *Body, Operations);
+  if (Kind == AdapterKind::ModuleMember || Kind == AdapterKind::PublishNamedMember)
+    return proveModuleMember(Function, *Body, Kind == AdapterKind::PublishNamedMember, Operations);
+  if (Kind == AdapterKind::RetainRegistrationObject || Kind == AdapterKind::RetainModuleName)
+    return proveRegistrationReference(Function, *Body, Kind, Operations);
   if (Kind == AdapterKind::PublishExportNames)
     return provePublishExportNames(Function, *Body, Operations);
   if (Kind == AdapterKind::DictionaryReference)
@@ -5550,6 +6011,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveTypeAttributeSetter(Function, *Body, Operations);
   if (Kind == AdapterKind::GetAttribute)
     return proveGetAttribute(Function, *Body, Operations);
+  if (Kind == AdapterKind::ReadNamedAttribute || Kind == AdapterKind::WriteNamedAttribute)
+    return proveNamedAttribute(Function, *Body, Kind == AdapterKind::WriteNamedAttribute, Operations);
   if (Kind == AdapterKind::RaiseError)
     return proveRaiseError(Function, *Body, Operations);
   if (Kind == AdapterKind::IsNone || Kind == AdapterKind::IsExactInt || Kind == AdapterKind::IsExactTuple ||
@@ -5578,10 +6041,17 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveWriteUTF16(Function, *Body, Operations);
   if (Kind == AdapterKind::EncodeUnicode)
     return proveUnicodeEncoder(Function, *Body, Operations);
-  if (Kind == AdapterKind::MakeBytes || Kind == AdapterKind::WriteUTF8)
+  if (Kind == AdapterKind::SequenceSnapshot)
+    return proveSequenceSnapshot(Function, *Body, Operations);
+  if (Kind == AdapterKind::WriteList)
+    return proveListWriter(Function, *Body, Operations);
+  if (Kind == AdapterKind::MakeBytes || Kind == AdapterKind::WriteUTF8 ||
+      Kind == AdapterKind::WriteFilesystemUTF8 || Kind == AdapterKind::WriteBytes)
     return proveCopyFromView(Function, *Body, Kind, Operations);
   if (Kind == AdapterKind::BytesView)
     return proveBytesView(Function, *Body, Operations);
+  if (Kind == AdapterKind::BytesReference)
+    return proveBytesReference(Function, *Body, Operations);
   if (Kind == AdapterKind::DescriptorSlot)
     return proveDescriptorSlot(Function, *Body, Operations);
   if (Kind == AdapterKind::ConstructorError)
@@ -5613,10 +6083,15 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::ModuleState:
   case AdapterKind::ErrorIndicator:
   case AdapterKind::ModuleMember:
+  case AdapterKind::PublishNamedMember:
+  case AdapterKind::RetainRegistrationObject:
+  case AdapterKind::RetainModuleName:
   case AdapterKind::PublishExportNames:
   case AdapterKind::DictionaryReference:
   case AdapterKind::SetTypeAttribute:
   case AdapterKind::GetAttribute:
+  case AdapterKind::ReadNamedAttribute:
+  case AdapterKind::WriteNamedAttribute:
   case AdapterKind::RaiseError:
   case AdapterKind::IsNone:
   case AdapterKind::IsExactInt:
@@ -5625,6 +6100,8 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::AsInt64:
   case AdapterKind::SequenceSize:
   case AdapterKind::SequenceItem:
+  case AdapterKind::SequenceSnapshot:
+  case AdapterKind::WriteList:
   case AdapterKind::ExactBoolean:
   case AdapterKind::WriteBoolean:
   case AdapterKind::NoneReference:
@@ -5634,11 +6111,14 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::UTF8View:
   case AdapterKind::UTF8CString:
   case AdapterKind::WriteUTF8:
+  case AdapterKind::WriteFilesystemUTF8:
+  case AdapterKind::WriteBytes:
   case AdapterKind::WriteUTF16:
   case AdapterKind::EncodeUnicode:
   case AdapterKind::ReadCharacter:
   case AdapterKind::MakeBytes:
   case AdapterKind::BytesView:
+  case AdapterKind::BytesReference:
   case AdapterKind::DescriptorSlot:
   case AdapterKind::ConstructorError:
   case AdapterKind::TypeModuleReference:
@@ -5722,7 +6202,9 @@ bool hasIndependentClaimResult(const CallExpr &Call) {
   if ((Kind == AdapterKind::CallOne || Kind == AdapterKind::MethodNoArgs ||
        Kind == AdapterKind::Allocate || Kind == AdapterKind::ReferenceRelease ||
        Kind == AdapterKind::NoneReference || Kind == AdapterKind::WriteAddressCapsule || Kind == AdapterKind::WriteBoolean ||
-       Kind == AdapterKind::WriteUTF8 || Kind == AdapterKind::WriteUTF16) &&
+       Kind == AdapterKind::WriteUTF8 || Kind == AdapterKind::WriteFilesystemUTF8 ||
+       Kind == AdapterKind::WriteUTF16 || Kind == AdapterKind::WriteBytes ||
+       Kind == AdapterKind::WriteList || Kind == AdapterKind::ReadNamedAttribute) &&
       hasProvenCPythonAdapter(*Callee))
     return true;
   const auto *Method = dyn_cast<CXXMethodDecl>(Callee);
@@ -5738,18 +6220,27 @@ bool provesIndependentClaimResult(const FunctionDecl &Function,
                                   const CallExpr &Call) {
   llvm::SmallPtrSet<const Expr *, 8> Operations;
   const AdapterKind Kind = adapterKind(Function);
+  const auto *Body = Kind == AdapterKind::WriteList ? dyn_cast_or_null<CompoundStmt>(Function.getBody()) : nullptr;
+  const bool CompletedList = Body && Body->size() == 6 && directCall(returnedValue(Body->body_back())) == &Call;
   if ((Kind == AdapterKind::NoneReference || Kind == AdapterKind::WriteAddressCapsule || Kind == AdapterKind::WriteBoolean ||
+       CompletedList ||
        (Kind == AdapterKind::WriteUTF8 && fromCPython(Call, Function.getASTContext(), "unicodeobject.h") &&
         Call.getDirectCallee()->getName() == "PyUnicode_FromStringAndSize") ||
+       (Kind == AdapterKind::WriteFilesystemUTF8 && fromCPython(Call, Function.getASTContext(), "unicodeobject.h") &&
+        Call.getDirectCallee()->getName() == "PyUnicode_DecodeUTF8") ||
        (Kind == AdapterKind::WriteUTF16 && fromCPython(Call, Function.getASTContext(), "unicodeobject.h") &&
-        Call.getDirectCallee()->getName() == "PyUnicode_DecodeUTF16")) &&
+        Call.getDirectCallee()->getName() == "PyUnicode_DecodeUTF16") ||
+       (Kind == AdapterKind::WriteList && fromCPython(Call, Function.getASTContext(), "listobject.h") &&
+        Call.getDirectCallee()->getName() == "PyList_New") ||
+       (Kind == AdapterKind::ReadNamedAttribute && fromCPython(Call, Function.getASTContext(), "object.h") &&
+        Call.getDirectCallee()->getName() == "PyObject_GetAttrString")) &&
       isCPythonPointer(Call.getType(), Function.getASTContext().getSourceManager(), "_object"))
     return proveAdapter(Function, Operations) && Operations.contains(&Call);
   if (!hasIndependentClaimResult(Call))
     return false;
   if (Kind == AdapterKind::DescriptorSlot) {
-    const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
-    return Body && proveDescriptorSlot(Function, *Body, Operations) &&
+    const auto *DescriptorBody = dyn_cast_or_null<CompoundStmt>(Function.getBody());
+    return DescriptorBody && proveDescriptorSlot(Function, *DescriptorBody, Operations) &&
            Operations.contains(&Call);
   }
   proveSequence(Function, Operations);
@@ -5787,6 +6278,10 @@ struct BufferFields {
   const InitListExpr *InitialBuffer;
 };
 
+bool declaresMemoryviewInput(const CXXRecordDecl &Record) {
+  return hasMarker(Record, "safe_cxx.cpython.memoryview_input");
+}
+
 std::optional<BufferFields> bufferFields(const CXXRecordDecl &Record, bool VerifyInitializer = true) {
   const auto *Definition = Record.getDefinition();
   if (!Definition || !declaresBufferExport(*Definition) ||
@@ -5800,13 +6295,16 @@ std::optional<BufferFields> bufferFields(const CXXRecordDecl &Record, bool Verif
     Fields.push_back(Field);
   }
   const auto &SM = Definition->getASTContext().getSourceManager();
-  if (Fields.size() != 3 || Fields[0]->getType().hasQualifiers() || Fields[1]->getType().hasQualifiers() ||
+  const bool Memoryview = declaresMemoryviewInput(*Definition);
+  if (Fields.size() != (Memoryview ? 2 : 3) || Fields[0]->getType().hasQualifiers() || Fields[1]->getType().hasQualifiers() ||
       !isBufferDescription(Fields[0]->getType(), SM) || !isCPythonPointer(Fields[1]->getType(), SM, "_is") ||
-      !Definition->getASTContext().hasSameType(Fields[2]->getType(), Definition->getASTContext().IntTy.withConst()) ||
       !Fields[0]->hasInClassInitializer() || !Fields[1]->hasInClassInitializer())
     return std::nullopt;
+  const auto *Flags = Memoryview ? nullptr : Fields[2];
+  if (Flags && !Definition->getASTContext().hasSameType(Flags->getType(), Definition->getASTContext().IntTy.withConst()))
+    return std::nullopt;
   if (!VerifyInitializer)
-    return BufferFields{Fields[0], Fields[1], Fields[2], nullptr};
+    return BufferFields{Fields[0], Fields[1], Flags, nullptr};
   if (!isNullLiteral(Fields[1]->getInClassInitializer()))
     return std::nullopt;
   const auto *Initializer = Fields[0]->getInClassInitializer();
@@ -5818,7 +6316,7 @@ std::optional<BufferFields> bufferFields(const CXXRecordDecl &Record, bool Verif
   const auto *Semantic = List->isSemanticForm() ? List : List->getSemanticForm();
   if (!Semantic)
     return std::nullopt;
-  return BufferFields{Fields[0], Fields[1], Fields[2], Semantic};
+  return BufferFields{Fields[0], Fields[1], Flags, Semantic};
 }
 
 const BinaryOperator *bufferGuard(const Stmt *Item) {
@@ -5880,11 +6378,22 @@ bool acquireBuffer(const CXXConstructorDecl &Ctor, const BufferFields &Fields,
 bool releaseBuffer(const CXXDestructorDecl &Dtor, const BufferFields &Fields,
                    llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Dtor.getBody());
-  if (!Body || Body->size() != 2)
+  const bool Memoryview = !Fields.Flags;
+  if (!Body || Body->size() != (Memoryview ? 3 : 2))
     return false;
+  auto Items = Body->body_begin();
+  if (Memoryview) {
+    const auto *Empty = dyn_cast<IfStmt>(Items[0]);
+    const auto *Test = bufferGuard(Items[0]);
+    const auto *Skip = Empty ? dyn_cast<ReturnStmt>(Empty->getThen()) : nullptr;
+    if (!Test || Test->getOpcode() != BO_EQ || !namesStorage(Test->getLHS(), *Fields.Interpreter) ||
+        !isNullLiteral(Test->getRHS()) || !Skip || Skip->getRetValue())
+      return false;
+    ++Items;
+  }
   const auto &Ctx = Dtor.getASTContext();
-  const auto *Guard = dyn_cast<IfStmt>(Body->body_front());
-  const auto *Test = bufferGuard(Body->body_front());
+  const auto *Guard = dyn_cast<IfStmt>(*Items);
+  const auto *Test = bufferGuard(*Items);
   const auto *Terminate = Guard ? directCall(Guard->getThen()) : nullptr;
   const auto *Call = directCall(Body->body_back());
   if (!Test || Test->getOpcode() != BO_NE || !namesStorage(Test->getRHS(), *Fields.Interpreter) ||
@@ -6420,11 +6929,94 @@ bool proveBufferOrigin(const CXXMethodDecl &Method, const BufferFields &Fields,
   return true;
 }
 
+bool acquireMemoryviewInput(const CXXMethodDecl &Method, const BufferFields &Fields,
+                            llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Method.getBody());
+  const auto &Ctx = Method.getASTContext();
+  if (!Body || Body->size() != 7 || !Method.getIdentifier() || Method.getName() != "acquire" ||
+      Method.isStatic() || Method.isConst() || Method.isVirtual() || Method.getNumParams() != 1 ||
+      !Ctx.hasSameType(Method.getReturnType(), Ctx.BoolTy))
+    return false;
+  const auto *Input = Method.getParamDecl(0);
+  const auto Items = Body->body_begin();
+  const auto *Taken = falseReturnCondition(Items[1]);
+  const auto *Interpreter = localConstant(Items[2]);
+  llvm::SmallPtrSet<const Expr *, 8> Verified;
+  if (!isCPythonPointer(Input->getType(), Ctx.getSourceManager(), "_object") || !returnsFalseOnNull(Items[0], Input) ||
+      !Taken || Taken->getOpcode() != BO_NE || !namesStorage(Taken->getLHS(), *Fields.Interpreter) ||
+      !isNullLiteral(Taken->getRHS()) || !Interpreter ||
+      !exactCurrentInterpreter(directCall(Interpreter->getInit()), Ctx, Verified) ||
+      !proveExactBuiltinType(negatedOperand(returnsFalseOn(Items[3])), Input,
+                             "PyMemoryView_Type", "memoryobject.h", Ctx, Verified))
+    return false;
+
+  const auto *Failed = falseReturnCondition(Items[4]);
+  const auto *Acquire = Failed ? directCall(Failed->getLHS()) : nullptr;
+  constexpr unsigned FullReadOnly = 0x11c; // PyBUF_INDIRECT | PyBUF_FORMAT.
+  if (!Failed || Failed->getOpcode() != BO_NE || !isInteger(Failed->getRHS(), 0) ||
+      !Acquire || Acquire->getNumArgs() != 3 || !fromCPython(*Acquire, Ctx, "pybuffer.h") ||
+      Acquire->getDirectCallee()->getName() != "PyObject_GetBuffer" || directVariable(Acquire->getArg(0)) != Input ||
+      !matchesBufferConstant(Acquire->getArg(2), FullReadOnly, Ctx))
+    return false;
+  const auto *Address = addressExpression(Acquire->getArg(1));
+  const auto *Mark = dyn_cast<BinaryOperator>(Items[5]);
+  const auto *Last = returnedValue(Items[6]);
+  const auto *Success = Last ? dyn_cast<CXXBoolLiteralExpr>(Last->IgnoreParenImpCasts()) : nullptr;
+  if (!Address || !namesStorage(Address->getSubExpr(), *Fields.Buffer) ||
+      !Mark || Mark->getOpcode() != BO_Assign || !namesStorage(Mark->getLHS(), *Fields.Interpreter) ||
+      directVariable(Mark->getRHS()) != Interpreter || !Success || !Success->getValue())
+    return false;
+
+  Operations.insert(Verified.begin(), Verified.end());
+  Operations.insert(Address);
+  Operations.insert(Acquire);
+  return true;
+}
+
+bool borrowsBufferDescription(const CXXMethodDecl &Member, const BufferFields &Fields) {
+  const auto &Ctx = Member.getASTContext();
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Member.getBody());
+  return Member.isConst() && !Member.isVirtual() && !Member.getNumParams() && bindsBufferReceiver(Member) &&
+         Body && Body->size() == 1 &&
+         Ctx.hasSameType(Member.getReturnType(), Ctx.getLValueReferenceType(Fields.Buffer->getType().withConst())) &&
+         namesStorage(returnedValue(Body->body_front()), *Fields.Buffer);
+}
+
+bool checkMemoryviewOwner(const CXXRecordDecl &Record, const BufferFields &Fields) {
+  bool Default = false, Acquire = false, Release = false, Borrow = false;
+  for (const auto *Member : Record.getDefinition()->methods()) {
+    if (Member->isDeleted() || Member->isImplicit())
+      continue;
+    if (Member->getAccess() != AS_public)
+      return false;
+    llvm::SmallPtrSet<const Expr *, 8> Verified;
+    if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(Member); Ctor && !Default) {
+      if (!Ctor->isDefaultConstructor() || !Ctor->isDefaulted())
+        return false;
+      Default = true;
+    } else if (const auto *Dtor = dyn_cast<CXXDestructorDecl>(Member); Dtor && !Release) {
+      if (!releaseBuffer(*Dtor, Fields, Verified))
+        return false;
+      Release = true;
+    } else if (!Borrow && Member->getIdentifier() && Member->getName() == "view" &&
+               Member->getRefQualifier() == RQ_LValue && borrowsBufferDescription(*Member, Fields)) {
+      Borrow = true;
+    } else if (!Acquire && acquireMemoryviewInput(*Member, Fields, Verified)) {
+      Acquire = true;
+    } else {
+      return false;
+    }
+  }
+  return Default && Acquire && Release && Borrow;
+}
+
 bool checkBufferOwner(const CXXRecordDecl &Record, const BufferFields &Fields) {
   const auto *Definition = Record.getDefinition();
   if (Definition->hasSimpleCopyConstructor() || Definition->hasSimpleMoveConstructor() ||
       Definition->hasSimpleCopyAssignment() || Definition->hasSimpleMoveAssignment())
     return false;
+  if (!Fields.Flags)
+    return checkMemoryviewOwner(Record, Fields);
   bool Acquire = false, Release = false, Borrow = false;
   for (const auto *Member : Definition->methods()) {
     if (Member->isDeleted() || Member->isImplicit())
@@ -6440,11 +7032,7 @@ bool checkBufferOwner(const CXXRecordDecl &Record, const BufferFields &Fields) {
       Release = true;
     } else if (!Borrow && Member->getIdentifier() && Member->getName() == "view" &&
                Member->getNumParams() == 0 && Member->isConst() && !Member->isVirtual()) {
-      const auto &Ctx = Member->getASTContext();
-      const auto *Body = dyn_cast_or_null<CompoundStmt>(Member->getBody());
-      if (!bindsBufferReceiver(*Member) || !Body || Body->size() != 1 ||
-          !Ctx.hasSameType(Member->getReturnType(), Ctx.getLValueReferenceType(Fields.Buffer->getType().withConst())) ||
-          !namesStorage(returnedValue(Body->body_front()), *Fields.Buffer))
+      if (!borrowsBufferDescription(*Member, Fields))
         return false;
       Borrow = true;
     } else if (!proveBufferMetadata(*Member, Fields, Operations) &&
@@ -6471,11 +7059,11 @@ bool provesBufferElementBorrow(const FunctionDecl &Function, const CallExpr &Cal
     return false;
   const auto Fields = bufferFields(*Method->getParent());
   llvm::SmallPtrSet<const Expr *, 8> Operations;
-  return Fields && proveStridedBufferElement(*Method, *Fields, Operations) == &Call;
+  return Fields && Fields->Flags && proveStridedBufferElement(*Method, *Fields, Operations) == &Call;
 }
 
 bool declaresBufferExport(const CXXRecordDecl &Record) {
-  return hasMarker(Record, "safe_cxx.cpython.buffer_export");
+  return hasMarker(Record, "safe_cxx.cpython.buffer_export") || declaresMemoryviewInput(Record);
 }
 
 bool isBufferExportStorage(const FieldDecl &Field) {
@@ -6536,12 +7124,14 @@ void collectClosedReferenceOperations(
       llvm::SmallPtrSet<const Expr *, 8> Operations;
       const auto *Ctor = dyn_cast<CXXConstructorDecl>(Method);
       const auto *Dtor = dyn_cast<CXXDestructorDecl>(Method);
-      if ((Ctor && acquireBuffer(*Ctor, *Fields, Operations)) ||
-          (Dtor && releaseBuffer(*Dtor, *Fields, Operations)) ||
-          proveBufferMetadata(*Method, *Fields, Operations) ||
-          proveContiguousBufferBytes(*Method, *Fields, Operations) ||
-          proveBufferOrigin(*Method, *Fields, Operations) ||
-          proveStridedBufferElement(*Method, *Fields, Operations))
+      const bool Proved = (Dtor && releaseBuffer(*Dtor, *Fields, Operations)) ||
+          (Fields->Flags ? ((Ctor && acquireBuffer(*Ctor, *Fields, Operations)) ||
+                            proveBufferMetadata(*Method, *Fields, Operations) ||
+                            proveContiguousBufferBytes(*Method, *Fields, Operations) ||
+                            proveBufferOrigin(*Method, *Fields, Operations) ||
+                            proveStridedBufferElement(*Method, *Fields, Operations))
+                         : acquireMemoryviewInput(*Method, *Fields, Operations));
+      if (Proved)
         Out.insert(Operations.begin(), Operations.end());
     }
     if (const auto *Storage = threadDetachField(*Method->getParent())) {

@@ -2,7 +2,7 @@ name: Safe C++ CPython qualification
 
 on:
   push:
-    branches: [codex/cpython-ci-0.5.32-windows]
+    branches: [codex/cpython-publication-0.5.32-windows]
   workflow_dispatch:
 
 permissions:
@@ -83,8 +83,8 @@ jobs:
           CP312: ${{ steps.python312.outputs.python-path }}
           CP315T: ${{ steps.python315t.outputs.python-path }}
         run: |
-          "$CP312" -I -B clang/utils/safe-cxx/check-cpython-sdk.py sdk
-          "$CP315T" -I -B clang/utils/safe-cxx/check-cpython-sdk.py sdk --free-threaded
+          "$CP312" -I -B clang/utils/safe-cxx/check-cpython-sdk.py sdk --publication
+          "$CP315T" -I -B clang/utils/safe-cxx/check-cpython-sdk.py sdk --publication --free-threaded
       - name: Archive the tested compiler and its provenance
         shell: bash
         run: |
