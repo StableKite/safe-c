@@ -5438,6 +5438,32 @@ bool bufferSpanTypes(QualType Return, bool Writable, const ASTContext &Ctx,
          !Element.isVolatileQualified() && !Element.isRestrictQualified() && Element.isConstQualified() != Writable;
 }
 
+bool proveBufferByteSpan(const Stmt *Statement, const FieldDecl &Storage,
+                         const ClassTemplateSpecializationDecl &View, QualType Element,
+                         StringRef LengthName, const ASTContext &Ctx,
+                         llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Result = bufferMetadataResult(Statement);
+  if (!Result || Result->getNumArgs() != 2 ||
+      Result->getConstructor()->getParent()->getCanonicalDecl() != View.getCanonicalDecl())
+    return false;
+  const auto *Data = dyn_cast<CXXStaticCastExpr>(Result->getArg(0)->IgnoreParenImpCasts());
+  if (!Data || !Ctx.hasSameType(Data->getType(), Ctx.getPointerType(Element)) ||
+      !namesBufferField(Data->getSubExpr(), Storage, "buf"))
+    return false;
+  if (LengthName.empty()) {
+    if (!isInteger(Result->getArg(1), 0))
+      return false;
+  } else {
+    const auto *Length = dyn_cast<CXXStaticCastExpr>(Result->getArg(1)->IgnoreParenImpCasts());
+    if (!Length || !Ctx.hasSameType(Length->getType(), Ctx.getSizeType()) ||
+        !namesBufferField(Length->getSubExpr(), Storage, LengthName))
+      return false;
+  }
+  Operations.insert(Data);
+  Operations.insert(Result);
+  return true;
+}
+
 bool proveContiguousBufferBytes(const CXXMethodDecl &Method, const BufferFields &Fields,
                                 llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   if (!Method.getIdentifier() || Method.getNumParams() || Method.isVirtual() || !bindsBufferReceiver(Method))
@@ -5445,8 +5471,8 @@ bool proveContiguousBufferBytes(const CXXMethodDecl &Method, const BufferFields 
   const auto Name = Method.getName();
   const bool Writable = Name == "writable_bytes";
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Method.getBody());
-  if ((Name != "contiguous_bytes" && !Writable) || Method.isConst() == Writable ||
-      !Body || Body->size() != (Writable ? 6 : 4))
+  if ((Name != "contiguous_bytes" && !Writable) || !Method.isConst() ||
+      !Body || Body->size() != (Writable ? 5 : 3))
     return false;
   const auto &Ctx = Method.getASTContext();
   const ClassTemplateSpecializationDecl *View = nullptr;
@@ -5472,37 +5498,21 @@ bool proveContiguousBufferBytes(const CXXMethodDecl &Method, const BufferFields 
         !isInteger(ReadOnly->getRHS(), 0) || !raisesBufferError(*Items++))
       return false;
   }
-  const auto *Zero = bufferGuard(*Items);
-  const auto *EmptyGuard = dyn_cast<IfStmt>(*Items++);
-  const auto *Empty = EmptyGuard ? bufferMetadataResult(EmptyGuard->getThen()) : nullptr;
-  if (!Zero || Zero->getOpcode() != BO_EQ || !namesBufferField(Zero->getLHS(), *Fields.Buffer, "len") ||
-      !isInteger(Zero->getRHS(), 0) || !Empty || Empty->getNumArgs() ||
-      Empty->getConstructor()->getParent()->getCanonicalDecl() != View->getCanonicalDecl())
-    return false;
   const auto *Invalid = bufferGuard(*Items);
   if (!Invalid || Invalid->getOpcode() != BO_LOr || !raisesBufferError(*Items++))
     return false;
   const auto *Negative = dyn_cast<BinaryOperator>(Invalid->getLHS()->IgnoreParenImpCasts());
-  const auto *Null = dyn_cast<BinaryOperator>(Invalid->getRHS()->IgnoreParenImpCasts());
+  const auto *Missing = dyn_cast<BinaryOperator>(Invalid->getRHS()->IgnoreParenImpCasts());
+  const auto *Nonempty = Missing ? dyn_cast<BinaryOperator>(Missing->getLHS()->IgnoreParenImpCasts()) : nullptr;
+  const auto *Null = Missing ? dyn_cast<BinaryOperator>(Missing->getRHS()->IgnoreParenImpCasts()) : nullptr;
   if (!Negative || Negative->getOpcode() != BO_LT || !namesBufferField(Negative->getLHS(), *Fields.Buffer, "len") ||
-      !isInteger(Negative->getRHS(), 0) || !Null || Null->getOpcode() != BO_EQ ||
+      !isInteger(Negative->getRHS(), 0) || !Missing || Missing->getOpcode() != BO_LAnd ||
+      !Nonempty || Nonempty->getOpcode() != BO_GT || !namesBufferField(Nonempty->getLHS(), *Fields.Buffer, "len") ||
+      !isInteger(Nonempty->getRHS(), 0) || !Null || Null->getOpcode() != BO_EQ ||
       !namesBufferField(Null->getLHS(), *Fields.Buffer, "buf") || !isNullLiteral(Null->getRHS()))
     return false;
 
-  const auto *Result = bufferMetadataResult(*Items);
-  if (!Result || Result->getNumArgs() != 2 ||
-      Result->getConstructor()->getParent()->getCanonicalDecl() != View->getCanonicalDecl())
-    return false;
-  const auto *Data = dyn_cast<CXXStaticCastExpr>(Result->getArg(0)->IgnoreParenImpCasts());
-  const auto *Length = dyn_cast<CXXStaticCastExpr>(Result->getArg(1)->IgnoreParenImpCasts());
-  if (!Data || !Ctx.hasSameType(Data->getType(), Ctx.getPointerType(Element)) ||
-      !namesBufferField(Data->getSubExpr(), *Fields.Buffer, "buf") ||
-      !Length || !Ctx.hasSameType(Length->getType(), Ctx.getSizeType()) ||
-      !namesBufferField(Length->getSubExpr(), *Fields.Buffer, "len"))
-    return false;
-  Operations.insert(Data);
-  Operations.insert(Result);
-  return true;
+  return proveBufferByteSpan(*Items, *Fields.Buffer, *View, Element, "len", Ctx, Operations);
 }
 
 const BinaryOperator *bufferComparison(const Expr *Expression, BinaryOperatorKind Opcode) {
@@ -5791,6 +5801,39 @@ const CallExpr *proveStridedBufferElement(const CXXMethodDecl &Method, const Buf
   return Lookup;
 }
 
+bool proveBufferOrigin(const CXXMethodDecl &Method, const BufferFields &Fields,
+                       llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Method.getBody());
+  if (!Method.getIdentifier() || Method.getName() != "origin_bytes" || Method.getNumParams() ||
+      !Method.isConst() || Method.isVirtual() || !Body || Body->size() != 3 || !bindsBufferReceiver(Method))
+    return false;
+  const auto &Ctx = Method.getASTContext();
+  const ClassTemplateSpecializationDecl *View = nullptr;
+  QualType Element;
+  if (!bufferSpanTypes(Method.getReturnType(), /*Writable=*/false, Ctx, View, Element))
+    return false;
+  const auto Items = Body->body_begin();
+  const auto *Empty = dyn_cast<IfStmt>(Items[0]);
+  const auto *Zero = Empty ? simpleGuardCondition(Empty) : nullptr;
+  llvm::SmallVector<const Expr *, 3> Invalid;
+  bufferDisjunction(simpleGuardCondition(dyn_cast<IfStmt>(Items[1])), Invalid);
+  if (!bufferFieldConstant(Zero, BO_EQ, *Fields.Buffer, "len", 0) || Invalid.size() != 3 ||
+      !raisesBufferError(Items[1]) || !bufferFieldConstant(Invalid[0], BO_LE, *Fields.Buffer, "itemsize", 0))
+    return false;
+  const auto *Short = bufferComparison(Invalid[1], BO_LT);
+  const auto *Null = bufferComparison(Invalid[2], BO_EQ);
+  if (!Short || !namesBufferField(Short->getLHS(), *Fields.Buffer, "len") ||
+      !namesBufferField(Short->getRHS(), *Fields.Buffer, "itemsize") ||
+      !Null || !namesBufferField(Null->getLHS(), *Fields.Buffer, "buf") || !isNullLiteral(Null->getRHS()))
+    return false;
+  llvm::SmallPtrSet<const Expr *, 4> Verified;
+  if (!proveBufferByteSpan(Empty->getThen(), *Fields.Buffer, *View, Element, "", Ctx, Verified) ||
+      !proveBufferByteSpan(Items[2], *Fields.Buffer, *View, Element, "itemsize", Ctx, Verified))
+    return false;
+  Operations.insert(Verified.begin(), Verified.end());
+  return true;
+}
+
 bool checkBufferOwner(const CXXRecordDecl &Record, const BufferFields &Fields) {
   const auto *Definition = Record.getDefinition();
   if (Definition->hasSimpleCopyConstructor() || Definition->hasSimpleMoveConstructor() ||
@@ -5820,6 +5863,7 @@ bool checkBufferOwner(const CXXRecordDecl &Record, const BufferFields &Fields) {
       Borrow = true;
     } else if (!proveBufferMetadata(*Member, Fields, Operations) &&
                !proveContiguousBufferBytes(*Member, Fields, Operations) &&
+               !proveBufferOrigin(*Member, Fields, Operations) &&
                !proveStridedBufferElement(*Member, Fields, Operations)) {
       return false;
     }
@@ -5910,6 +5954,7 @@ void collectClosedReferenceOperations(
           (Dtor && releaseBuffer(*Dtor, *Fields, Operations)) ||
           proveBufferMetadata(*Method, *Fields, Operations) ||
           proveContiguousBufferBytes(*Method, *Fields, Operations) ||
+          proveBufferOrigin(*Method, *Fields, Operations) ||
           proveStridedBufferElement(*Method, *Fields, Operations))
         Out.insert(Operations.begin(), Operations.end());
     }
