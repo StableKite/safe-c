@@ -41,6 +41,8 @@ bool isProvenEmptyOwnerInitialization(const CXXConstructExpr &Init);
 bool hasProvenModuleReferenceOperations(const CXXRecordDecl &Record);
 bool isProvenReferenceMember(const CXXMethodDecl &Method);
 const FieldDecl *threadDetachStorage(const CXXRecordDecl &Record);
+const FieldDecl *objectLockStorage(const CXXRecordDecl &Record);
+const Expr *objectLockInitialization(const FieldDecl &Storage, const Expr &Init);
 bool declaresOwnedReturn(const FunctionDecl &Function);
 bool declaresCPythonAdapter(const FunctionDecl &Function);
 void collectInvalidCPythonRegistrations(const ASTContext &Ctx,

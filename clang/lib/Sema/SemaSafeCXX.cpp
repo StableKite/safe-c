@@ -10399,6 +10399,8 @@ void clang::SafeCXXCheckFieldInit(Sema &S, const FieldDecl *Field,
     return;
   BanVisitor V(S);
   V.FieldInitOf = dyn_cast<CXXRecordDecl>(Field->getParent());
+  if (const auto *Checked = safe_cxx::cpython::objectLockInitialization(*Field, *Init))
+    V.ClosedCPythonReferenceOperations.insert(Checked);
   V.TraverseStmt(const_cast<Expr *>(Init));
   checkInitUsesOnlyBuiltMembers(S, Field, Init);
   checkSafeCXXDefaultBounds(S, Init);
@@ -10694,6 +10696,7 @@ void clang::SafeCXXCheckRecord(Sema &S, const CXXRecordDecl *RD) {
         !lifetimes::isSafeCXXViewClass(RD) && !isOwnerStorageField(F) &&
         safe_cxx::cpython::referenceStorage(*RD) != F &&
         safe_cxx::cpython::threadDetachStorage(*RD) != F &&
+        safe_cxx::cpython::objectLockStorage(*RD) != F &&
         !lifetimes::isSafeCXXPmrDefaultField(F))
       // A borrow stored in an object outlives anything the analysis can
       // follow. Owning types and indices can be stored.
@@ -11015,8 +11018,8 @@ void clang::SafeCXXCheckContractRedecls(Sema &S) {
             "use an exact SDK table and pass it only into its CPython registration");
       else if (isa<CXXRecordDecl>(D))
         ban(S, Rule::NotOnLibraryList, D->getLocation(),
-            "a CPython thread attachment guard lacks a verified synchronous scope",
-            "keep the guard local to the call and restore its state in the destructor");
+            "a CPython synchronization guard lacks a verified synchronous scope",
+            "keep the guard local to the call and finish the SDK operation in the destructor");
       else
         ban(S, Rule::NotOnLibraryList, D->getLocation(),
             "a CPython ABI entry lacks a verified module layout, deallocation slot or traversal slot",
