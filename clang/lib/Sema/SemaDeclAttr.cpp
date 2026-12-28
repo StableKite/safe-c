@@ -9614,6 +9614,9 @@ ProcessDeclAttribute(Sema &S, Decl *D, const ParsedAttr &AL,
   // told is never null; after a call it is told only reads memory it keeps a
   // container's old size and buffer, so the bounds check passes on storage
   // the call freed.
+  // Set for an attribute only Safe C++ has rules for, so the refusal of
+  // unlisted attributes below leaves it alone.
+  bool SafeCXXKnown = false;
   if (S.getLangOpts().SafeCXX &&
       !S.getSourceManager().isInSystemHeader(
           S.getSourceManager().getSpellingLoc(AL.getLoc())))
@@ -9632,6 +9635,24 @@ ProcessDeclAttribute(Sema &S, Decl *D, const ParsedAttr &AL,
             << ("'" + AL.getAttrName()->getName() + "'").str();
       else // what the '__unsafe' is for
         S.noteSafeCUnsafeRegionUsed(AL.getLoc());
+      break;
+    // Safe C++'s own annotations, each checked by SemaSafeCXX.cpp, and
+    // standard C++ attributes that make no promise about memory.
+    case ParsedAttr::AT_Owner:
+    case ParsedAttr::AT_Pointer:
+    case ParsedAttr::AT_LifetimeContract:
+    case ParsedAttr::AT_LifetimeField:
+    case ParsedAttr::AT_LifetimeParams:
+    case ParsedAttr::AT_LifetimeCaptureBy:
+    case ParsedAttr::AT_Reinitializes:
+    case ParsedAttr::AT_UnsafeBufferUsage:
+    case ParsedAttr::AT_TrustedInterface:
+    case ParsedAttr::AT_SafeCXXEffect:
+    case ParsedAttr::AT_SafeCXXThread:
+    case ParsedAttr::AT_CXX11NoReturn:
+    case ParsedAttr::AT_NoUniqueAddress:
+    case ParsedAttr::AT_ConstInit:
+      SafeCXXKnown = true;
       break;
     default:
       break;
@@ -9772,9 +9793,7 @@ ProcessDeclAttribute(Sema &S, Decl *D, const ParsedAttr &AL,
       break;
     default:
       // (Type attributes are checked where types are built.)
-      // Safe C only for now: Safe C++ has its own annotations (gsl::Owner,
-      // lifetime_params, ...) that this list does not name yet.
-      if (S.getLangOpts().SafeC && !AL.isTypeAttr() &&
+      if (!SafeCXXKnown && !AL.isTypeAttr() &&
           AL.getKind() != ParsedAttr::UnknownAttribute)
         S.SafeCDiag(AL.getLoc(), "attr-not-in-safe-c")
             << AL.getAttrName()->getName();
