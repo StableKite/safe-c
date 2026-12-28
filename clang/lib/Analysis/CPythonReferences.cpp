@@ -187,7 +187,7 @@ enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
-  MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
+  IsNone, AsDouble, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
   ObjectModuleReference
 };
 
@@ -220,6 +220,10 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::GetAttribute;
   if (hasMarker(Function, "safe_cxx.cpython.raise_error"))
     return AdapterKind::RaiseError;
+  if (hasMarker(Function, "safe_cxx.cpython.is_none"))
+    return AdapterKind::IsNone;
+  if (hasMarker(Function, "safe_cxx.cpython.as_double"))
+    return AdapterKind::AsDouble;
   if (hasMarker(Function, "safe_cxx.cpython.make_bytes"))
     return AdapterKind::MakeBytes;
   if (hasMarker(Function, "safe_cxx.cpython.bytes_view"))
@@ -3544,6 +3548,90 @@ static const VarDecl *localConstant(const Stmt *Item) {
                  !Var->getType().isVolatileQualified() ? Var : nullptr;
 }
 
+static bool returnsFalseOnNull(const Stmt *Item, const VarDecl *Value) {
+  const auto *Guard = dyn_cast<IfStmt>(Item);
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  const auto *Result = Guard ? returnedValue(Guard->getThen()) : nullptr;
+  const auto *Boolean = Result ? dyn_cast<CXXBoolLiteralExpr>(Result->IgnoreParenImpCasts()) : nullptr;
+  return Test && Test->getOpcode() == BO_EQ && directVariable(Test->getLHS()) == Value &&
+         isNullLiteral(Test->getRHS()) && Boolean && !Boolean->getValue();
+}
+
+static bool usesFloatErrorSentinel(const Expr *Value) {
+  const auto *Minus = Value ? dyn_cast<UnaryOperator>(Value->IgnoreParenImpCasts()) : nullptr;
+  const auto *One = Minus ? dyn_cast<FloatingLiteral>(Minus->getSubExpr()->IgnoreParenImpCasts()) : nullptr;
+  return Minus && Minus->getOpcode() == UO_Minus && One && One->getValue().isExactlyValue(1.0);
+}
+
+static bool proveNumberConversion(const Stmt *const *Items, const VarDecl *Object,
+                                 const ASTContext &Ctx, llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  if (!nullClaimThrows(Items[3], Object))
+    return false;
+  const auto *Converted = localConstant(Items[4]);
+  const auto *Convert = Converted ? directCall(Converted->getInit()) : nullptr;
+  if (!Convert || !fromCPython(*Convert, Ctx, "floatobject.h") ||
+      Convert->getDirectCallee()->getName() != "PyFloat_AsDouble" || Convert->getNumArgs() != 1 ||
+      !Ctx.hasSameType(Convert->getType(), Ctx.DoubleTy) || directVariable(Convert->getArg(0)) != Object)
+    return false;
+  const auto *Guard = dyn_cast<IfStmt>(Items[5]);
+  const auto *And = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  if (!And || And->getOpcode() != BO_LAnd)
+    return false;
+  const auto *Sentinel = dyn_cast<BinaryOperator>(And->getLHS()->IgnoreParenImpCasts());
+  const auto *Pending = dyn_cast<BinaryOperator>(And->getRHS()->IgnoreParenImpCasts());
+  const auto *Error = Pending ? errorIndicatorType(Pending->getLHS(), Ctx) : nullptr;
+  const auto *FailureExpr = dyn_cast<Expr>(Guard->getThen());
+  const auto *Failure = FailureExpr ? dyn_cast<CXXThrowExpr>(FailureExpr->IgnoreImplicit()) : nullptr;
+  if (!Sentinel || Sentinel->getOpcode() != BO_EQ || directVariable(Sentinel->getLHS()) != Converted ||
+      !usesFloatErrorSentinel(Sentinel->getRHS()) || !Pending || Pending->getOpcode() != BO_NE ||
+      !isNullLiteral(Pending->getRHS()) || !Error || !Failure || !Failure->getSubExpr() ||
+      directVariable(returnedValue(Items[6])) != Converted)
+    return false;
+  Operations.insert(Convert);
+  Operations.insert(Error);
+  return true;
+}
+
+static bool proveScalarAdapter(const FunctionDecl &Fn, const CompoundStmt &Body, AdapterKind Kind,
+                               llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const bool None = Kind == AdapterKind::IsNone;
+  if (Fn.getNumParams() != 1 || Body.size() != (None ? 5 : 7) ||
+      !Ctx.hasSameType(Fn.getReturnType(), None ? Ctx.BoolTy : Ctx.DoubleTy))
+    return false;
+  auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Owner = localConstant(Items[1]);
+  const auto *Record = Owner ? Owner->getType()->getAsCXXRecordDecl() : nullptr;
+  const auto *Definition = Record ? Record->getDefinition() : nullptr;
+  const auto *Source = Fn.getParamDecl(0);
+  const auto *Copy = Owner ? dyn_cast<CXXConstructExpr>(Owner->getInit()->IgnoreImplicit()) : nullptr;
+  if (!Attached || !Copy || Copy->getNumArgs() != 1 || !Copy->getConstructor()->isCopyConstructor() ||
+      !Copy->getConstructor()->isDefaulted() || directVariable(Copy->getArg(0)) != Source ||
+      !Ctx.hasSameType(Source->getType(), Ctx.getLValueReferenceType(Owner->getType())) ||
+      !Definition || Definition->isUnion() || Definition->getNumBases() || Definition->field_empty() ||
+      std::next(Definition->field_begin()) != Definition->field_end())
+    return false;
+  const auto *Object = localConstant(Items[2]);
+  const auto *Read = Object ? checkedCarrierRead(*Object, *Owner, *Record) : nullptr;
+  if (!Read)
+    return false;
+
+  if (None) {
+    const auto *Check = directCall(returnedValue(Items[4]));
+    if (!returnsFalseOnNull(Items[3], Object) || !Check || !fromCPython(*Check, Ctx, "object.h") ||
+        Check->getDirectCallee()->getName() != "Py_IsNone" || Check->getNumArgs() != 1 ||
+        !Ctx.hasSameType(Check->getType(), Ctx.IntTy) || directVariable(Check->getArg(0)) != Object)
+      return false;
+    Operations.insert(Check);
+  } else if (!proveNumberConversion(Items, Object, Ctx, Operations)) {
+    return false;
+  }
+  Operations.insert(Attached);
+  Operations.insert(Read);
+  return true;
+}
+
 static const CXXMemberCallExpr *readOwnedReference(const Expr *Expression, const VarDecl *Owner,
                                                     const CXXRecordDecl *Record, QualType Claim) {
   const auto *Read = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Expression));
@@ -4396,6 +4484,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveGetAttribute(Function, *Body, Operations);
   if (Kind == AdapterKind::RaiseError)
     return proveRaiseError(Function, *Body, Operations);
+  if (Kind == AdapterKind::IsNone || Kind == AdapterKind::AsDouble)
+    return proveScalarAdapter(Function, *Body, Kind, Operations);
   if (Kind == AdapterKind::MakeBytes)
     return proveMakeBytes(Function, *Body, Operations);
   if (Kind == AdapterKind::BytesView)
@@ -4435,6 +4525,8 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::SetTypeAttribute:
   case AdapterKind::GetAttribute:
   case AdapterKind::RaiseError:
+  case AdapterKind::IsNone:
+  case AdapterKind::AsDouble:
   case AdapterKind::MakeBytes:
   case AdapterKind::BytesView:
   case AdapterKind::DescriptorSlot:
