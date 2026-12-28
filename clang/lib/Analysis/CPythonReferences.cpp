@@ -189,7 +189,7 @@ enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError,
-  IsNone, AsDouble, AsInt64, SequenceSize, SequenceItem, ReadCharacter, UnicodeType, UTF8View, UTF8CString, WriteUTF8, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
+  IsNone, IsExactInt, IsExactTuple, AsDouble, AsInt64, SequenceSize, SequenceItem, ReadCharacter, UnicodeType, UTF8View, UTF8CString, WriteUTF8, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
   ObjectModuleReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean
 };
 
@@ -224,6 +224,10 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::RaiseError;
   if (hasMarker(Function, "safe_cxx.cpython.is_none"))
     return AdapterKind::IsNone;
+  if (hasMarker(Function, "safe_cxx.cpython.is_exact_int"))
+    return AdapterKind::IsExactInt;
+  if (hasMarker(Function, "safe_cxx.cpython.is_exact_tuple"))
+    return AdapterKind::IsExactTuple;
   if (hasMarker(Function, "safe_cxx.cpython.as_double"))
     return AdapterKind::AsDouble;
   if (hasMarker(Function, "safe_cxx.cpython.as_int64"))
@@ -3658,6 +3662,31 @@ static const CallExpr *checkedIsNone(const Stmt *Item, const VarDecl *Object,
   return Check;
 }
 
+static bool proveExactBuiltinType(const Expr *Expression, const VarDecl *Object,
+                                 StringRef Name, StringRef Header,
+                                 const ASTContext &Ctx,
+                                 llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Check = directCall(Expression);
+  if (!Check || !fromCPython(*Check, Ctx, "object.h") ||
+      !Check->getDirectCallee()->getIdentifier() ||
+      Check->getDirectCallee()->getName() != "Py_IS_TYPE" || Check->getNumArgs() != 2 ||
+      directVariable(Check->getArg(0)) != Object)
+    return false;
+  const SourceManager &SM = Ctx.getSourceManager();
+  const auto *Address = addressExpression(Check->getArg(1));
+  const auto *Type = Address ? directVariable(Address->getSubExpr()) : nullptr;
+  if (!Type || !Type->hasExternalStorage() || !Type->getIdentifier() ||
+      Type->getName() != Name || !isCPythonPointer(Address->getType(), SM, "_typeobject"))
+    return false;
+  for (const VarDecl *Decl : Type->redecls())
+    if (!inCPythonHeaders(SM, Decl->getLocation(), Header))
+      return false;
+  Operations.insert(Address);
+  Operations.insert(Address->getSubExpr()->IgnoreParenImpCasts());
+  Operations.insert(Check);
+  return true;
+}
+
 static bool provesLegacyPythonVersion(const Stmt *Item, const ASTContext &Ctx);
 
 static bool throwsOnNegativeSize(const Stmt *Item, const VarDecl *Count) {
@@ -3747,6 +3776,9 @@ static bool proveScalarAdapter(const FunctionDecl &Fn, const CompoundStmt &Body,
                                llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const ASTContext &Ctx = Fn.getASTContext();
   const bool None = Kind == AdapterKind::IsNone;
+  const bool ExactInt = Kind == AdapterKind::IsExactInt;
+  const bool ExactTuple = Kind == AdapterKind::IsExactTuple;
+  const bool Predicate = None || ExactInt || ExactTuple;
   const bool Int = Kind == AdapterKind::AsInt64;
   const bool Size = Kind == AdapterKind::SequenceSize;
   const bool Item = Kind == AdapterKind::SequenceItem;
@@ -3754,7 +3786,7 @@ static bool proveScalarAdapter(const FunctionDecl &Fn, const CompoundStmt &Body,
   if (Fn.getNumParams() != (Item ? 2 : 1) ||
       (Int ? (!Result->isSignedIntegerType() || Ctx.getIntWidth(Result) != 64)
            : Item ? !Result->isRecordType()
-                  : !Ctx.hasSameType(Result, None ? Ctx.BoolTy : Size ? Ctx.getSizeType() : Ctx.DoubleTy)))
+                  : !Ctx.hasSameType(Result, Predicate ? Ctx.BoolTy : Size ? Ctx.getSizeType() : Ctx.DoubleTy)))
     return false;
   auto Items = Body.body_begin();
   if (None && Body.size() == 3) {
@@ -3768,7 +3800,7 @@ static bool proveScalarAdapter(const FunctionDecl &Fn, const CompoundStmt &Body,
     Operations.insert(Check);
     return true;
   }
-  if (Body.size() != (None ? 5 : 7) && !(Item && Body.size() == 8))
+  if (Body.size() != (Predicate ? 5 : 7) && !(Item && Body.size() == 8))
     return false;
   const auto *Attached = attachmentCheck(Items[0], Ctx);
   const auto *Owner = localConstant(Items[1]);
@@ -3792,6 +3824,12 @@ static bool proveScalarAdapter(const FunctionDecl &Fn, const CompoundStmt &Body,
     if (!returnsFalseOnNull(Items[3], Object) || !Check)
       return false;
     Operations.insert(Check);
+  } else if (ExactInt || ExactTuple) {
+    if (!returnsFalseOnNull(Items[3], Object) ||
+        !proveExactBuiltinType(returnedValue(Items[4]), Object,
+                               ExactInt ? "PyLong_Type" : "PyTuple_Type",
+                               ExactInt ? "object.h" : "tupleobject.h", Ctx, Operations))
+      return false;
   } else if (Size) {
     if (!proveSequenceSize(Fn, Items + 3, Object, Operations))
       return false;
@@ -4766,27 +4804,11 @@ static bool proveExactBytesGuard(const Stmt *Item, const VarDecl &Object,
 
   const auto *Block = dyn_cast<CompoundStmt>(Policy->getThen());
   const auto *Guard = Block && Block->size() == 1 ? dyn_cast<IfStmt>(Block->body_front()) : nullptr;
-  const auto *Check = directCall(negatedOperand(simpleGuardCondition(Guard)));
-  if (!Check || !fromCPython(*Check, Ctx, "object.h") ||
-      Check->getDirectCallee()->getName() != "Py_IS_TYPE" || Check->getNumArgs() != 2 ||
-      directVariable(Check->getArg(0)) != &Object)
-    return false;
-  const SourceManager &SM = Ctx.getSourceManager();
-  const auto *Address = addressExpression(Check->getArg(1));
-  const auto *Type = Address ? directVariable(Address->getSubExpr()) : nullptr;
-  const auto *FailureExpr = dyn_cast<Expr>(Guard->getThen());
+  const auto *FailureExpr = Guard ? dyn_cast<Expr>(Guard->getThen()) : nullptr;
   const auto *Failure = FailureExpr ? dyn_cast<CXXThrowExpr>(FailureExpr->IgnoreImplicit()) : nullptr;
-  if (!Type || !Type->hasExternalStorage() || !Type->getIdentifier() || Type->getName() != "PyBytes_Type" ||
-      !isCPythonPointer(Address->getType(), SM, "_typeobject") || !Failure || !Failure->getSubExpr())
-    return false;
-  for (const VarDecl *Decl : Type->redecls())
-    if (!inCPythonHeaders(SM, Decl->getLocation(), "bytesobject.h"))
-      return false;
-
-  Operations.insert(Address);
-  Operations.insert(Address->getSubExpr()->IgnoreParenImpCasts());
-  Operations.insert(Check);
-  return true;
+  return Failure && Failure->getSubExpr() &&
+         proveExactBuiltinType(negatedOperand(simpleGuardCondition(Guard)), &Object,
+                               "PyBytes_Type", "bytesobject.h", Ctx, Operations);
 }
 
 static bool returnsEmptyViewOnNull(const Stmt *Item, const VarDecl *Data, const CXXRecordDecl &View) {
@@ -5125,7 +5147,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveGetAttribute(Function, *Body, Operations);
   if (Kind == AdapterKind::RaiseError)
     return proveRaiseError(Function, *Body, Operations);
-  if (Kind == AdapterKind::IsNone || Kind == AdapterKind::AsDouble || Kind == AdapterKind::AsInt64 ||
+  if (Kind == AdapterKind::IsNone || Kind == AdapterKind::IsExactInt || Kind == AdapterKind::IsExactTuple ||
+      Kind == AdapterKind::AsDouble || Kind == AdapterKind::AsInt64 ||
       Kind == AdapterKind::SequenceSize || Kind == AdapterKind::SequenceItem)
     return proveScalarAdapter(Function, *Body, Kind, Operations);
   if (Kind == AdapterKind::ExactBoolean)
@@ -5186,6 +5209,8 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::GetAttribute:
   case AdapterKind::RaiseError:
   case AdapterKind::IsNone:
+  case AdapterKind::IsExactInt:
+  case AdapterKind::IsExactTuple:
   case AdapterKind::AsDouble:
   case AdapterKind::AsInt64:
   case AdapterKind::SequenceSize:
