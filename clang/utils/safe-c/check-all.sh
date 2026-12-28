@@ -63,6 +63,9 @@ GATES=(
   # Every Stmt/Expr kind in StmtNodes.td has one row in SafeCXXKinds.def, every Refused kind C++ can reach has a
   # census test that shows it refused, and every function a row cites exists (clang/utils/safe-cxx/kinds).
   "kinds|bun clang/utils/safe-cxx/kinds/check.ts"
+  # Every attribute spelling in Attr.td, on each kind of declaration: the ones Safe C++ accepts are exactly
+  # clang/utils/safe-cxx/attrs/accepted.txt, and none crashes the compiler.
+  "attrs|bun clang/utils/safe-cxx/attrs/check.ts --clang $B/bin/clang"
   "cxxconform|CXX=$B/bin/clang++ bun clang/utils/safe-cxx/conformance/gen.ts --check"
   # A borrow taken through a user function or a library member, a change below it, then a use: nothing a user
   # function returns is accepted (the proved rule), and nothing accepted through the library table fails under ASan.

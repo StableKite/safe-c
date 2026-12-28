@@ -14,9 +14,9 @@ struct P {
   int a = 0;
   int b = 0;
 };
-typedef int v4 __attribute__((ext_vector_type(4)));
-typedef float v4f __attribute__((ext_vector_type(4)));
-typedef int m2 __attribute__((matrix_type(2, 2)));
+typedef int v4 __attribute__((ext_vector_type(4)));    // expected-error {{no rules for the attribute 'ext_vector_type'}}
+typedef float v4f __attribute__((ext_vector_type(4))); // expected-error {{no rules for the attribute 'ext_vector_type'}}
+typedef int m2 __attribute__((matrix_type(2, 2)));     // expected-error {{no rules for the attribute 'matrix_type'}}
 
 int indirect(int n) {
   void *t = &&out; // expected-error {{('AddrLabelExpr'); use a switch}}

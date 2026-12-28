@@ -10277,6 +10277,34 @@ bool Sema::ProcessLateParsedTypeAttr(LateParsedTypeAttrInfo &LA, QualType &QT) {
   return true;
 }
 
+bool clang::refuseSafeCXXTypeAttrWithoutRule(Sema &S, const ParsedAttr &AL) {
+  if (!S.getLangOpts().SafeCXX || !AL.isTypeAttr() ||
+      AL.getKind() == ParsedAttr::UnknownAttribute ||
+      S.getSourceManager().isInSystemHeader(
+          S.getSourceManager().getSpellingLoc(AL.getLoc())))
+    return false;
+  switch (AL.getKind()) {
+  case ParsedAttr::AT_TypeNonNull:
+  case ParsedAttr::AT_TypeNullable:
+  case ParsedAttr::AT_TypeNullableResult:
+  case ParsedAttr::AT_TypeNullUnspecified:
+  case ParsedAttr::AT_AnnotateType:
+  case ParsedAttr::AT_LifetimeBound:
+  case ParsedAttr::AT_LifetimeCaptureBy:
+  case ParsedAttr::AT_NoEscape:
+  case ParsedAttr::AT_NoReturn:
+  case ParsedAttr::AT_NoThrow:
+  case ParsedAttr::AT_CDecl:
+    return false;
+  default:
+    break;
+  }
+  if (S.safeC().RefusedTypeAttrLocs.insert(AL.getLoc().getRawEncoding()).second)
+    S.SafeCDiag(AL.getLoc(), "attr-not-in-safe-c")
+        << AL.getAttrName()->getName();
+  return true;
+}
+
 static void processTypeAttrs(TypeProcessingState &state, QualType &type,
                              TypeAttrLocation TAL,
                              const ParsedAttributesView &attrs,
@@ -10338,6 +10366,10 @@ static void processTypeAttrs(TypeProcessingState &state, QualType &type,
             << attr.getAttrName()->getName();
         break;
       }
+
+    // (Still applied after the error, so later errors describe the code as
+    // written.)
+    refuseSafeCXXTypeAttrWithoutRule(state.getSema(), attr);
 
     if (attr.isStandardAttributeSyntax() || attr.isRegularKeywordAttribute()) {
       // [[gnu::...]] attributes are treated as declaration attributes, so may
