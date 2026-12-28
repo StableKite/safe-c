@@ -27,7 +27,6 @@
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/ExprCXX.h"
-#include "clang/Analysis/Analyses/NullabilitySafety.h"
 #include "clang/AST/ParentMap.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/StmtCXX.h"
@@ -3275,24 +3274,6 @@ static bool isAllowedLibraryFunctionName(StringRef N) {
   return Names.contains(N);
 }
 
-// std::filesystem functions that only ask the file system and return a value.
-// Their names are too plain for the list above, which takes a name from any
-// library: 'space' or 'is_other' elsewhere may do anything. Of current_path,
-// only the overloads that return the path, not the ones that change it.
-static bool isFilesystemQuery(const FunctionDecl *FD) {
-  const auto *NS =
-      dyn_cast<NamespaceDecl>(FD->getDeclContext()->getRedeclContext());
-  if (!NS || !isInStd(FD) || !NS->getIdentifier() ||
-      NS->getName() != "filesystem" || !FD->getIdentifier())
-    return false;
-  if (FD->getName() == "current_path")
-    return !FD->getReturnType()->isVoidType();
-  return llvm::is_contained({"is_block_file", "is_character_file", "is_fifo",
-                             "is_socket", "is_other", "status_known",
-                             "hard_link_count", "space", "equivalent"},
-                            FD->getName());
-}
-
 // A listed C library function, whose pointer arguments and results have rules
 // of their own (getenv only as a condition, errno's __error only under *).
 static bool isListedCFunction(const FunctionDecl *FD) {
@@ -5850,26 +5831,6 @@ public:
           "it cannot be used safely; use another member");
   }
 
-  /// The fix for D, a class or function of a library other than the standard
-  /// one: API notes, which cannot list a std name. Empty for std, and for a
-  /// global function, which may be the C library's.
-  static std::string libraryNotesFix(const NamedDecl *D) {
-    if (const auto *MD = dyn_cast<CXXMethodDecl>(D))
-      D = MD->getParent();
-    const NamespaceDecl *Outer = nullptr;
-    for (const DeclContext *DC = D->getDeclContext(); DC; DC = DC->getParent())
-      if (const auto *NS = dyn_cast<NamespaceDecl>(DC))
-        Outer = NS;
-    // (__gnu_cxx is the standard library's too.)
-    if (isInStd(D) || (Outer ? !Outer->getIdentifier() ||
-                                   isReservedName(Outer->getName())
-                             : !isa<CXXRecordDecl>(D)))
-      return "";
-    return "describe '" + D->getQualifiedNameAsString() +
-           "' in an API notes file next to the library's headers, and compile "
-           "with -fapinotes";
-  }
-
   bool isAllowedLibraryCall(const FunctionDecl *FD) {
     if (!isVouchedLibraryDecl(FD) && !usingOwnerOfCall())
       return false;
@@ -5933,8 +5894,6 @@ public:
       return true;
     if (isInStd(FD) && calledName(FD) == "duration_cast")
       return isIntegerDurationCast(FD);
-    if (isFilesystemQuery(FD))
-      return true;
     return FD->getIdentifier() && isAllowedLibraryFunctionName(FD->getName());
   }
 
@@ -6634,8 +6593,7 @@ public:
           MD && MD->getOverloadedOperator() == OO_Call &&
           !calledName(MD).empty())
         Name = calledName(MD).str();
-      refuse(S, Loc, Rule::NotOnLibraryList,
-             {"'" + Name + "'", libraryNotesFix(Named)});
+      refuse(S, Loc, Rule::NotOnLibraryList, {"'" + Name + "'", ""});
       return;
     }
     if (isInStd(FD) && FD->getIdentifier() && FD->getName() == "bit_cast" &&
@@ -7651,25 +7609,12 @@ class NullChecker {
     }
     return false;
   }
-  // A smart pointer parameter taken by value starts non-null unless it is
-  // declared _Nullable (those have their own rule), and reset(), release() or
-  // assigning nullptr empties it like a local.
-  static bool trackedParam(const VarDecl *VD) {
-    QualType T = VD->getType();
-    if (!isa<ParmVarDecl>(VD) || T->isReferenceType())
-      return false;
-    StringRef N = stdRecordName(T);
-    if (N != "unique_ptr" && N != "shared_ptr")
-      return false;
-    auto K = T->getNullability();
-    return !K || *K == NullabilityKind::NonNull;
-  }
   std::optional<unsigned> var(const Expr *E) {
     const auto *DRE =
         dyn_cast_or_null<DeclRefExpr>(E ? E->IgnoreParenImpCasts() : nullptr);
     const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-    if (!VD || !(VD->isLocalVarDecl() || trackedParam(VD)) ||
-        VD->getType()->isReferenceType() || !isNullableType(VD->getType()))
+    if (!VD || !VD->isLocalVarDecl() || VD->getType()->isReferenceType() ||
+        !isNullableType(VD->getType()))
       return std::nullopt;
     auto [It, New] = Index.try_emplace(VD, Vars.size());
     if (New)
@@ -7899,10 +7844,6 @@ public:
                   VD && VD->isLocalVarDecl() && isNullableType(VD->getType()))
                 Index.try_emplace(VD, Vars.size()).second ? Vars.push_back(VD)
                                                           : void();
-    if (const auto *FD = dyn_cast_or_null<FunctionDecl>(AC.getDecl()))
-      for (const ParmVarDecl *P : FD->parameters())
-        if (trackedParam(P) && Index.try_emplace(P, Vars.size()).second)
-          Vars.push_back(P);
     if (Vars.empty())
       return;
     unsigned N = Vars.size();
@@ -8126,24 +8067,6 @@ static bool returnsDeclaredNonnull(const FunctionDecl *FD, unsigned Depth = 0) {
   return false;
 }
 
-// Whether FD's smart pointer result holds an object: every such result does
-// unless a declaration, or a method it overrides, says _Nullable. Callers
-// dereference it unchecked, so its returns are checked.
-static bool returnsNonnullSmart(const FunctionDecl *FD, unsigned Depth = 0) {
-  if (!FD || Depth > 8 ||
-      !isSmartPtrValueType(FD->getReturnType().getNonReferenceType()))
-    return false;
-  for (const FunctionDecl *R : FD->redecls())
-    if (isDeclaredNullable(R->getReturnType()))
-      return false;
-  if (const auto *MD = dyn_cast<CXXMethodDecl>(FD))
-    for (const CXXMethodDecl *O : MD->overridden_methods())
-      if (isSmartPtrValueType(O->getReturnType().getNonReferenceType()) &&
-          !returnsNonnullSmart(O, Depth + 1))
-        return false;
-  return true;
-}
-
 // The value type of an iterator or range type: a pointer's pointee, or the
 // class's value_type member.
 static QualType valueTypeOf(QualType T) {
@@ -8252,16 +8175,9 @@ static bool isNonnullSmartValue(
       if ((N == "static_pointer_cast" || N == "const_pointer_cast") &&
           CE->getNumArgs() == 1)
         return isNonnullSmartValue(CE->getArg(0), Place);
-      // exchange(p, q) gives back what p held.
-      if (N == "exchange" && CE->getNumArgs() == 2)
-        return isNonnullSmartValue(CE->getArg(0), Place);
-      // An element or member accessor names a place that holds an object
-      // (nothing may empty one); any other library result may be empty
-      // (weak_ptr::lock, dynamic_pointer_cast).
-      return FD->getReturnType()->isReferenceType() &&
-             isSmartPtrValueType(FD->getReturnType().getNonReferenceType());
     }
-    return returnsNonnullSmart(FD);
+    return isSmartPtrValueType(FD->getReturnType()) &&
+           returnsDeclaredNonnull(FD);
   }
   // A non-null member of any object: the object is live (use after move
   // stops reads of a moved-from local, and nothing else can be moved from).
@@ -8292,12 +8208,6 @@ static bool isElementPlace(const Expr *E) {
   if (const auto *ME = dyn_cast<MemberExpr>(E))
     if (const auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl()))
       return !stdRecordName(dyn_cast<CXXRecordDecl>(F->getParent())).empty();
-  // A local reference names an object something else still reaches: the
-  // element a range-for visits, or v[i] bound to a name.
-  if (const auto *DRE = dyn_cast<DeclRefExpr>(E))
-    if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl()))
-      return VD->getType()->isLValueReferenceType() && !isa<ParmVarDecl>(VD) &&
-             !isDeclaredNullable(VD->getType().getNonReferenceType());
   return false;
 }
 
@@ -8447,17 +8357,8 @@ class SmartMemberChecker {
         return Kinds[*I] != MovedParam && bit(St, *I);
       // Untracked: a non-null member keeps its promise, anything else (a
       // global, a reference, a member we do not follow) may be empty.
-      if (K->size() > 1)
-        return isNonnullField(K->back());
-      if (isNonnullRefParam((*K)[0]))
-        return true;
-      // A reference that is not declared _Nullable names a place that holds
-      // an object: a const reference parameter, or a local reference to an
-      // element or member.
-      const auto *VD = cast<VarDecl>((*K)[0]);
-      return VD->getType()->isReferenceType() && VD->hasLocalStorage() &&
-             isSmartPtrValueType(VD->getType().getNonReferenceType()) &&
-             !isDeclaredNullable(VD->getType());
+      return (K->size() > 1 && isNonnullField(K->back())) ||
+             (K->size() == 1 && isNonnullRefParam((*K)[0]));
     });
   }
 
@@ -8892,18 +8793,12 @@ class SmartMemberChecker {
     }
     if (const auto *RS = dyn_cast<ReturnStmt>(St0)) {
       if (RS->getRetValue() && isSmartPtrValueType(Fn->getReturnType()) &&
-          returnsNonnullSmart(Fn) && !nonnull(RS->getRetValue(), St))
+          returnsDeclaredNonnull(Fn) && !nonnull(RS->getRetValue(), St))
         error(RS->getBeginLoc(),
-              returnsDeclaredNonnull(Fn)
-                  ? "returning a value that may be null from a function "
-                    "declared to return _Nonnull"
-                  : "returning a value that may be null from a function "
-                    "whose result is not declared _Nullable",
+              "returning a value that may be null from a function declared "
+              "to return _Nonnull",
               "return " + smartMaker(Fn->getReturnType()) +
-                  "(...) or a pointer checked non-null first, or declare "
-                  "the result 'std::" +
-                  stdRecordName(Fn->getReturnType()).str() +
-                  "<T> _Nullable' so callers check it");
+                  "(...) or a pointer checked non-null first");
       return;
     }
     const auto *E = dyn_cast<Expr>(St0);
@@ -9326,7 +9221,7 @@ public:
       track(Key{MoveRoot}, MovedParam);
     if (llvm::any_of(Fn->parameters(), isNonnullRefParam))
       Col.Relevant = true;
-    if (!Col.Relevant && !returnsNonnullSmart(Fn))
+    if (!Col.Relevant && !returnsDeclaredNonnull(Fn))
       return;
 
     CFG *Cfg = AC.getCFG();
@@ -10127,7 +10022,8 @@ public:
   bool VisitCallExpr(CallExpr *Call) {
     if (auto *Callee = Call->getDirectCallee();
         Callee && (declaresCPythonReferenceAdoption(*Callee) ||
-                   hasCPythonProofAnnotation(*Callee, "safe_cxx.cpython.bytes_view")))
+                   hasCPythonProofAnnotation(*Callee, "safe_cxx.cpython.bytes_view") ||
+                   hasCPythonProofAnnotation(*Callee, "safe_cxx.cpython.write_list")))
       instantiate(*Callee, Call->getExprLoc());
     return true;
   }
@@ -10149,6 +10045,13 @@ public:
   }
 };
 } // namespace
+
+void clang::SafeCXXPrepareCPythonDefinitions(Sema &S, const Decl *D) {
+  const auto *Fn = dyn_cast<FunctionDecl>(D);
+  if (!Fn || !Fn->hasBody() || isTrusted(S, D->getLocation()) || isSuppressed(D))
+    return;
+  CPythonAdoptionDefinitions(S, *Fn).TraverseStmt(const_cast<Stmt *>(Fn->getBody()));
+}
 
 void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
                                  AnalysisDeclContext &AC) {
@@ -10433,10 +10336,6 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
   BanVisitor V(S);
   V.Fn = dyn_cast<FunctionDecl>(D);
   if (V.Fn) {
-    // The reference proof must inspect the real specialization's body,
-    // including the constructor that consumes the reference.
-    CPythonAdoptionDefinitions(S, *V.Fn)
-        .TraverseStmt(const_cast<Stmt *>(V.Fn->getBody()));
     if (safe_cxx::cpython::declaresCPythonGCTraversal(*V.Fn) &&
         !safe_cxx::cpython::hasProvenCPythonGCTraversal(*V.Fn))
       ban(S, Rule::NotOnLibraryList, V.Fn->getLocation(),
@@ -11194,15 +11093,7 @@ void clang::SafeCXXCheckContractRedecls(Sema &S) {
       return true;
     }
   } Vis(S, Names);
-  TranslationUnitDecl *TU = S.getASTContext().getTranslationUnitDecl();
-  if (!isPrecompiledPartLibraryOnly(TU)) {
-    Vis.TraverseDecl(TU);
-    return;
-  }
-  // The visits above skip a function or class first declared in the library.
-  for (Decl *D : TU->noload_decls())
-    if (!D->isFromASTFile())
-      Vis.TraverseDecl(D);
+  Vis.TraverseDecl(S.getASTContext().getTranslationUnitDecl());
 }
 
 // The constructors and assignments of a holder like std::function that the
@@ -11324,22 +11215,8 @@ void clang::SafeCXXCheckErasedStores(Sema &S) {
   // that property, wherever the library declares it): what goes in must not
   // change itself when called through const.
   llvm::SmallPtrSet<const Decl *, 16> SeenDC;
-  if (isPrecompiledPartLibraryOnly(S.Context.getTranslationUnitDecl())) {
-    // A holder this file uses has its class type in the context's list, which
-    // is in creation order; by index, since a check can add types.
-    const auto &Types = S.Context.getRecordTypes();
-    for (size_t I = 0; I != Types.size(); ++I) {
-      const auto *RT = dyn_cast<RecordType>(Types[I]);
-      const auto *CS = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
-          RT ? RT->getAsCXXRecordDecl() : nullptr);
-      if (CS && SeenDC.insert(CS->getCanonicalDecl()).second &&
-          runsTargetThroughConst(CS))
-        checkConstCallTargets(S, CS->getDefinition());
-    }
-  } else {
-    for (const NamespaceDecl *N : Std->redecls())
-      checkConstCallHolders(S, N, SeenDC);
-  }
+  for (const NamespaceDecl *N : Std->redecls())
+    checkConstCallHolders(S, N, SeenDC);
   for (StringRef Name : {"any", "function", "shared_ptr"}) {
     LookupResult R(S, &S.Context.Idents.get(Name), SourceLocation(),
                    Sema::LookupOrdinaryName);

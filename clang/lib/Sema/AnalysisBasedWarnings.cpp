@@ -4113,7 +4113,7 @@ static void NullabilitySafetyTUAnalysis(Sema &S, TranslationUnitDecl *TU,
       return false;
     return !SkipSystemHeaders ||
            !S.SourceMgr.isInSystemHeader(Def->getLocation());
-  }, SkipSystemHeaders);
+  });
 }
 
 } // anonymous namespace
@@ -4456,6 +4456,9 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
   // paths that do not exist).
   std::optional<AnalysisDeclContext> SafeCXXAC;
   if (S.getLangOpts().SafeCXX) {
+    // Both lifetime inference and the body checks need to inspect the actual
+    // CPython specialization before using its ownership effects.
+    SafeCXXPrepareCPythonDefinitions(S, D);
     SafeCXXAC.emplace(/*AnalysisDeclContextManager=*/nullptr, D);
     SafeCXXAC->getCFGBuildOptions() = AC.getCFGBuildOptions();
     SafeCXXAC->getCFGBuildOptions().AddEHEdges = true;

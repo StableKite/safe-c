@@ -5765,52 +5765,53 @@ static std::optional<NamedAttributeOwner> proveNamedAttributeOwner(const Stmt *S
   return NamedAttributeOwner{Owner, Record, Construction, Retain};
 }
 
-static std::optional<const ArraySubscriptExpr *> checkNamedAttributeGuard(const Stmt *Statement,
-                                                                        const ParmVarDecl *Receiver,
-                                                                        const ParmVarDecl *Name,
-                                                                        const ConstantArrayType *NameArray,
-                                                                        bool Setter,
-                                                                        const ASTContext &Ctx,
-                                                                        llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+static bool checkNamedAttributeGuard(const Stmt *Statement,
+                                    const ParmVarDecl *Receiver,
+                                    const ParmVarDecl *Name,
+                                    const ClassTemplateSpecializationDecl *NameSpan,
+                                    bool Setter,
+                                    const ASTContext &Ctx,
+                                    llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto *Guard = dyn_cast<IfStmt>(Statement);
   if (!Guard)
-    return std::nullopt;
+    return false;
   const auto *Condition = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
   const auto *Failure = dyn_cast<CompoundStmt>(Guard->getThen());
   const auto *Discard = Failure && Failure->size() == 2 ? dyn_cast<CStyleCastExpr>(Failure->body_front()) : nullptr;
   const auto *Error = Discard && Discard->getCastKind() == CK_ToVoid ? directCall(Discard->getSubExpr()) : nullptr;
   if (!Condition || !Error || !fromCPython(*Error, Ctx, "pyerrors.h") ||
       Error->getDirectCallee()->getName() != "PyErr_BadArgument" || Error->getNumArgs())
-    return std::nullopt;
+    return false;
   const auto *FailureResult = returnedValue(Failure->body_back());
   if (!FailureResult || (Setter ? !returnsRegistrationFailure(Failure->body_back(), Ctx)
                                : !isNullLiteral(FailureResult)))
-    return std::nullopt;
+    return false;
 
   const auto *NullReceiver = Condition;
-  const ArraySubscriptExpr *Last = nullptr;
-  if (NameArray) {
-    if (Condition->getOpcode() != BO_LOr || NameArray->getSize().isZero() ||
-        !Ctx.hasSameType(NameArray->getElementType(), Ctx.CharTy.withConst()))
-      return std::nullopt;
+  if (NameSpan) {
+    if (Condition->getOpcode() != BO_LOr)
+      return false;
     NullReceiver = dyn_cast<BinaryOperator>(Condition->getLHS()->IgnoreParenImpCasts());
-    const auto *Termination = dyn_cast<BinaryOperator>(Condition->getRHS()->IgnoreParenImpCasts());
-    if (!Termination || Termination->getOpcode() != BO_NE || !isInteger(Termination->getRHS(), 0))
-      return std::nullopt;
-    Last = dyn_cast<ArraySubscriptExpr>(Termination->getLHS()->IgnoreParenImpCasts());
-    if (!Last || directVariable(Last->getBase()) != Name)
-      return std::nullopt;
-    const auto Index = Last->getIdx()->getIntegerConstantExpr(Ctx);
-    const auto Count = NameArray->getSize();
-    if (!Index || Index->isNegative() || Index->getActiveBits() > Count.getBitWidth() ||
-        Index->zextOrTrunc(Count.getBitWidth()) != Count - 1)
-      return std::nullopt;
+    const auto *InvalidName = dyn_cast<BinaryOperator>(Condition->getRHS()->IgnoreParenImpCasts());
+    if (!InvalidName || InvalidName->getOpcode() != BO_LOr)
+      return false;
+    const auto &SM = Ctx.getSourceManager();
+    const auto *Empty = checkedBufferMember(InvalidName->getLHS(), Name, *NameSpan, "empty", SM);
+    const auto *Termination = dyn_cast<BinaryOperator>(InvalidName->getRHS()->IgnoreParenImpCasts());
+    if (!Empty || !Termination || Termination->getOpcode() != BO_NE ||
+        !isInteger(Termination->getRHS(), 0))
+      return false;
+    const auto *Back = checkedBufferMember(Termination->getLHS(), Name, *NameSpan, "back", SM);
+    if (!Back)
+      return false;
+    Operations.insert(Empty);
+    Operations.insert(Back);
   }
   if (!NullReceiver || NullReceiver->getOpcode() != BO_EQ ||
       directVariable(NullReceiver->getLHS()) != Receiver || !isNullLiteral(NullReceiver->getRHS()))
-    return std::nullopt;
+    return false;
   Operations.insert(Error);
-  return Last;
+  return true;
 }
 
 static bool proveNamedAttribute(const FunctionDecl &Fn, const CompoundStmt &Body, bool Setter,
@@ -5827,17 +5828,21 @@ static bool proveNamedAttribute(const FunctionDecl &Fn, const CompoundStmt &Body
       (Setter ? !Ctx.hasSameType(Fn.getReturnType(), Ctx.IntTy) || !Ctx.hasSameType(Value->getType(), Claim)
               : !Ctx.hasSameType(Fn.getReturnType(), Claim)))
     return false;
-  const auto *NameReference = Name->getType()->getAs<LValueReferenceType>();
-  if (!NameReference)
-    return false;
-  const auto *NameArray = Ctx.getAsConstantArrayType(NameReference->getPointeeType());
+  const auto *NameSpan = systemStdType(Name->getType(), "span", SM);
+  if (NameSpan) {
+    const auto &Args = NameSpan->getTemplateArgs();
+    if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type ||
+        !Ctx.hasSameType(Args[0].getAsType(), Ctx.CharTy.withConst()) ||
+        Args[1].getKind() != TemplateArgument::Integral || !Args[1].getAsIntegral().isAllOnes())
+      return false;
+  }
 
   const auto Items = Body.body_begin();
   llvm::SmallPtrSet<const Expr *, 8> Verified;
   const auto *Attached = attachmentCheck(Items[0], Ctx);
-  auto Last = checkNamedAttributeGuard(Items[1], Input, Name, NameArray, Setter, Ctx, Verified);
   const auto Receiver = proveNamedAttributeOwner(Items[2], Input, Operation::Retain, Ctx);
-  if (!Attached || !Last || !Receiver)
+  if (!Attached || !Receiver ||
+      !checkNamedAttributeGuard(Items[1], Input, Name, NameSpan, Setter, Ctx, Verified))
     return false;
   const auto *Dispatch = directCall(returnedValue(Body.body_back()));
   if (!Dispatch || !fromCPython(*Dispatch, Ctx, "object.h") ||
@@ -5847,16 +5852,14 @@ static bool proveNamedAttribute(const FunctionDecl &Fn, const CompoundStmt &Body
   const auto *ReadReceiver = readOwnedReference(Dispatch->getArg(0), Receiver->Variable, Receiver->Record, Claim);
   if (!ReadReceiver)
     return false;
-  if (NameArray) {
-    if (directVariable(Dispatch->getArg(1)) != Name)
-      return false;
-    Verified.insert(*Last);
-  } else {
-    const auto *CString = checkedCString(Dispatch->getArg(1), Name, Ctx);
-    if (!CString)
-      return false;
-    Verified.insert(CString);
-  }
+  // A nonempty span passed the final-NUL test before its same data
+  // pointer reaches CPython. The retained receiver and value remain live.
+  const auto *CString = NameSpan
+      ? checkedBufferMember(Dispatch->getArg(1), Name, *NameSpan, "data", SM)
+      : checkedCString(Dispatch->getArg(1), Name, Ctx);
+  if (!CString || !Ctx.hasSameType(CString->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())))
+    return false;
+  Verified.insert(CString);
   if (Setter) {
     const auto Held = proveNamedAttributeOwner(Items[3], Value, Operation::RetainNullable, Ctx);
     const auto *ReadValue = Held ? readOwnedReference(Dispatch->getArg(2), Held->Variable, Held->Record, Claim) : nullptr;
@@ -5976,10 +5979,8 @@ static bool proveAdapter(const FunctionDecl &Function,
   if (Kind == AdapterKind::ReferenceAdopt)
     return proveReferenceAdopt(Function, Operations);
   // Stateful adapter templates must prove their body after instantiation.
-  // This includes the selected callback or the actual size of the name array.
   const bool ConcreteAdapter =
-      (Kind == AdapterKind::BytesView || Kind == AdapterKind::WriteList ||
-       Kind == AdapterKind::ReadNamedAttribute || Kind == AdapterKind::WriteNamedAttribute) &&
+      (Kind == AdapterKind::BytesView || Kind == AdapterKind::WriteList) &&
       !Function.isDependentContext() &&
       Function.getTemplatedKind() == FunctionDecl::TK_FunctionTemplateSpecialization;
   if (Kind == AdapterKind::None || !Body || Function.isCXXInstanceMember() ||
@@ -6238,6 +6239,11 @@ bool provesIndependentClaimResult(const FunctionDecl &Function,
     return proveAdapter(Function, Operations) && Operations.contains(&Call);
   if (!hasIndependentClaimResult(Call))
     return false;
+  // The list proof builds and fills a new list before releasing its claim.
+  // Its callback cannot borrow that unpublished list or its storage; the
+  // call's result therefore carries no loan from the callback argument.
+  if (adapterKind(*Call.getDirectCallee()) == AdapterKind::WriteList)
+    return true;
   if (Kind == AdapterKind::DescriptorSlot) {
     const auto *DescriptorBody = dyn_cast_or_null<CompoundStmt>(Function.getBody());
     return DescriptorBody && proveDescriptorSlot(Function, *DescriptorBody, Operations) &&
@@ -7085,6 +7091,51 @@ const Expr *bufferExportInitialization(const FieldDecl &Field, const Expr &Init)
   return List->isSemanticForm() ? List : List->getSemanticForm();
 }
 
+namespace {
+
+class DirectFreshClaimAdoptions
+    : public RecursiveASTVisitor<DirectFreshClaimAdoptions> {
+  const ASTContext &Ctx;
+  llvm::SmallPtrSetImpl<const Expr *> &Operations;
+
+public:
+  DirectFreshClaimAdoptions(const ASTContext &Ctx,
+                            llvm::SmallPtrSetImpl<const Expr *> &Operations)
+      : Ctx(Ctx), Operations(Operations) {}
+
+  bool VisitCXXConstructExpr(CXXConstructExpr *Construction) {
+    const auto *Ctor = Construction->getConstructor();
+    if (!Ctor || Ctor->isCopyOrMoveConstructor() || Construction->getNumArgs() != 1)
+      return true;
+    const auto *Acquire = directCall(Construction->getArg(0));
+    if (!Acquire || !isCPythonPointer(Acquire->getType(), Ctx.getSourceManager(), "_object"))
+      return true;
+    const auto *Adapter = Acquire->getDirectCallee();
+    if (!Adapter)
+      return true;
+    switch (adapterKind(*Adapter)) {
+    case AdapterKind::WriteUTF8:
+    case AdapterKind::WriteFilesystemUTF8:
+    case AdapterKind::WriteUTF16:
+    case AdapterKind::ReadNamedAttribute:
+      break;
+    default:
+      return true;
+    }
+
+    // The verified adapter creates a fresh claim with its own attached-state
+    // guard. Only the directly enclosing adoption consumes that claim.
+    // The adapter call, inputs, and any later release remain subject to their
+    // ordinary checks.
+    if (ownerMethod(*Ctor, Acquire->getType()) == OwnerMethod::Adopt &&
+        isProvenOwner(*Ctor->getParent()) && hasProvenCPythonAdapter(*Adapter))
+      Operations.insert(Construction);
+    return true;
+  }
+};
+
+} // namespace
+
 void collectClosedReferenceOperations(
     const FunctionDecl &Function, llvm::SmallPtrSetImpl<const Expr *> &Out) {
   if (declaresCPythonAdapter(Function)) {
@@ -7094,6 +7145,7 @@ void collectClosedReferenceOperations(
   collectGCOperations(Function, Out);
   collectModuleInitialization(Function, Out);
   OwnerPresenceChecks(Out).TraverseStmt(Function.getBody());
+  DirectFreshClaimAdoptions(Function.getASTContext(), Out).TraverseStmt(Function.getBody());
   MethodEntryOperands(Out).TraverseStmt(Function.getBody());
   AttachedLiteralErrors(Function.getASTContext(), Out).TraverseStmt(Function.getBody());
   proveReturningAdoption(Function, Out);
