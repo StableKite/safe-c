@@ -192,7 +192,10 @@ enum class AdapterKind {
   IsNone, IsExactInt, IsExactTuple, AsDouble, AsInt64, SequenceSize, SequenceItem, ReadCharacter, UnicodeType, UTF8View, UTF8CString, WriteUTF8, WriteUTF16, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
   ObjectModuleReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean,
   EncodeUnicode, SequenceSnapshot, BytesReference, WriteBytes, WriteList,
-  ReadNamedAttribute, WriteNamedAttribute, WriteFilesystemUTF8,
+  ReadNamedAttribute, WriteNamedAttribute, WriteFilesystemUTF8, TypeMROReference, SystemError,
+  OwnedTupleSize, OwnedTupleItem,
+  NewExceptionType, NewDictionary, WriteDictionaryEntry,
+  IsTypeReference,
   RetainRegistrationObject, RetainModuleName, PublishNamedMember
 };
 
@@ -223,6 +226,22 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::SetTypeAttribute;
   if (hasMarker(Function, "safe_cxx.cpython.get_attribute"))
     return AdapterKind::GetAttribute;
+  if (hasMarker(Function, "safe_cxx.cpython.system_error"))
+    return AdapterKind::SystemError;
+  if (hasMarker(Function, "safe_cxx.cpython.type_mro_reference"))
+    return AdapterKind::TypeMROReference;
+  if (hasMarker(Function, "safe_cxx.cpython.owned_tuple_size"))
+    return AdapterKind::OwnedTupleSize;
+  if (hasMarker(Function, "safe_cxx.cpython.owned_tuple_item"))
+    return AdapterKind::OwnedTupleItem;
+  if (hasMarker(Function, "safe_cxx.cpython.new_exception_type"))
+    return AdapterKind::NewExceptionType;
+  if (hasMarker(Function, "safe_cxx.cpython.new_dictionary"))
+    return AdapterKind::NewDictionary;
+  if (hasMarker(Function, "safe_cxx.cpython.write_dictionary_entry"))
+    return AdapterKind::WriteDictionaryEntry;
+  if (hasMarker(Function, "safe_cxx.cpython.is_type_reference"))
+    return AdapterKind::IsTypeReference;
   if (hasMarker(Function, "safe_cxx.cpython.read_named_attribute"))
     return AdapterKind::ReadNamedAttribute;
   if (hasMarker(Function, "safe_cxx.cpython.write_named_attribute"))
@@ -453,15 +472,17 @@ OwnerMethod ownerMethod(const CXXMethodDecl &Method, QualType Pointer) {
       Method.getRefQualifier() != RQ_None || Method.isVolatile())
     return OwnerMethod::Invalid;
   ASTContext &Ctx = Method.getASTContext();
+  if (Ctor && Ctor->isMoveConstructor() && Method.getNumParams() == 1 &&
+      (declaresCopyableOwner(*Method.getParent()) || hasMarker(*Method.getParent(), "safe_cxx.cpython.reference")) &&
+      Ctx.hasSameType(Method.getParamDecl(0)->getType(),
+                      Ctx.getRValueReferenceType(Ctx.getCanonicalTagType(Method.getParent()))))
+    return OwnerMethod::Move;
   if (declaresCopyableOwner(*Method.getParent()) && Method.getNumParams() == 1) {
     QualType RecordType = Ctx.getCanonicalTagType(Method.getParent());
     QualType Input = Method.getParamDecl(0)->getType();
     if (Ctor && Ctor->isCopyConstructor() &&
         Ctx.hasSameType(Input, Ctx.getLValueReferenceType(RecordType.withConst())))
       return OwnerMethod::Copy;
-    if (Ctor && Ctor->isMoveConstructor() &&
-        Ctx.hasSameType(Input, Ctx.getRValueReferenceType(RecordType)))
-      return OwnerMethod::Move;
     if (Method.isCopyAssignmentOperator() && !Method.isConst() &&
         Ctx.hasSameType(Input, RecordType) &&
         Ctx.hasSameType(Method.getReturnType(), Ctx.getLValueReferenceType(RecordType)))
@@ -1808,14 +1829,15 @@ static bool proveAllocationAdapter(const FunctionDecl &Function, const CompoundS
                                    llvm::SmallPtrSetImpl<const Expr *> &Out) {
   const ASTContext &Ctx = Function.getASTContext();
   const SourceManager &SM = Ctx.getSourceManager();
-  if (Body.size() != 3 || Function.getNumParams() != 1 ||
+  if (Body.size() != 4 || Function.getNumParams() != 1 ||
       !isCPythonPointer(Function.getParamDecl(0)->getType(), SM, "_typeobject") ||
       !isCPythonPointer(Function.getReturnType(), SM, "_object"))
     return false;
   auto Items = Body.body_begin();
-  const auto *Decl = dyn_cast<DeclStmt>(Items[0]);
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Decl = dyn_cast<DeclStmt>(Items[1]);
   const auto *Slot = Decl && Decl->isSingleDecl() ? dyn_cast<VarDecl>(Decl->getSingleDecl()) : nullptr;
-  if (!Slot || Slot->hasAttrs() || !Slot->getType().isConstQualified() ||
+  if (!Attached || !Slot || Slot->hasAttrs() || !Slot->getType().isConstQualified() ||
       Slot->getType().isVolatileQualified() || Slot->getStorageDuration() != SD_Automatic)
     return false;
   const CallExpr *Lookup = directCall(Slot->getInit());
@@ -1832,9 +1854,9 @@ static bool proveAllocationAdapter(const FunctionDecl &Function, const CompoundS
   if (!GetterResult || !proveSlotBody(*Getter, GetterResult, Verified, "allocfunc"))
     return false;
   Verified.clear();
-  if (!proveMissingAllocator(dyn_cast<IfStmt>(Items[1]), Slot, Ctx, Verified))
+  if (!proveMissingAllocator(dyn_cast<IfStmt>(Items[2]), Slot, Ctx, Verified))
     return false;
-  const CallExpr *Allocate = directCall(returnedValue(Items[2]));
+  const CallExpr *Allocate = directCall(returnedValue(Items[3]));
   if (!Allocate || Allocate->getDirectCallee() || Allocate->getNumArgs() != 2 ||
       directVariable(Allocate->getCallee()) != Slot ||
       directVariable(Allocate->getArg(0)) != Function.getParamDecl(0) ||
@@ -1844,6 +1866,7 @@ static bool proveAllocationAdapter(const FunctionDecl &Function, const CompoundS
   // the null test, and the zero item count cannot overrun the ABI size field.
   // The allocation slot yields a new reference on its normal return path.
   Out.insert(Verified.begin(), Verified.end());
+  Out.insert(Attached);
   Out.insert(Lookup);
   Out.insert(Allocate);
   return true;
@@ -3476,7 +3499,8 @@ static const DeclRefExpr *builtinException(const Expr *Input, const ASTContext &
       Name != "PyExc_ImportError" && Name != "PyExc_IndexError" &&
       Name != "PyExc_KeyError" && Name != "PyExc_MemoryError" &&
       Name != "PyExc_ReferenceError" && Name != "PyExc_UnicodeEncodeError" &&
-      Name != "PyExc_NotImplementedError" && Name != "PyExc_OverflowError" &&
+      Name != "PyExc_NotImplementedError" && Name != "PyExc_OSError" &&
+      Name != "PyExc_OverflowError" &&
       Name != "PyExc_RuntimeError" && Name != "PyExc_SystemError" &&
       Name != "PyExc_TypeError" && Name != "PyExc_ValueError")
     return nullptr;
@@ -3495,14 +3519,17 @@ static bool isStandardCharTraits(QualType Type, const ASTContext &Ctx, QualType 
          Ctx.hasSameType(Traits->getTemplateArgs()[0].getAsType(), Char.isNull() ? Ctx.CharTy : Char);
 }
 
-static const CXXMemberCallExpr *checkedCString(const Expr *Expression, const ParmVarDecl *Parameter,
+static const CXXMemberCallExpr *checkedCString(const Expr *Expression, const VarDecl *Variable,
                                               const ASTContext &Ctx) {
   const SourceManager &SM = Ctx.getSourceManager();
-  const auto *Reference = Parameter->getType()->getAs<LValueReferenceType>();
-  if (!Reference || !Reference->getPointeeType().isConstQualified() ||
-      Reference->getPointeeType().isVolatileQualified())
+  QualType Type = Variable->getType();
+  if (const auto *Reference = Type->getAs<LValueReferenceType>())
+    Type = Reference->getPointeeType();
+  else if (isa<ParmVarDecl>(Variable) || !Variable->hasLocalStorage())
     return nullptr;
-  const auto *String = systemStdType(Reference->getPointeeType(), "basic_string", SM);
+  if (!Type.isConstQualified() || Type.isVolatileQualified())
+    return nullptr;
+  const auto *String = systemStdType(Type, "basic_string", SM);
   if (!String)
     return nullptr;
   const TemplateArgumentList &Args = String->getTemplateArgs();
@@ -3522,7 +3549,7 @@ static const CXXMemberCallExpr *checkedCString(const Expr *Expression, const Par
                  Method->getParent()->getCanonicalDecl() == String->getCanonicalDecl() &&
                  SM.isInSystemHeader(Method->getLocation()) && Call->getNumArgs() == 0 &&
                  Ctx.hasSameType(Call->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())) &&
-                 directVariable(Call->getImplicitObjectArgument()) == Parameter
+                 directVariable(Call->getImplicitObjectArgument()) == Variable
              ? Call : nullptr;
 }
 
@@ -4366,6 +4393,100 @@ static const Expr *returnsEmptyReferenceOn(const Stmt *Item, const FunctionDecl 
 static const BinaryOperator *emptyReferenceGuard(const Stmt *Item, const FunctionDecl &Fn) {
   const auto *Test = dyn_cast_or_null<BinaryOperator>(returnsEmptyReferenceOn(Item, Fn));
   return Test && Test->getOpcode() == BO_EQ && isNullLiteral(Test->getRHS()) ? Test : nullptr;
+}
+
+static bool proveIsTypeReference(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                 llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto &Ctx = Fn.getASTContext();
+  if (Fn.getNumParams() != 1 || Body.size() != 4 || !Ctx.hasSameType(Fn.getReturnType(), Ctx.BoolTy))
+    return false;
+  const auto *Input = Fn.getParamDecl(0);
+  const auto *Reference = Input->getType()->getAs<LValueReferenceType>();
+  const auto Type = Reference ? Reference->getPointeeType() : QualType();
+  const auto *Owner = Reference ? Type->getAsCXXRecordDecl() : nullptr;
+  if (!Owner || !Type.isConstQualified() || Type.isVolatileQualified() || !isProvenOwner(*Owner))
+    return false;
+
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Object = localConstant(Items[1]);
+  const auto Claim = Object ? Object->getType().getUnqualifiedType() : QualType();
+  if (!Attached || !Object || !isCPythonPointer(Claim, Ctx.getSourceManager(), "_object") ||
+      !returnsFalseOnNull(Items[2], Object))
+    return false;
+  const auto *Read = readOwnedReference(Object->getInit(), Input, Owner, Claim);
+  const auto *Result = returnedValue(Items[3]);
+  const auto *Compare = Result ? dyn_cast<BinaryOperator>(Result->IgnoreParenImpCasts()) : nullptr;
+  const auto *Check = Compare ? directCall(Compare->getLHS()) : nullptr;
+  if (!Read || !Compare || Compare->getOpcode() != BO_NE || !isInteger(Compare->getRHS(), 0) ||
+      !Check || !fromCPython(*Check, Ctx, "object.h") || Check->getDirectCallee()->getName() != "PyType_Check" ||
+      Check->getNumArgs() != 1 || directVariable(Check->getArg(0)) != Object)
+    return false;
+  Operations.insert(Attached);
+  Operations.insert(Read);
+  Operations.insert(Check);
+  return true;
+}
+
+static bool proveOwnedTupleAccess(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                  AdapterKind Kind, llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const bool Item = Kind == AdapterKind::OwnedTupleItem;
+  if (Fn.getNumParams() != (Item ? 2 : 1) || Body.size() != 4)
+    return false;
+  const auto &Ctx = Fn.getASTContext();
+  const auto *Owner = Fn.getParamDecl(0);
+  const auto *Ref = Owner->getType()->getAs<LValueReferenceType>();
+  const auto Type = Ref ? Ref->getPointeeType() : QualType();
+  const auto *Record = Ref ? Type->getAsCXXRecordDecl() : nullptr;
+  if (!Record || !Type.isConstQualified() || Type.isVolatileQualified() || !isProvenOwner(*Record))
+    return false;
+
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Tuple = localConstant(Items[1]);
+  const auto Claim = Tuple ? Tuple->getType().getUnqualifiedType() : QualType();
+  if (!Attached || !Tuple || !isCPythonPointer(Claim, Ctx.getSourceManager(), "_object"))
+    return false;
+  const auto *Read = readOwnedReference(Tuple->getInit(), Owner, Record, Claim);
+  const auto *Guard = dyn_cast<IfStmt>(Items[2]);
+  const auto *Condition = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  if (!Read || !Condition || Condition->getOpcode() != BO_EQ ||
+      directVariable(Condition->getLHS()) != Tuple || !isNullLiteral(Condition->getRHS()))
+    return false;
+
+  if (Item) {
+    const auto *Init = returnedClaimConstruction(Items[3]);
+    const auto *Keep = Init && Init->getNumArgs() == 1 ? directCall(Init->getArg(0)) : nullptr;
+    if (!emptyReferenceGuard(Items[2], Fn) || !Keep ||
+        !Ctx.hasSameUnqualifiedType(Init->getType(), Type) ||
+        !Ctx.hasSameType(Init->getType(), Fn.getReturnType()) ||
+        ownerMethod(*Init->getConstructor(), Claim) != OwnerMethod::Adopt ||
+        operation(Keep, Ctx) != Operation::RetainNullable || Keep->getNumArgs() != 1)
+      return false;
+    const auto *Lookup = directCall(Keep->getArg(0));
+    if (!Lookup || !fromCPython(*Lookup, Ctx, "tupleobject.h") ||
+        Lookup->getDirectCallee()->getName() != "PyTuple_GetItem" || Lookup->getNumArgs() != 2 ||
+        !Ctx.hasSameType(Lookup->getType(), Claim) ||
+        !Ctx.hasSameType(Lookup->getDirectCallee()->getParamDecl(1)->getType(), Fn.getParamDecl(1)->getType()) ||
+        directVariable(Lookup->getArg(0)) != Tuple || directVariable(Lookup->getArg(1)) != Fn.getParamDecl(1))
+      return false;
+    Operations.insert(Init);
+    Operations.insert(Keep);
+    Operations.insert(Lookup);
+  } else {
+    const auto *Failed = returnedValue(Guard->getThen());
+    const auto *Sentinel = Failed ? dyn_cast<UnaryOperator>(Failed->IgnoreParenImpCasts()) : nullptr;
+    const auto *Size = directCall(returnedValue(Items[3]));
+    if (!Sentinel || Sentinel->getOpcode() != UO_Minus || !isInteger(Sentinel->getSubExpr(), 1) ||
+        !Size || !fromCPython(*Size, Ctx, "tupleobject.h") ||
+        Size->getDirectCallee()->getName() != "PyTuple_Size" || Size->getNumArgs() != 1 ||
+        !Ctx.hasSameType(Size->getType(), Fn.getReturnType()) || directVariable(Size->getArg(0)) != Tuple)
+      return false;
+    Operations.insert(Size);
+  }
+  Operations.insert(Attached);
+  Operations.insert(Read);
+  return true;
 }
 
 static bool proveTypeModuleReference(const FunctionDecl &Fn, const CompoundStmt &Body,
@@ -5766,12 +5887,13 @@ static std::optional<NamedAttributeOwner> proveNamedAttributeOwner(const Stmt *S
 }
 
 static bool checkNamedAttributeGuard(const Stmt *Statement,
-                                    const ParmVarDecl *Receiver,
+                                    const VarDecl *Receiver,
                                     const ParmVarDecl *Name,
                                     const ClassTemplateSpecializationDecl *NameSpan,
                                     bool Setter,
                                     const ASTContext &Ctx,
-                                    llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+                                    llvm::SmallPtrSetImpl<const Expr *> &Operations,
+                                    const ParmVarDecl *Value = nullptr) {
   const auto *Guard = dyn_cast<IfStmt>(Statement);
   if (!Guard)
     return false;
@@ -5793,6 +5915,15 @@ static bool checkNamedAttributeGuard(const Stmt *Statement,
       return false;
     NullReceiver = dyn_cast<BinaryOperator>(Condition->getLHS()->IgnoreParenImpCasts());
     const auto *InvalidName = dyn_cast<BinaryOperator>(Condition->getRHS()->IgnoreParenImpCasts());
+    if (Value) {
+      if (!InvalidName || InvalidName->getOpcode() != BO_LOr)
+        return false;
+      const auto *NullValue = dyn_cast<BinaryOperator>(InvalidName->getLHS()->IgnoreParenImpCasts());
+      if (!NullValue || NullValue->getOpcode() != BO_EQ || directVariable(NullValue->getLHS()) != Value ||
+          !isNullLiteral(NullValue->getRHS()))
+        return false;
+      InvalidName = dyn_cast<BinaryOperator>(InvalidName->getRHS()->IgnoreParenImpCasts());
+    }
     if (!InvalidName || InvalidName->getOpcode() != BO_LOr)
       return false;
     const auto &SM = Ctx.getSourceManager();
@@ -5814,6 +5945,18 @@ static bool checkNamedAttributeGuard(const Stmt *Statement,
   return true;
 }
 
+static const ClassTemplateSpecializationDecl *dynamicCStringSpan(const ParmVarDecl &Param) {
+  const auto &Ctx = Param.getASTContext();
+  const auto *Span = systemStdType(Param.getType(), "span", Ctx.getSourceManager());
+  if (!Span)
+    return nullptr;
+  const auto &Args = Span->getTemplateArgs();
+  return Args.size() == 2 && Args[0].getKind() == TemplateArgument::Type &&
+                 Ctx.hasSameType(Args[0].getAsType(), Ctx.CharTy.withConst()) &&
+                 Args[1].getKind() == TemplateArgument::Integral && Args[1].getAsIntegral().isAllOnes()
+             ? Span : nullptr;
+}
+
 static bool proveNamedAttribute(const FunctionDecl &Fn, const CompoundStmt &Body, bool Setter,
                                 llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const auto &Ctx = Fn.getASTContext();
@@ -5828,14 +5971,9 @@ static bool proveNamedAttribute(const FunctionDecl &Fn, const CompoundStmt &Body
       (Setter ? !Ctx.hasSameType(Fn.getReturnType(), Ctx.IntTy) || !Ctx.hasSameType(Value->getType(), Claim)
               : !Ctx.hasSameType(Fn.getReturnType(), Claim)))
     return false;
-  const auto *NameSpan = systemStdType(Name->getType(), "span", SM);
-  if (NameSpan) {
-    const auto &Args = NameSpan->getTemplateArgs();
-    if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type ||
-        !Ctx.hasSameType(Args[0].getAsType(), Ctx.CharTy.withConst()) ||
-        Args[1].getKind() != TemplateArgument::Integral || !Args[1].getAsIntegral().isAllOnes())
-      return false;
-  }
+  const auto *NameSpan = dynamicCStringSpan(*Name);
+  if (!NameSpan && systemStdType(Name->getType(), "span", SM))
+    return false;
 
   const auto Items = Body.body_begin();
   llvm::SmallPtrSet<const Expr *, 8> Verified;
@@ -5871,6 +6009,381 @@ static bool proveNamedAttribute(const FunctionDecl &Fn, const CompoundStmt &Body
   const Expr *Calls[] = {Attached, Receiver->Construction, Receiver->Retain, ReadReceiver, Dispatch};
   Operations.insert(std::begin(Calls), std::end(Calls));
   Operations.insert(Verified.begin(), Verified.end());
+  return true;
+}
+
+static bool proveWriteDictionaryEntry(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                      llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto &Ctx = Fn.getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  if (Fn.getNumParams() != 3 || Body.size() != 5 || !Ctx.hasSameType(Fn.getReturnType(), Ctx.IntTy))
+    return false;
+  const auto *Dictionary = Fn.getParamDecl(0);
+  const auto *Key = Fn.getParamDecl(1);
+  const auto *Value = Fn.getParamDecl(2);
+  const auto Claim = Value->getType();
+  const auto *Reference = Dictionary->getType()->getAs<LValueReferenceType>();
+  const auto Type = Reference ? Reference->getPointeeType() : QualType();
+  const auto *Record = Reference ? Type->getAsCXXRecordDecl() : nullptr;
+  const auto *KeySpan = dynamicCStringSpan(*Key);
+  if (!Record || !Type.isConstQualified() || Type.isVolatileQualified() || !isProvenOwner(*Record) ||
+      !KeySpan || !isCPythonPointer(Claim, SM, "_object"))
+    return false;
+
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Target = localConstant(Items[1]);
+  const auto *Read = Target ? readOwnedReference(Target->getInit(), Dictionary, Record, Claim) : nullptr;
+  const auto Held = proveNamedAttributeOwner(Items[3], Value, Operation::Retain, Ctx);
+  const auto *Set = directCall(returnedValue(Items[4]));
+  llvm::SmallPtrSet<const Expr *, 8> Verified;
+  if (!Attached || !Read || !Held || !Set || !fromCPython(*Set, Ctx, "dictobject.h") ||
+      Set->getDirectCallee()->getName() != "PyDict_SetItemString" || Set->getNumArgs() != 3 ||
+      directVariable(Set->getArg(0)) != Target ||
+      !checkNamedAttributeGuard(Items[2], Target, Key, KeySpan, true, Ctx, Verified, Value))
+    return false;
+  const auto *Name = checkedBufferMember(Set->getArg(1), Key, *KeySpan, "data", SM);
+  const auto *ReadValue = readOwnedReference(Set->getArg(2), Held->Variable, Held->Record, Claim);
+  if (!Name || !ReadValue || !Ctx.hasSameType(Name->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())))
+    return false;
+  const Expr *Proof[] = {Attached, Read, Held->Construction, Held->Retain, Name, ReadValue, Set};
+  Operations.insert(std::begin(Proof), std::end(Proof));
+  Operations.insert(Verified.begin(), Verified.end());
+  return true;
+}
+
+static bool proveNewDictionary(const FunctionDecl &Fn, const CompoundStmt &Body,
+                               llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto &Ctx = Fn.getASTContext();
+  const auto *Owner = Fn.getReturnType()->getAsCXXRecordDecl();
+  if (Fn.getNumParams() || Body.size() != 2 || !Owner || !isProvenOwner(*Owner))
+    return false;
+  const auto *Attached = attachmentCheck(Body.body_front(), Ctx);
+  const auto *Adopt = returnedClaimConstruction(Body.body_back());
+  const auto *Create = Adopt && Adopt->getNumArgs() == 1 ? directCall(Adopt->getArg(0)) : nullptr;
+  if (!Attached || !Create || !fromCPython(*Create, Ctx, "dictobject.h") ||
+      Create->getDirectCallee()->getName() != "PyDict_New" || Create->getNumArgs() ||
+      !Ctx.hasSameType(Adopt->getType(), Fn.getReturnType()) ||
+      ownerMethod(*Adopt->getConstructor(), Create->getType()) != OwnerMethod::Adopt)
+    return false;
+  Operations.insert(Attached);
+  Operations.insert(Adopt);
+  Operations.insert(Create);
+  return true;
+}
+
+static bool proveNewExceptionType(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                  llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto &Ctx = Fn.getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  const auto *Owner = Fn.getReturnType()->getAsCXXRecordDecl();
+  if (Fn.getNumParams() != 3 || Body.size() != 4 || !Owner || !isProvenOwner(*Owner))
+    return false;
+  const auto *Name = Fn.getParamDecl(0);
+  const auto *Doc = Fn.getParamDecl(1);
+  const auto *Base = Fn.getParamDecl(2);
+  const auto Claim = Base->getType();
+  const auto *DocSpan = dynamicCStringSpan(*Doc);
+  if (!DocSpan || !isCPythonPointer(Claim, SM, "_object"))
+    return false;
+
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Guard = dyn_cast<IfStmt>(Items[1]);
+  const auto *And = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  if (!Attached || !And || And->getOpcode() != BO_LAnd)
+    return false;
+  const auto *Nonempty = dyn_cast<UnaryOperator>(And->getLHS()->IgnoreParenImpCasts());
+  const auto *End = dyn_cast<BinaryOperator>(And->getRHS()->IgnoreParenImpCasts());
+  const auto *Empty = Nonempty && Nonempty->getOpcode() == UO_LNot
+      ? checkedBufferMember(Nonempty->getSubExpr(), Doc, *DocSpan, "empty", SM) : nullptr;
+  const auto *Back = End && End->getOpcode() == BO_NE && isInteger(End->getRHS(), 0)
+      ? checkedBufferMember(End->getLHS(), Doc, *DocSpan, "back", SM) : nullptr;
+  const auto *Failure = dyn_cast<CompoundStmt>(Guard->getThen());
+  const auto *Discard = Failure && Failure->size() == 2 ? dyn_cast<CStyleCastExpr>(Failure->body_front()) : nullptr;
+  const auto *Error = Discard && Discard->getCastKind() == CK_ToVoid ? directCall(Discard->getSubExpr()) : nullptr;
+  const auto *Null = Failure && Failure->size() == 2 ? returnedClaimConstruction(Failure->body_back()) : nullptr;
+  if (!Empty || !Back || !Error || !fromCPython(*Error, Ctx, "pyerrors.h") ||
+      Error->getDirectCallee()->getName() != "PyErr_BadArgument" || Error->getNumArgs() ||
+      !Null || Null->getNumArgs() != 1 || !isNullLiteral(Null->getArg(0)) ||
+      !Ctx.hasSameType(Null->getType(), Fn.getReturnType()))
+    return false;
+
+  const auto Held = proveNamedAttributeOwner(Items[2], Base, Operation::RetainNullable, Ctx);
+  const auto *Adopt = returnedClaimConstruction(Items[3]);
+  const auto *Create = Adopt && Adopt->getNumArgs() == 1 ? directCall(Adopt->getArg(0)) : nullptr;
+  if (!Held || !Create || !fromCPython(*Create, Ctx, "pyerrors.h") ||
+      Create->getDirectCallee()->getName() != "PyErr_NewExceptionWithDoc" || Create->getNumArgs() != 4 ||
+      !Ctx.hasSameType(Adopt->getType(), Fn.getReturnType()) || !Ctx.hasSameType(Create->getType(), Claim) ||
+      ownerMethod(*Adopt->getConstructor(), Claim) != OwnerMethod::Adopt || !isNullLiteral(Create->getArg(3)))
+    return false;
+  const auto *Qualified = checkedCString(Create->getArg(0), Name, Ctx);
+  const auto *Optional = dyn_cast<ConditionalOperator>(Create->getArg(1)->IgnoreParenImpCasts());
+  const auto *DocEmpty = Optional ? checkedBufferMember(Optional->getCond(), Doc, *DocSpan, "empty", SM) : nullptr;
+  const auto *Text = Optional && isNullLiteral(Optional->getTrueExpr())
+      ? checkedBufferMember(Optional->getFalseExpr(), Doc, *DocSpan, "data", SM) : nullptr;
+  const auto *Parent = readOwnedReference(Create->getArg(2), Held->Variable, Held->Record, Claim);
+  if (!Qualified || !DocEmpty || !Text || !Parent)
+    return false;
+  const Expr *Proof[] = {Attached, Empty, Back, Error, Null, Held->Construction, Held->Retain,
+                         Qualified, DocEmpty, Text, Parent, Create, Adopt};
+  Operations.insert(std::begin(Proof), std::end(Proof));
+  return true;
+}
+
+static bool isStdErrorRecord(const CXXRecordDecl *Record, StringRef Name,
+                            const SourceManager &SM) {
+  return Record && Record->getIdentifier() && Record->getName() == Name &&
+         Record->isInStdNamespace() && llvm::all_of(Record->redecls(), [&](const TagDecl *D) {
+           return SM.isInSystemHeader(SM.getSpellingLoc(D->getLocation()));
+         });
+}
+
+static const CXXMemberCallExpr *stdErrorRead(const Expr *Input, StringRef Record,
+                                            StringRef Method, const ASTContext &Ctx) {
+  const auto *Call = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Input));
+  const auto *Callee = Call ? Call->getMethodDecl() : nullptr;
+  const auto &SM = Ctx.getSourceManager();
+  if (!Callee || !Callee->getIdentifier() || Callee->getName() != Method ||
+      !Callee->isConst() || Callee->isVolatile() || Call->getNumArgs() ||
+      !isStdErrorRecord(Callee->getParent(), Record, SM) ||
+      !llvm::all_of(Callee->redecls(), [&](const FunctionDecl *D) {
+        return SM.isInSystemHeader(SM.getSpellingLoc(D->getLocation()));
+      }))
+    return nullptr;
+  return Call;
+}
+
+static const CXXMemberCallExpr *readStdErrorCode(const Expr *Input, const ParmVarDecl *Error,
+                                                const ASTContext &Ctx) {
+  const auto *Code = stdErrorRead(Input, "system_error", "code", Ctx);
+  const auto *Ref = Code ? Code->getCallReturnType(Ctx)->getAs<LValueReferenceType>() : nullptr;
+  const auto Type = Ref ? Ref->getPointeeType() : QualType();
+  return Ref && Type.isConstQualified() && !Type.isVolatileQualified() &&
+                 isStdErrorRecord(Type->getAsCXXRecordDecl(), "error_code", Ctx.getSourceManager()) &&
+                 directVariable(Code->getImplicitObjectArgument()) == Error ? Code : nullptr;
+}
+
+static const DeclRefExpr *osErrorType(const Expr *Input, const ASTContext &Ctx) {
+  const auto *Type = builtinException(Input, Ctx);
+  return Type && Type->getDecl()->getName() == "PyExc_OSError" ? Type : nullptr;
+}
+
+static const CallExpr *ownedErrorArgument(const VarDecl *Owner, QualType Claim,
+                                          const ASTContext &Ctx,
+                                          llvm::SmallPtrSetImpl<const Expr *> &Verified) {
+  const auto *Record = Owner ? Owner->getType()->getAsCXXRecordDecl() : nullptr;
+  const auto *Init = Record ? dyn_cast<CXXConstructExpr>(Owner->getInit()->IgnoreImplicit()) : nullptr;
+  const auto *API = Init && Init->getNumArgs() == 1 ? directCall(Init->getArg(0)) : nullptr;
+  if (!API || !Ctx.hasSameType(API->getType(), Claim) || !isProvenOwner(*Record) ||
+      ownerMethod(*Init->getConstructor(), Claim) != OwnerMethod::Adopt)
+    return nullptr;
+  Verified.insert(Init);
+  return API;
+}
+
+static const CXXMemberCallExpr *checkErrorArgument(const Stmt *Item, const VarDecl *Owner,
+                                                   QualType Claim, BinaryOperatorKind Op) {
+  const auto *Guard = dyn_cast<IfStmt>(Item);
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Guard));
+  return Test && Test->getOpcode() == Op && isNullLiteral(Test->getRHS())
+      ? readOwnedReference(Test->getLHS(), Owner, Owner->getType()->getAsCXXRecordDecl(), Claim)
+      : nullptr;
+}
+
+static bool emptyReturn(const Stmt *Item) {
+  const auto *Return = dyn_cast<ReturnStmt>(Item);
+  return Return && !Return->getRetValue();
+}
+
+static bool proveWindowsError(const Stmt *Item, const VarDecl *Number, const ParmVarDecl *Error,
+                              const ASTContext &Ctx,
+                              llvm::SmallPtrSetImpl<const Expr *> &Verified) {
+  const auto *Branch = dyn_cast<IfStmt>(Item);
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Branch));
+  if (!Test || Test->getOpcode() != BO_EQ)
+    return false;
+  const auto *Left = addressExpression(Test->getLHS());
+  const auto *Right = addressExpression(Test->getRHS());
+  const auto *Category = Left ? stdErrorRead(Left->getSubExpr(), "error_code", "category", Ctx) : nullptr;
+  const auto *Code = Category ? readStdErrorCode(Category->getImplicitObjectArgument(), Error, Ctx) : nullptr;
+  const auto *System = Right ? directCall(Right->getSubExpr()) : nullptr;
+  const auto *Callee = System ? System->getDirectCallee() : nullptr;
+  const auto &SM = Ctx.getSourceManager();
+  if (!Code || !Callee || !Callee->getIdentifier() || Callee->getName() != "system_category" ||
+      !Callee->isInStdNamespace() || System->getNumArgs() ||
+      !llvm::all_of(Callee->redecls(), [&](const FunctionDecl *D) {
+        return SM.isInSystemHeader(SM.getSpellingLoc(D->getLocation()));
+      }) || !Ctx.hasSameType(Category->getCallReturnType(Ctx), System->getCallReturnType(Ctx)))
+    return false;
+  const auto *Body = dyn_cast<CompoundStmt>(Branch->getThen());
+  if (!Body || Body->size() != 2 || !emptyReturn(Body->body_back()))
+    return false;
+  const auto *Ignore = dyn_cast<CStyleCastExpr>(Body->body_front());
+  const auto *Set = Ignore && Ignore->getCastKind() == CK_ToVoid ? directCall(Ignore->getSubExpr()) : nullptr;
+  if (!Set || !fromCPython(*Set, Ctx, "pyerrors.h") ||
+      Set->getDirectCallee()->getName() != "PyErr_SetExcFromWindowsErr" || Set->getNumArgs() != 2 ||
+      !isCPythonPointer(Set->getType(), SM, "_object") || directVariable(Set->getArg(1)) != Number)
+    return false;
+  const auto *Exception = osErrorType(Set->getArg(0), Ctx);
+  if (!Exception)
+    return false;
+  const Expr *Proof[] = {Code, Category, System, Left, Right, Test, Set, Exception};
+  Verified.insert(std::begin(Proof), std::end(Proof));
+  return true;
+}
+
+static bool proveSystemError(const FunctionDecl &Fn, const CompoundStmt &Body,
+                             llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto &Ctx = Fn.getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  const bool Windows = Ctx.getTargetInfo().getTriple().isOSWindows();
+  if (!Fn.getReturnType()->isVoidType() || Fn.getNumParams() != 1 ||
+      Body.size() != (Windows ? 9 : 8))
+    return false;
+  const auto *Error = Fn.getParamDecl(0);
+  const auto *Ref = Error->getType()->getAs<LValueReferenceType>();
+  if (!Ref || !Ref->getPointeeType().isConstQualified() || Ref->getPointeeType().isVolatileQualified() ||
+      !isStdErrorRecord(Ref->getPointeeType()->getAsCXXRecordDecl(), "system_error", SM))
+    return false;
+
+  auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(*Items++, Ctx);
+  const auto *Number = localConstant(*Items++);
+  const auto *Value = Number ? stdErrorRead(Number->getInit(), "error_code", "value", Ctx) : nullptr;
+  const auto *Code = Value ? readStdErrorCode(Value->getImplicitObjectArgument(), Error, Ctx) : nullptr;
+  if (!Attached || !Code || !Ctx.hasSameType(Number->getType(), Ctx.IntTy.withConst()) ||
+      !Ctx.hasSameType(Value->getType(), Ctx.IntTy))
+    return false;
+  llvm::SmallPtrSet<const Expr *, 32> Verified;
+  if (Windows && !proveWindowsError(*Items++, Number, Error, Ctx, Verified))
+    return false;
+
+  const auto *NumberOwner = localConstant(Items[0]);
+  const auto *NumberInit = NumberOwner ? dyn_cast<CXXConstructExpr>(NumberOwner->getInit()->IgnoreImplicit()) : nullptr;
+  const auto *Scalar = NumberInit && NumberInit->getNumArgs() == 1 ? directCall(NumberInit->getArg(0)) : nullptr;
+  if (operation(Scalar, Ctx) != Operation::Scalar || Scalar->getDirectCallee()->getName() != "PyLong_FromLong" ||
+      directVariable(Scalar->getArg(0)) != Number)
+    return false;
+  const auto Claim = Scalar->getType();
+  const auto *NumberRead = checkErrorArgument(Items[1], NumberOwner, Claim, BO_EQ);
+  if (!ownedErrorArgument(NumberOwner, Claim, Ctx, Verified) || !NumberRead ||
+      !emptyReturn(cast<IfStmt>(Items[1])->getThen()))
+    return false;
+
+  const auto *MessageOwner = localConstant(Items[2]);
+  const auto *Decode = ownedErrorArgument(MessageOwner, Claim, Ctx, Verified);
+  if (!Decode || !fromCPython(*Decode, Ctx, "unicodeobject.h") ||
+      Decode->getDirectCallee()->getName() != "PyUnicode_DecodeFSDefault" || Decode->getNumArgs() != 1)
+    return false;
+  const auto *Message = stdErrorRead(Decode->getArg(0), "runtime_error", "what", Ctx);
+  if (!Message)
+    Message = stdErrorRead(Decode->getArg(0), "exception", "what", Ctx);
+  if (!Message)
+    Message = stdErrorRead(Decode->getArg(0), "system_error", "what", Ctx);
+  const auto *MessageRead = checkErrorArgument(Items[3], MessageOwner, Claim, BO_EQ);
+  if (!Message || directVariable(Message->getImplicitObjectArgument()) != Error ||
+      !Ctx.hasSameType(Message->getType(), Ctx.getPointerType(Ctx.CharTy.withConst())) ||
+      !MessageRead || !emptyReturn(cast<IfStmt>(Items[3])->getThen()))
+    return false;
+
+  const auto *Instance = localConstant(Items[4]);
+  const auto *Create = ownedErrorArgument(Instance, Claim, Ctx, Verified);
+  const auto *Ctor = Create ? Create->getDirectCallee() : nullptr;
+  if (!Ctor || !Ctor->getIdentifier() || Ctor->getName() != "PyObject_CallFunctionObjArgs" ||
+      !Ctor->isVariadic() || !Ctor->isExternC() || Ctor->isInvalidDecl() || Ctor->getNumParams() != 1 ||
+      !Ctx.hasSameType(Ctor->getParamDecl(0)->getType(), Claim) || Create->getNumArgs() != 4 ||
+      !llvm::all_of(Ctor->redecls(), [&](const FunctionDecl *Decl) {
+        return inCPythonHeaders(SM, Decl->getLocation(), "abstract.h");
+      }))
+    return false;
+  const auto *Builtin = osErrorType(Create->getArg(0), Ctx);
+  const auto *First = readOwnedReference(Create->getArg(1), NumberOwner,
+                                         NumberOwner->getType()->getAsCXXRecordDecl(), Claim);
+  const auto *Second = readOwnedReference(Create->getArg(2), MessageOwner,
+                                          MessageOwner->getType()->getAsCXXRecordDecl(), Claim);
+  const auto *End = dyn_cast<CXXStaticCastExpr>(Create->getArg(3)->IgnoreParenImpCasts());
+  const auto *InstanceRead = checkErrorArgument(Items[5], Instance, Claim, BO_NE);
+  const auto *Set = InstanceRead ? directCall(cast<IfStmt>(Items[5])->getThen()) : nullptr;
+  if (!Builtin || !First || !Second || !End ||
+      (End->getCastKind() != CK_NoOp && End->getCastKind() != CK_NullToPointer) ||
+      !isNullLiteral(End->getSubExprAsWritten()) || !Ctx.hasSameType(End->getType(), Claim) ||
+      !Set || !fromCPython(*Set, Ctx, "pyerrors.h") || Set->getNumArgs() != 2 ||
+      Set->getDirectCallee()->getName() != "PyErr_SetObject" || !Set->getType()->isVoidType())
+    return false;
+  const auto *Exception = osErrorType(Set->getArg(0), Ctx);
+  const auto *ErrorValue = readOwnedReference(Set->getArg(1), Instance,
+                                              Instance->getType()->getAsCXXRecordDecl(), Claim);
+  if (!Exception || !ErrorValue)
+    return false;
+  const Expr *Proof[] = {Attached, Value, Code, Scalar, NumberRead, Decode, Message, MessageRead,
+                         Create, Builtin, First, Second, End, InstanceRead, Set, Exception, ErrorValue};
+  Operations.insert(Verified.begin(), Verified.end());
+  Operations.insert(std::begin(Proof), std::end(Proof));
+  return true;
+}
+
+static bool proveTypeMROReference(
+    const FunctionDecl &Fn, const CompoundStmt &Body,
+    llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto &Ctx = Fn.getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  const auto *ReturnOwner = Fn.getReturnType()->getAsCXXRecordDecl();
+  if (!ReturnOwner || !isProvenOwner(*ReturnOwner) || Body.size() != 4 ||
+      Fn.getNumParams() != 1)
+    return false;
+  const auto *Type = Fn.getParamDecl(0);
+  if (!isCPythonPointer(Type->getType(), SM, "_typeobject"))
+    return false;
+
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Missing = dyn_cast<IfStmt>(Items[1]);
+  const auto *Test = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Missing));
+  const auto *Failure = Missing ? dyn_cast<CompoundStmt>(Missing->getThen()) : nullptr;
+  if (!Attached || !Test || Test->getOpcode() != BO_EQ ||
+      directVariable(Test->getLHS()) != Type || !isNullLiteral(Test->getRHS()) ||
+      !Failure || Failure->size() != 2)
+    return false;
+  const auto *Discard = dyn_cast<CStyleCastExpr>(Failure->body_front());
+  const auto *Error = Discard && Discard->getCastKind() == CK_ToVoid
+      ? directCall(Discard->getSubExpr()) : nullptr;
+  const auto *Empty = returnedClaimConstruction(Failure->body_back());
+  if (!Error || !fromCPython(*Error, Ctx, "pyerrors.h") ||
+      Error->getDirectCallee()->getName() != "PyErr_BadArgument" || Error->getNumArgs() ||
+      !Empty || Empty->getNumArgs() != 1 || !isNullLiteral(Empty->getArg(0)) ||
+      !Ctx.hasSameType(Empty->getType(), Fn.getReturnType()))
+    return false;
+
+  const auto *Receiver = localConstant(Items[2]);
+  const auto *Init = Receiver ? dyn_cast<CXXConstructExpr>(Receiver->getInit()->IgnoreImplicit()) : nullptr;
+  const auto *Keep = Init && Init->getNumArgs() == 1 ? directCall(Init->getArg(0)) : nullptr;
+  if (!Keep || operation(Keep, Ctx) != Operation::Retain || Keep->getNumArgs() != 1 ||
+      !Ctx.hasSameUnqualifiedType(Init->getType(), Fn.getReturnType()) ||
+      ownerMethod(*Init->getConstructor(), Keep->getType()) != OwnerMethod::Adopt)
+    return false;
+  const auto *Upcast = dyn_cast<CXXReinterpretCastExpr>(Keep->getArg(0)->IgnoreParenImpCasts());
+  if (!Upcast || Upcast->getCastKind() != CK_BitCast ||
+      directVariable(Upcast->getSubExpr()) != Type ||
+      !isCPythonPointer(Upcast->getType(), SM, "_object"))
+    return false;
+
+  const auto *Result = returnedClaimConstruction(Items[3]);
+  const auto *Get = Result && Result->getNumArgs() == 1 ? directCall(Result->getArg(0)) : nullptr;
+  if (!Get || !fromCPython(*Get, Ctx, "object.h") ||
+      Get->getDirectCallee()->getName() != "PyObject_GetAttrString" || Get->getNumArgs() != 2 ||
+      !Ctx.hasSameType(Result->getType(), Fn.getReturnType()) ||
+      !Ctx.hasSameType(Get->getType(), Upcast->getType()) ||
+      ownerMethod(*Result->getConstructor(), Get->getType()) != OwnerMethod::Adopt ||
+      !isLiteralText(Get->getArg(1), "__mro__"))
+    return false;
+  const auto *ReceiverRead = readOwnedReference(Get->getArg(0), Receiver,
+                                                ReturnOwner, Get->getType());
+  if (!ReceiverRead)
+    return false;
+
+  const Expr *Proof[] = {Attached, Error, Empty, Init, Keep, Upcast, Result, Get, ReceiverRead};
+  Operations.insert(std::begin(Proof), std::end(Proof));
   return true;
 }
 
@@ -6014,6 +6527,12 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveGetAttribute(Function, *Body, Operations);
   if (Kind == AdapterKind::ReadNamedAttribute || Kind == AdapterKind::WriteNamedAttribute)
     return proveNamedAttribute(Function, *Body, Kind == AdapterKind::WriteNamedAttribute, Operations);
+  if (Kind == AdapterKind::NewDictionary)
+    return proveNewDictionary(Function, *Body, Operations);
+  if (Kind == AdapterKind::WriteDictionaryEntry)
+    return proveWriteDictionaryEntry(Function, *Body, Operations);
+  if (Kind == AdapterKind::NewExceptionType)
+    return proveNewExceptionType(Function, *Body, Operations);
   if (Kind == AdapterKind::RaiseError)
     return proveRaiseError(Function, *Body, Operations);
   if (Kind == AdapterKind::IsNone || Kind == AdapterKind::IsExactInt || Kind == AdapterKind::IsExactTuple ||
@@ -6057,6 +6576,14 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveDescriptorSlot(Function, *Body, Operations);
   if (Kind == AdapterKind::ConstructorError)
     return proveConstructorError(Function, *Body, Operations);
+  if (Kind == AdapterKind::SystemError)
+    return proveSystemError(Function, *Body, Operations);
+  if (Kind == AdapterKind::TypeMROReference)
+    return proveTypeMROReference(Function, *Body, Operations);
+  if (Kind == AdapterKind::OwnedTupleSize || Kind == AdapterKind::OwnedTupleItem)
+    return proveOwnedTupleAccess(Function, *Body, Kind, Operations);
+  if (Kind == AdapterKind::IsTypeReference)
+    return proveIsTypeReference(Function, *Body, Operations);
   if (Kind == AdapterKind::TypeModuleReference)
     return proveTypeModuleReference(Function, *Body, Operations);
   if (Kind == AdapterKind::ObjectModuleReference)
@@ -6122,6 +6649,14 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::BytesReference:
   case AdapterKind::DescriptorSlot:
   case AdapterKind::ConstructorError:
+  case AdapterKind::SystemError:
+  case AdapterKind::TypeMROReference:
+  case AdapterKind::OwnedTupleSize:
+  case AdapterKind::OwnedTupleItem:
+  case AdapterKind::NewExceptionType:
+  case AdapterKind::NewDictionary:
+  case AdapterKind::WriteDictionaryEntry:
+  case AdapterKind::IsTypeReference:
   case AdapterKind::TypeModuleReference:
   case AdapterKind::ObjectModuleReference:
   case AdapterKind::ReferenceBorrow:
@@ -6217,9 +6752,127 @@ bool hasIndependentClaimResult(const CallExpr &Call) {
          isReferenceOwner(Receiver->getType(), Callee->getASTContext());
 }
 
+namespace {
+
+class SingleSpecUse : public RecursiveASTVisitor<SingleSpecUse> {
+  const VarDecl &Spec;
+  const DeclRefExpr &Allowed;
+
+public:
+  SingleSpecUse(const VarDecl &Spec, const DeclRefExpr &Allowed) : Spec(Spec), Allowed(Allowed) {}
+
+  bool VisitDeclRefExpr(DeclRefExpr *Use) {
+    return Use->getDecl() != &Spec || Use == &Allowed;
+  }
+};
+
+class TypeRegistrationReturns : public RecursiveASTVisitor<TypeRegistrationReturns> {
+  const Stmt *ClaimReturn;
+
+public:
+  explicit TypeRegistrationReturns(const Stmt *ClaimReturn) : ClaimReturn(ClaimReturn) {}
+
+  bool VisitReturnStmt(ReturnStmt *Return) {
+    const auto *Value = Return->getRetValue();
+    return Return == ClaimReturn || (Value && isNullLiteral(Value));
+  }
+};
+
+struct LocalTypeRegistration {
+  const CallExpr *Create;
+  const VarDecl *Owner;
+};
+
+std::optional<LocalTypeRegistration> proveLocalTypeRegistration(
+    const FunctionDecl &Function, llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
+  if (!Body || Body->size() < 6)
+    return std::nullopt;
+  const auto &Ctx = Function.getASTContext();
+  const auto &SM = Ctx.getSourceManager();
+  const auto Items = Body->body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *NameStorage = localConstant(Items[3]);
+  const auto *Spec = localVariable(Items[4]);
+  const auto *Init = Spec && matchesTypeSpec(*Spec) ? initializedList(*Spec) : nullptr;
+  if (!Attached || !NameStorage || NameStorage->getType()->isReferenceType() ||
+      !Init || Init->getNumInits() != 5)
+    return std::nullopt;
+
+  const auto *Name = checkedCString(Init->getInit(0), NameStorage, Ctx);
+  const auto *SlotReference = sdkSlotReference(Init->getInit(4));
+  const auto *Slots = SlotReference ? dyn_cast<VarDecl>(SlotReference->getDecl()) : nullptr;
+  llvm::SmallPtrSet<const DeclRefExpr *, 8> TableReferences;
+  const auto *Array = Slots ? Ctx.getAsConstantArrayType(Slots->getType()) : nullptr;
+  APValue IntegerValue;
+  // The legacy slot proof accepts a type token only if it names a static
+  // identity. A token that preserves the address of this spec cannot pass.
+  if (!Name || !Array || sdkRecordName(Array->getElementType(), SM) != "PyType_Slot" ||
+      !Init->getInit(1)->isCXX11ConstantExpr(Ctx, IntegerValue) ||
+      !Init->getInit(2)->isCXX11ConstantExpr(Ctx, IntegerValue) ||
+      !Init->getInit(3)->isCXX11ConstantExpr(Ctx, IntegerValue) ||
+      !proveCPythonStaticTable(*Slots, TableReferences) ||
+      !membersFitTypeSpec(*Init->getInit(1), *Init->getInit(4), Function.getASTContext()))
+    return std::nullopt;
+
+  unsigned OwnerIndex = 5;
+  if (const auto *Discard = dyn_cast<CStyleCastExpr>(Items[5]);
+      Discard && Discard->getCastKind() == CK_ToVoid &&
+      isa_and_nonnull<ParmVarDecl>(directVariable(Discard->getSubExpr())))
+    ++OwnerIndex;
+  const auto *Owner = Body->size() > OwnerIndex ? localVariable(Items[OwnerIndex]) : nullptr;
+  const auto *Adopt = Owner && Owner->getInit()
+      ? dyn_cast<CXXConstructExpr>(Owner->getInit()->IgnoreImplicit()) : nullptr;
+  const auto *Create = Adopt && Adopt->getNumArgs() == 1 ? directCall(Adopt->getArg(0)) : nullptr;
+  const auto Position = Create ? typeSpecAPIPosition(*Create) : std::nullopt;
+  if (!Position || *Position == 0 || *Position >= Create->getNumArgs() ||
+      !isCPythonPointer(Create->getType(), SM, "_object") ||
+      !isProvenOwner(*Adopt->getConstructor()->getParent()) ||
+      ownerMethod(*Adopt->getConstructor(), Create->getType()) != OwnerMethod::Adopt)
+    return std::nullopt;
+  const auto *Address = addressExpression(Create->getArg(*Position));
+  const auto *Use = Address ? dyn_cast<DeclRefExpr>(Address->getSubExpr()->IgnoreParenImpCasts()) : nullptr;
+  if (!Use || Use->getDecl() != Spec || !SingleSpecUse(*Spec, *Use).TraverseStmt(Function.getBody()))
+    return std::nullopt;
+
+  const Expr *Proof[] = {Attached, Name, Init, Adopt, Address, Create};
+  Operations.insert(std::begin(Proof), std::end(Proof));
+  return LocalTypeRegistration{Create, Owner};
+}
+
+const CXXMemberCallExpr *proveRegisteredTypeReturn(
+    const FunctionDecl &Function, llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const auto *Body = dyn_cast_or_null<CompoundStmt>(Function.getBody());
+  const auto &SM = Function.getASTContext().getSourceManager();
+  if (!Body || Body->size() < 7 || !isCPythonPointer(Function.getReturnType(), SM, "_object"))
+    return nullptr;
+  const auto *Release = dyn_cast_or_null<CXXMemberCallExpr>(directCall(returnedValue(Body->body_back())));
+  const auto *Method = Release ? Release->getMethodDecl() : nullptr;
+  if (!Method || ownerMethod(*Method, Function.getReturnType()) != OwnerMethod::Release ||
+      !TypeRegistrationReturns(Body->body_back()).TraverseStmt(Function.getBody()))
+    return nullptr;
+
+  const auto Registration = proveLocalTypeRegistration(Function, Operations);
+  if (!Registration || directVariable(Release->getImplicitObjectArgument()) != Registration->Owner)
+    return nullptr;
+  Operations.insert(Release);
+  return Release;
+}
+
+} // namespace
+
 bool provesIndependentClaimResult(const FunctionDecl &Function,
                                   const CallExpr &Call) {
   llvm::SmallPtrSet<const Expr *, 8> Operations;
+  if (typeSpecAPIPosition(Call)) {
+    if (const auto Registration = proveLocalTypeRegistration(Function, Operations))
+      return Registration->Create == &Call;
+  }
+  if (proveRegisteredTypeReturn(Function, Operations) == &Call)
+    return true;
+  if (const auto *Callee = Call.getDirectCallee();
+      Callee && proveRegisteredTypeReturn(*Callee, Operations))
+    return true;
   const AdapterKind Kind = adapterKind(Function);
   const auto *Body = Kind == AdapterKind::WriteList ? dyn_cast_or_null<CompoundStmt>(Function.getBody()) : nullptr;
   const bool CompletedList = Body && Body->size() == 6 && directCall(returnedValue(Body->body_back())) == &Call;
@@ -6233,7 +6886,12 @@ bool provesIndependentClaimResult(const FunctionDecl &Function,
         Call.getDirectCallee()->getName() == "PyUnicode_DecodeUTF16") ||
        (Kind == AdapterKind::WriteList && fromCPython(Call, Function.getASTContext(), "listobject.h") &&
         Call.getDirectCallee()->getName() == "PyList_New") ||
-       (Kind == AdapterKind::ReadNamedAttribute && fromCPython(Call, Function.getASTContext(), "object.h") &&
+       (Kind == AdapterKind::NewDictionary && fromCPython(Call, Function.getASTContext(), "dictobject.h") &&
+        Call.getDirectCallee()->getName() == "PyDict_New") ||
+       (Kind == AdapterKind::NewExceptionType && fromCPython(Call, Function.getASTContext(), "pyerrors.h") &&
+        Call.getDirectCallee()->getName() == "PyErr_NewExceptionWithDoc") ||
+       ((Kind == AdapterKind::ReadNamedAttribute || Kind == AdapterKind::TypeMROReference) &&
+        fromCPython(Call, Function.getASTContext(), "object.h") &&
         Call.getDirectCallee()->getName() == "PyObject_GetAttrString")) &&
       isCPythonPointer(Call.getType(), Function.getASTContext().getSourceManager(), "_object"))
     return proveAdapter(Function, Operations) && Operations.contains(&Call);
@@ -7113,14 +7771,22 @@ public:
     const auto *Adapter = Acquire->getDirectCallee();
     if (!Adapter)
       return true;
-    switch (adapterKind(*Adapter)) {
+    const AdapterKind Kind = adapterKind(*Adapter);
+    switch (Kind) {
+    case AdapterKind::Allocate:
     case AdapterKind::WriteUTF8:
     case AdapterKind::WriteFilesystemUTF8:
     case AdapterKind::WriteUTF16:
     case AdapterKind::ReadNamedAttribute:
       break;
-    default:
+    default: {
+      llvm::SmallPtrSet<const Expr *, 8> Verified;
+      if (proveRegisteredTypeReturn(*Adapter, Verified) &&
+          ownerMethod(*Ctor, Acquire->getType()) == OwnerMethod::Adopt &&
+          isProvenOwner(*Ctor->getParent()))
+        Operations.insert(Construction);
       return true;
+    }
     }
 
     // The verified adapter creates a fresh claim with its own attached-state
@@ -7128,8 +7794,11 @@ public:
     // The adapter call, inputs, and any later release remain subject to their
     // ordinary checks.
     if (ownerMethod(*Ctor, Acquire->getType()) == OwnerMethod::Adopt &&
-        isProvenOwner(*Ctor->getParent()) && hasProvenCPythonAdapter(*Adapter))
+        isProvenOwner(*Ctor->getParent()) && hasProvenCPythonAdapter(*Adapter)) {
       Operations.insert(Construction);
+      if (Kind == AdapterKind::Allocate)
+        Operations.insert(Acquire);
+    }
     return true;
   }
 };
@@ -7144,6 +7813,8 @@ void collectClosedReferenceOperations(
   }
   collectGCOperations(Function, Out);
   collectModuleInitialization(Function, Out);
+  if (!proveRegisteredTypeReturn(Function, Out))
+    proveLocalTypeRegistration(Function, Out);
   OwnerPresenceChecks(Out).TraverseStmt(Function.getBody());
   DirectFreshClaimAdoptions(Function.getASTContext(), Out).TraverseStmt(Function.getBody());
   MethodEntryOperands(Out).TraverseStmt(Function.getBody());
