@@ -379,3 +379,25 @@ __bounds_proven int sum_below_length(const int *__counted_by(n) p, size_t n, siz
     return -1;
   return p[off + 7];
 }
+
+// A call's result is passed on with the count it was asked for. The result is
+// computed once, so the check of it against its own bounds is of one value.
+struct Sess { unsigned char st[16]; size_t n; };
+const unsigned char *__counted_by(len) view(const void *_Nullable p, size_t len);
+void take(const unsigned char *__counted_by(len) p, size_t len);
+void take32(const unsigned char p[32]);
+void take_st(unsigned char st[16], const unsigned char *__counted_by(len) p, size_t len);
+__bounds_proven void result_same_count(const void *p, size_t n) { take(view(p, n), n); }
+__bounds_proven void result_constant_count(const void *p) { take(view(p, 32), 32); }
+__bounds_proven void result_to_array(const void *p) { take32(view(p, 32)); }
+__bounds_proven void result_smaller_count(const void *p, size_t n) {
+  if (n < 4)
+    return;
+  take(view(p, n), 4);
+}
+__bounds_proven void result_empty(void) { take(view(0, 0), 0); }
+// The address of an array field of fixed size reads the pointer only, so a
+// call in another argument does not change it.
+__bounds_proven void array_field_beside_call(struct Sess *s, const void *p, size_t n) {
+  take_st(s->st, view(p, n), n);
+}
