@@ -13,6 +13,7 @@ def main():
     parser.add_argument("--free-threaded", action="store_true")
     parser.add_argument("--publication", action="store_true")
     parser.add_argument("--list-lifetime", action="store_true")
+    parser.add_argument("--record-construction", action="store_true")
     args = parser.parse_args()
     is_free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     expected_version = (3, 15) if args.free_threaded else (3, 12)
@@ -62,6 +63,22 @@ def main():
             ("TEST_UNCHECKED_CALLBACK", rejected),
             ("TEST_BORROWED_CLAIM", "construction of a CPython reference owner without a proven input claim"),
         )))
+    if args.record_construction:
+        matrix.append((fixture.with_name("native-allocation-owner-probe.cpp"), (
+            (None, None),
+            *((f"CASE={case}", "SCX0048") for case in range(1, 7)),
+        )))
+        matrix.append((fixture.with_name("allocated-record-reference.cpp"), ((None, None),)))
+        for suffix, diagnostic in (
+            ("no-attachment", "an unproven CPython call or slot adapter"),
+            ("wrong-slot", "an unproven CPython call or slot adapter"),
+            ("wrong-item-count", "an unproven CPython call or slot adapter"),
+            ("indirect-claim", "without a proven input claim"),
+        ):
+            matrix.append((
+                fixture.with_name(f"allocated-record-reference-{suffix}.cpp"),
+                ((None, diagnostic),),
+            ))
     for source, probes in matrix:
         for mode, defines in (("full", []), ("limited", [limited])):
             for define, diagnostic in probes:
