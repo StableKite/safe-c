@@ -2,7 +2,7 @@ name: Safe C++ CPython qualification
 
 on:
   push:
-    branches: [codex/cpython-record-construction-0.5.32-windows]
+    branches: [codex/cpython-record-receiver-0.5.32-windows]
   workflow_dispatch:
 
 permissions:
@@ -90,6 +90,7 @@ jobs:
         run: |
           mkdir artifacts
           git rev-parse HEAD > sdk/source.commit
+          sha256sum clang/lib/Analysis/CPythonReferences.cpp clang/lib/Sema/SemaSafeCXX.cpp clang/lib/Sema/SemaSafeCXX.h clang/lib/Sema/AnalysisBasedWarnings.cpp > sdk/cpython-model-sources.sha256
           printf '%s  %s\n' "$SDK_SHA256" "$SDK_ASSET" > sdk/upstream-sdk.sha256
           package="artifacts/cpython-$SDK_ASSET"
           case "$SDK_ASSET" in

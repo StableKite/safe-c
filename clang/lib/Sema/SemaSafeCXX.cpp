@@ -3759,7 +3759,8 @@ public:
   }
 
   bool VisitCXXNewExpr(CXXNewExpr *E) {
-    if (!ImmediatelyOwnedAllocations.contains(E))
+    if (!ImmediatelyOwnedAllocations.contains(E) &&
+        !ClosedCPythonReferenceOperations.contains(E))
       refuse(S, E->getBeginLoc(), Rule::New);
     return true;
   }
@@ -3834,7 +3835,8 @@ public:
     // A raw pointer to an object has no length and no lifetime the library
     // can see; Safe C++ code borrows with references instead.
     if (E->getOpcode() == UO_AddrOf && E->getType()->isPointerType() &&
-        !PmrArenaAddrs.contains(E) && !ClosedCPythonReferenceOperations.contains(E))
+        !PmrArenaAddrs.contains(E) && !ImmediateFunctionAddresses.contains(E) &&
+        !ClosedCPythonReferenceOperations.contains(E))
       refuse(S, E->getOperatorLoc(), Rule::TakingAddressObject);
     return true;
   }
@@ -4239,6 +4241,7 @@ public:
   llvm::SmallPtrSet<const Expr *, 2> SigIgnCasts;
   // &arena handed to a std::pmr container or arena (checkPmrResourceArg).
   llvm::SmallPtrSet<const Expr *, 4> PmrArenaAddrs;
+  llvm::SmallPtrSet<const UnaryOperator *, 4> ImmediateFunctionAddresses;
   static bool isMacroArg(const Expr *E, StringRef Macro, const Sema &S) {
     SourceLocation L = E->getBeginLoc();
     return L.isMacroID() &&
@@ -6548,7 +6551,8 @@ public:
         }
     }
     if (isa<CXXDestructorDecl>(FD) &&
-        isa_and_nonnull<CXXMemberCallExpr>(CurCall))
+        isa_and_nonnull<CXXMemberCallExpr>(CurCall) &&
+        !ClosedCPythonReferenceOperations.contains(CurCall))
       refuse(S, Loc, Rule::CallingDestructorHand);
     // A builtin (__builtin_memcpy, __builtin_clz) is declared where it is
     // first called, so it looks like checked code; it is a library function,
@@ -7371,7 +7375,21 @@ public:
   }
 
   bool VisitCallExpr(CallExpr *CE) {
-    checkUnsafeBufferUsageCallee(CE->getDirectCallee(), CE->getBeginLoc());
+    const FunctionDecl *FD = CE->getDirectCallee();
+    // The address in (&f)(args) is used only as the callee. Require the same
+    // declaration the AST will use for the ordinary call and effect checks.
+    if (FD) {
+      const Expr *Callee = CE->getCallee()->IgnoreParenImpCasts();
+      if (const auto *Cast = dyn_cast<CXXStaticCastExpr>(Callee);
+          Cast && Cast->getCastKind() == CK_NoOp && Cast->getType()->isFunctionPointerType())
+        Callee = Cast->getSubExpr()->IgnoreParenImpCasts();
+      if (const auto *Address = dyn_cast<UnaryOperator>(Callee);
+          Address && Address->getOpcode() == UO_AddrOf && Address->getType()->isFunctionPointerType())
+        if (const auto *Ref = dyn_cast<DeclRefExpr>(Address->getSubExpr()->IgnoreParenImpCasts());
+            Ref && Ref->getDecl()->getCanonicalDecl() == FD->getCanonicalDecl())
+          ImmediateFunctionAddresses.insert(Address);
+    }
+    checkUnsafeBufferUsageCallee(FD, CE->getBeginLoc());
     checkRule6Call(CE);
     checkUnseenMultiBorrow(CE);
     noteStdinUse(CE);
@@ -7398,7 +7416,6 @@ public:
     else if (lifetimes::isSafeCXXOperatorCallThroughPointer(CE) &&
              isInStd(CE->getDirectCallee()))
       refuse(S, CE->getBeginLoc(), Rule::CallingLibraryOperatorNameThroughPointer);
-    const FunctionDecl *FD = CE->getDirectCallee();
     if (!FD) {
       if (ClosedCPythonReferenceOperations.contains(CE))
         return true;
@@ -10066,6 +10083,20 @@ class CPythonAdoptionDefinitions
   Sema &S;
   const FunctionDecl &Function;
 
+  bool needsRecordRegionBody(const FunctionDecl &Callee) const {
+    // All operations still need a structural proof. Make the actual
+    // accessor specialization available before checking its caller.
+    const auto *Constructor = Function.getPrimaryTemplate();
+    const auto *Accessor = Callee.getPrimaryTemplate();
+    return Constructor && Constructor->getIdentifier() &&
+           Constructor->getName() == "construct_record" && Accessor &&
+           Accessor->getIdentifier() && Accessor->getName() == "record_data" &&
+           Function.getDeclContext() == Callee.getDeclContext() &&
+           Callee.getNumParams() == 1 &&
+           Callee.getParamDecl(0)->hasAttr<LifetimeBoundAttr>() &&
+           Callee.getReturnType()->isPointerType();
+  }
+
   void instantiate(FunctionDecl &Callee, SourceLocation UseLoc) {
     if (&Callee == &Function || Callee.isInvalidDecl() || Callee.hasBody() ||
         Callee.isDependentContext() ||
@@ -10085,7 +10116,8 @@ public:
     if (auto *Callee = Call->getDirectCallee();
         Callee && (declaresCPythonReferenceAdoption(*Callee) ||
                    hasCPythonProofAnnotation(*Callee, "safe_cxx.cpython.bytes_view") ||
-                   hasCPythonProofAnnotation(*Callee, "safe_cxx.cpython.write_list")))
+                   hasCPythonProofAnnotation(*Callee, "safe_cxx.cpython.write_list") ||
+                   needsRecordRegionBody(*Callee)))
       instantiate(*Callee, Call->getExprLoc());
     return true;
   }
