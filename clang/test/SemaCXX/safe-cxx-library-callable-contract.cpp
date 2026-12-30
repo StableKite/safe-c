@@ -65,7 +65,7 @@ struct Counter {
 void refused(std::vector<Node> &v, Node init) {
   // The result is a reference into the argument the library assigns it to.
   (void)std::accumulate(v, init, [](const Node &acc, const Node &) -> const Node & { return acc.kids[0]; }); // expected-error {{a callable returning a reference or view handed to a library function is not allowed; the}}
-  (void)std::accumulate(v, init, child); // expected-error {{a callable returning a reference or view handed to a library function is not allowed; the}}
+  (void)std::accumulate(v, init, child); // expected-error {{a callable returning a reference or view handed to a library function is not allowed [SCX0136]}}
   // State that keeps a borrow from one call to the next.
   // The callable may change the element it borrowed, or the borrow is of
   // a copy that dies with the call, or the algorithm moves the elements.
@@ -129,7 +129,4 @@ void refusedViews() {
 
 // Safe C++ fix notes.
 // expected-note@19 {{return by value}}
-// expected-note@20 {{return by value}}
 // expected-note@24 {{keep an index or an owned copy}}
-// expected-note@25 {{keep an index or an owned copy}}
-// expected-note@26 {{keep an index or an owned copy}}

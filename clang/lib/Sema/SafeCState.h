@@ -140,6 +140,11 @@ public:
   /// written parameter pack is many parameters, and one template body many
   /// instantiations.
   llvm::StringSet<> SafeCXXRefused;
+  /// The function whose body Safe C++ is checking, and the refusals (rule,
+  /// text and fix) it has explained there: a repeat is reported without its
+  /// reason and fix.
+  const Decl *SafeCXXBody = nullptr;
+  llvm::StringSet<> SafeCXXExplained;
 
   /// Calls already reported as having no safe use.
   llvm::SmallVector<SourceLocation, 4> UnsafeCalls;
