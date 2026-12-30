@@ -39,6 +39,16 @@ def record_thread_probes(fixture, free_threaded):
     )
 
 
+def float_bytearray_probes(fixture):
+    return ((fixture.with_name("cpython-float-bytearray-probe.cpp"), (
+        (None, None),
+        *((f"TEST_BYTEARRAY_{variant}", ("SCX0050", "SCX0126")) for variant in (
+            "DETACHED", "UNSCALED_LIMIT", "BAD_GUARD", "FOREIGN_ALLOCATOR",
+            "SHIFTED_SOURCE", "WRONG_WIDTH", "WRONG_COUNT",
+        )),
+    )),)
+
+
 def matches_result(returncode, output, diagnostic):
     if diagnostic is None:
         return returncode == 0
@@ -54,6 +64,7 @@ def main():
     parser.add_argument("--list-lifetime", action="store_true")
     parser.add_argument("--record-construction", action="store_true")
     parser.add_argument("--record-thread", action="store_true")
+    parser.add_argument("--float-bytearray", action="store_true")
     args = parser.parse_args()
     is_free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     expected_version = (3, 15) if args.free_threaded else (3, 12)
@@ -121,6 +132,8 @@ def main():
             ))
     if args.record_thread:
         matrix.extend(record_thread_probes(fixture, is_free_threaded))
+    if args.float_bytearray:
+        matrix.extend(float_bytearray_probes(fixture))
     for source, probes in matrix:
         for mode, defines in (("full", []), ("limited", [limited])):
             for define, diagnostic in probes:
