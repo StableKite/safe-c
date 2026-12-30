@@ -7,6 +7,45 @@ import sys
 import sysconfig
 
 
+def record_thread_probes(fixture, free_threaded):
+    cast = ("SCX0050", "SCX0220")
+    weak = "an unproven CPython call or slot adapter"
+    attachment = "a CPython synchronization guard lacks a verified synchronous scope"
+    weak_cases = (
+        (("TEST_WRONG_WEAK_STATUS", weak), ("TEST_WRONG_WEAK_OUTPUT", weak))
+        if free_threaded else (("TEST_BORROWED_WEAK_TARGET", weak),)
+    )
+    return (
+        (fixture.with_name("cpython-record-owner-probe.cpp"), (
+            (None, None),
+            ("TEST_UNMARKED_ADDRESS", cast),
+            ("TEST_FOREIGN_ADDRESS", cast),
+            ("TEST_SIGNED_ADDRESS", cast),
+            ("TEST_EXTRA_ADDRESS_OPERATION", cast),
+            ("TEST_REVERSE_ADDRESS", cast),
+            ("TEST_MISSING_WEAK_ATTACHMENT", weak),
+            ("TEST_FOREIGN_WEAK_RECEIVER", weak),
+            *weak_cases,
+        )),
+        (fixture.with_name("cpython-thread-attach-probe.cpp"), (
+            (None, None),
+            ("TEST_FOREIGN_ATTACHMENT_TOKEN", attachment),
+            ("TEST_MISSING_ENSURE", attachment),
+            ("TEST_MISSING_RELEASE", attachment),
+            ("TEST_UNCHECKED_ATTACHMENT_CALL", "SCX0215"),
+            ("TEST_OPAQUE_ATTACHMENT_CALL", attachment),
+            ("TEST_ESCAPED_ATTACHMENT_CALL", "SCX0056"),
+        )),
+    )
+
+
+def matches_result(returncode, output, diagnostic):
+    if diagnostic is None:
+        return returncode == 0
+    required = (diagnostic,) if isinstance(diagnostic, str) else diagnostic
+    return returncode == 1 and all(needle in output for needle in required)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sdk", type=Path)
@@ -14,6 +53,7 @@ def main():
     parser.add_argument("--publication", action="store_true")
     parser.add_argument("--list-lifetime", action="store_true")
     parser.add_argument("--record-construction", action="store_true")
+    parser.add_argument("--record-thread", action="store_true")
     args = parser.parse_args()
     is_free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     expected_version = (3, 15) if args.free_threaded else (3, 12)
@@ -79,6 +119,8 @@ def main():
                 fixture.with_name(f"allocated-record-reference-{suffix}.cpp"),
                 ((None, diagnostic),),
             ))
+    if args.record_thread:
+        matrix.extend(record_thread_probes(fixture, is_free_threaded))
     for source, probes in matrix:
         for mode, defines in (("full", []), ("limited", [limited])):
             for define, diagnostic in probes:
@@ -87,12 +129,8 @@ def main():
                     command.append(f"-D{define}")
                 result = subprocess.run(command, capture_output=True, text=True, timeout=90)
                 output = result.stdout + result.stderr
-                if diagnostic:
-                    passed = result.returncode == 1 and diagnostic in output
-                else:
-                    passed = result.returncode == 0
                 case = f"{source.stem} {mode} {define or 'positive'}"
-                if not passed:
+                if not matches_result(result.returncode, output, diagnostic):
                     raise SystemExit(f"{case}: exit {result.returncode}\n{output}")
                 print(f"{case} PASS")
 

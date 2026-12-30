@@ -3590,7 +3590,9 @@ public:
   bool VisitCastExpr(CastExpr *E) {
     if (SigIgnCasts.contains(E))
       return true;
-    if (!isAllowedCast(E->getCastKind()))
+    const bool ProvenRecordIdentity = E->getCastKind() == CK_PointerToIntegral &&
+                                      ClosedCPythonReferenceOperations.contains(E);
+    if (!isAllowedCast(E->getCastKind()) && !ProvenRecordIdentity)
       ban(S, Rule::KindNotChecked, E->getBeginLoc(),
           ("the " + std::string(E->getCastKindName()) + " conversion").c_str(),
           "Safe C++ accepts only the conversions it can check");

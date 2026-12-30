@@ -201,7 +201,7 @@ enum class AdapterKind {
   NewExceptionType, NewDictionary, CopyDictionary, DictionaryItems, WriteDictionaryEntry,
   IsTypeReference,
   RetainRegistrationObject, RetainModuleName, PublishNamedMember, WriteNumber,
-  ReadNumber, CompactInteger, AcceptsBuiltin, RetainResult
+  ReadNumber, CompactInteger, AcceptsBuiltin, RetainResult, WeakReferenceTarget, NativeRecordAddress
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -235,6 +235,10 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::SystemError;
   if (hasMarker(Function, "safe_cxx.cpython.type_mro_reference"))
     return AdapterKind::TypeMROReference;
+  if (hasMarker(Function, "safe_cxx.cpython.native_record_address"))
+    return AdapterKind::NativeRecordAddress;
+  if (hasMarker(Function, "safe_cxx.cpython.weak_reference_target"))
+    return AdapterKind::WeakReferenceTarget;
   if (hasMarker(Function, "safe_cxx.cpython.owned_tuple_size"))
     return AdapterKind::OwnedTupleSize;
   if (hasMarker(Function, "safe_cxx.cpython.owned_tuple_item"))
@@ -612,6 +616,30 @@ const FieldDecl *threadDetachField(const CXXRecordDecl &Record) {
                  isCPythonPointer(Storage->getType(), Record.getASTContext().getSourceManager(), "_ts") ? Storage : nullptr;
 }
 
+bool threadAttachToken(QualType Type, const ASTContext &Ctx) {
+  const auto Tokens = Ctx.getTranslationUnitDecl()->lookup(
+      DeclarationName(&Ctx.Idents.get("PyGILState_STATE")));
+  for (const NamedDecl *Candidate : Tokens)
+    if (const auto *Alias = dyn_cast<TypedefNameDecl>(Candidate);
+        Alias && inCPythonHeaders(Ctx.getSourceManager(), Alias->getLocation(), "pystate.h") &&
+        Ctx.hasSameUnqualifiedType(Type, Alias->getUnderlyingType()))
+      return true;
+  return false;
+}
+
+const FieldDecl *threadAttachField(const CXXRecordDecl &Record) {
+  const auto *Storage = scopedResourceField(Record, "safe_cxx.cpython.thread_attach_scope");
+  if (!Storage || !Storage->getType().isConstQualified())
+    return nullptr;
+  const auto &Ctx = Record.getASTContext();
+  const auto *Init = dyn_cast<DeclRefExpr>(Storage->getInClassInitializer()->IgnoreParenImpCasts());
+  const auto *Unlocked = Init ? dyn_cast<EnumConstantDecl>(Init->getDecl()) : nullptr;
+  return Unlocked && Unlocked->getName() == "PyGILState_UNLOCKED" &&
+                 inCPythonHeaders(Ctx.getSourceManager(), Unlocked->getLocation(), "pystate.h") &&
+                 threadAttachToken(Storage->getType(), Ctx) &&
+                 Ctx.hasSameUnqualifiedType(Unlocked->getType(), Storage->getType()) ? Storage : nullptr;
+}
+
 const FieldDecl *objectLockField(const CXXRecordDecl &Record) {
   const auto *Storage = scopedResourceField(Record, "safe_cxx.cpython.object_lock_scope");
   const auto *Type = Storage ? Storage->getType()->getAsRecordDecl() : nullptr;
@@ -622,7 +650,8 @@ const FieldDecl *objectLockField(const CXXRecordDecl &Record) {
                  inCPythonHeaders(Ctx.getSourceManager(), Type->getLocation(), "critical_section.h") ? Storage : nullptr;
 }
 
-const CallExpr *saveThreadState(const CXXConstructorDecl &Ctor, const FieldDecl &Storage) {
+const CallExpr *saveThreadState(const CXXConstructorDecl &Ctor, const FieldDecl &Storage,
+                                bool Attach = false) {
   const ASTContext &Ctx = Ctor.getASTContext();
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Ctor.getBody());
   if (Ctor.getNumParams() != 0 || Ctor.getNumCtorInitializers() != 1 ||
@@ -630,16 +659,20 @@ const CallExpr *saveThreadState(const CXXConstructorDecl &Ctor, const FieldDecl 
     return nullptr;
   const auto *Init = *Ctor.init_begin();
   const auto *Save = Init->getMember() == &Storage ? directCall(Init->getInit()) : nullptr;
-  return Save && fromCPython(*Save, Ctx, "ceval.h") && Save->getNumArgs() == 0 &&
-                 Save->getDirectCallee()->getName() == "PyEval_SaveThread" &&
-                 isCPythonPointer(Save->getType(), Ctx.getSourceManager(), "_ts") ? Save : nullptr;
+  return Save && fromCPython(*Save, Ctx, Attach ? "pystate.h" : "ceval.h") &&
+                 Save->getNumArgs() == 0 && Save->getDirectCallee()->getName() ==
+                     (Attach ? "PyGILState_Ensure" : "PyEval_SaveThread") &&
+                 (Attach ? threadAttachToken(Save->getType(), Ctx) :
+                  isCPythonPointer(Save->getType(), Ctx.getSourceManager(), "_ts")) ? Save : nullptr;
 }
 
-const CallExpr *restoreThreadState(const CXXDestructorDecl &Dtor, const FieldDecl &Storage) {
+const CallExpr *restoreThreadState(const CXXDestructorDecl &Dtor, const FieldDecl &Storage,
+                                   bool Attach = false) {
   const auto *Body = dyn_cast_or_null<CompoundStmt>(Dtor.getBody());
   const auto *Restore = Body && Body->size() == 1 ? directCall(Body->body_front()) : nullptr;
-  return Restore && fromCPython(*Restore, Dtor.getASTContext(), "ceval.h") &&
-                 Restore->getNumArgs() == 1 && Restore->getDirectCallee()->getName() == "PyEval_RestoreThread" &&
+  return Restore && fromCPython(*Restore, Dtor.getASTContext(), Attach ? "pystate.h" : "ceval.h") &&
+                 Restore->getNumArgs() == 1 && Restore->getDirectCallee()->getName() ==
+                     (Attach ? "PyGILState_Release" : "PyEval_RestoreThread") &&
                  Restore->getType()->isVoidType() && namesStorage(Restore->getArg(0), Storage) ? Restore : nullptr;
 }
 
@@ -679,15 +712,16 @@ std::optional<ScopedResourceMembers> scopedResourceMembers(const CXXRecordDecl &
   return Members;
 }
 
-std::optional<ThreadDetachOperations> verifyThreadDetachMembers(const CXXRecordDecl &Record) {
-  const auto *Storage = threadDetachField(Record);
-  if (!Storage || !isNullLiteral(Storage->getInClassInitializer()))
+std::optional<ThreadDetachOperations> verifyThreadScopeMembers(const CXXRecordDecl &Record,
+                                                                bool Attach) {
+  const auto *Storage = Attach ? threadAttachField(Record) : threadDetachField(Record);
+  if (!Storage || (!Attach && !isNullLiteral(Storage->getInClassInitializer())))
     return std::nullopt;
   const auto Members = scopedResourceMembers(*Record.getDefinition(), *Storage);
   if (!Members)
     return std::nullopt;
-  const auto *Save = saveThreadState(*Members->Constructor, *Storage);
-  const auto *Restore = restoreThreadState(*Members->Destructor, *Storage);
+  const auto *Save = saveThreadState(*Members->Constructor, *Storage, Attach);
+  const auto *Restore = restoreThreadState(*Members->Destructor, *Storage, Attach);
   if (!Save || !Restore)
     return std::nullopt;
   return ThreadDetachOperations{Members->Constructor, Save, Restore};
@@ -704,9 +738,10 @@ const VarDecl *returnedCallable(const Stmt *Item) {
   return Call && Call->getNumArgs() == 0 ? directVariable(Call->getCallee()) : nullptr;
 }
 
-bool returnsDetachedInvocation(const FunctionDecl &Fn, const Stmt *Item) {
-  if (!hasMarker(Fn, "safe_cxx.cpython.public_detached_call"))
-    return Fn.getNumParams() == 1 && returnedCallable(Item) == Fn.getParamDecl(0);
+bool returnsThreadInvocation(const FunctionDecl &Fn, const Stmt *Item, bool Attach) {
+  if (!hasMarker(Fn, Attach ? "safe_cxx.cpython.public_attached_call" :
+                              "safe_cxx.cpython.public_detached_call"))
+    return !Attach && Fn.getNumParams() == 1 && returnedCallable(Item) == Fn.getParamDecl(0);
   if (!Fn.getNumParams() || !Fn.getParamDecl(0)->hasAttr<NoEscapeAttr>())
     return false;
   const auto *Return = dyn_cast<ReturnStmt>(Item);
@@ -739,8 +774,9 @@ bool returnsDetachedInvocation(const FunctionDecl &Fn, const Stmt *Item) {
   return true;
 }
 
-std::optional<ThreadDetachOperations> scopedThreadDetach(const CXXRecordDecl &Record) {
-  const auto Operations = verifyThreadDetachMembers(Record);
+std::optional<ThreadDetachOperations> scopedThreadOperation(const CXXRecordDecl &Record,
+                                                             bool Attach) {
+  const auto Operations = verifyThreadScopeMembers(Record, Attach);
   const auto *Function = dyn_cast<FunctionDecl>(Record.getDeclContext());
   const auto *Body = Function ? dyn_cast_or_null<CompoundStmt>(Function->getBody()) : nullptr;
   if (!Operations || !Body || Body->size() != 3)
@@ -759,7 +795,7 @@ std::optional<ThreadDetachOperations> scopedThreadDetach(const CXXRecordDecl &Re
       Init->getConstructor()->getCanonicalDecl() != Operations->Constructor->getCanonicalDecl()))
     return std::nullopt;
 
-  return returnsDetachedInvocation(*Function, Items[2]) ? Operations : std::nullopt;
+  return returnsThreadInvocation(*Function, Items[2], Attach) ? Operations : std::nullopt;
 }
 
 bool namesParameterStorage(const Expr *Value, const FieldDecl &Storage,
@@ -3668,7 +3704,8 @@ public:
 
   bool VisitCXXRecordDecl(CXXRecordDecl *Record) {
     if (Record->isThisDeclarationADefinition() &&
-        hasMarker(*Record, "safe_cxx.cpython.thread_detach_scope"))
+        (hasMarker(*Record, "safe_cxx.cpython.thread_detach_scope") ||
+         hasMarker(*Record, "safe_cxx.cpython.thread_attach_scope")))
       ThreadDetachScopes.push_back(Record);
     if (Record->isThisDeclarationADefinition() &&
         hasMarker(*Record, "safe_cxx.cpython.object_lock_scope"))
@@ -3853,7 +3890,7 @@ public:
       if (!hasProvenBufferExport(*Record))
         Invalid.push_back(Record);
     for (const CXXRecordDecl *Record : ThreadDetachScopes)
-      if (!scopedThreadDetach(*Record))
+      if (!scopedThreadOperation(*Record, hasMarker(*Record, "safe_cxx.cpython.thread_attach_scope")))
         Invalid.push_back(Record);
     for (const CXXRecordDecl *Record : ObjectLockScopes) {
       llvm::SmallPtrSet<const Expr *, 8> Operations;
@@ -5088,6 +5125,104 @@ static bool proveIsTypeReference(const FunctionDecl &Fn, const CompoundStmt &Bod
   Operations.insert(Attached);
   Operations.insert(Read);
   Operations.insert(Check);
+  return true;
+}
+
+static bool proveNativeRecordAddress(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                     llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  if (Fn.getNumParams() != 1 || Body.size() != 1)
+    return false;
+  const auto *Input = Fn.getParamDecl(0);
+  const QualType Source = Input->getType();
+  const QualType Result = Fn.getReturnType();
+  const ASTContext &Ctx = Fn.getASTContext();
+  if (!Source->isPointerType() || !Source->getPointeeType()->isVoidType() ||
+      !Source->getPointeeType().isConstQualified() || Source->getPointeeType().isVolatileQualified() ||
+      !Result->isUnsignedIntegerType() || Ctx.getTypeSize(Source) != Ctx.getTypeSize(Result))
+    return false;
+  const auto *Return = returnedValue(Body.body_front());
+  const auto *Convert = Return ? dyn_cast<CXXReinterpretCastExpr>(Return->IgnoreParenImpCasts()) : nullptr;
+  if (!Convert || Convert->getCastKind() != CK_PointerToIntegral ||
+      !Ctx.hasSameType(Convert->getType(), Result) || directVariable(Convert->getSubExpr()) != Input)
+    return false;
+  // This exposes an integer identity; a conversion back to a pointer is never part of the proof.
+  Operations.insert(Convert);
+  return true;
+}
+
+static bool proveWeakReferenceTarget(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                     llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  if (Fn.getNumParams() != 1 || (Body.size() != 4 && Body.size() != 5))
+    return false;
+  const auto *Input = Fn.getParamDecl(0);
+  const QualType InputType = Input->getType().getNonReferenceType();
+  const auto *Owner = Fn.getReturnType()->getAsCXXRecordDecl();
+  if (!Input->getType()->isLValueReferenceType() || !InputType.isConstQualified() ||
+      InputType.isVolatileQualified() || !Owner || !isProvenOwner(*Owner) ||
+      !Ctx.hasSameUnqualifiedType(InputType, Fn.getReturnType()))
+    return false;
+
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Target = localVariable(Items[1]);
+  if (!Attached || !Target || !isCPythonPointer(Target->getType(), SM, "_object"))
+    return false;
+  const QualType Claim = Target->getType();
+  const auto *Result = returnedClaimConstruction(Body.body_back());
+  if (!Result || Result->getNumArgs() != 1 ||
+      !Ctx.hasSameType(Result->getType(), Fn.getReturnType()) ||
+      ownerMethod(*Result->getConstructor(), Claim) != OwnerMethod::Adopt)
+    return false;
+
+  llvm::SmallPtrSet<const Expr *, 8> Verified;
+  const CallExpr *Lookup = nullptr;
+  if (Body.size() == 4) {
+    const auto *Status = dyn_cast_or_null<BinaryOperator>(returnsEmptyReferenceOn(Items[2], Fn));
+    Lookup = Status ? directCall(Status->getLHS()) : nullptr;
+    if (!Lookup || Status->getOpcode() != BO_NE || !isInteger(Status->getRHS(), 1) ||
+        !fromCPython(*Lookup, Ctx, "weakrefobject.h") ||
+        Lookup->getDirectCallee()->getName() != "PyWeakref_GetRef" || Lookup->getNumArgs() != 2 ||
+        !isNullLiteral(Target->getInit()) || !Ctx.hasSameType(Lookup->getType(), Ctx.IntTy) ||
+        directVariable(Result->getArg(0)) != Target)
+      return false;
+    const auto *Output = addressExpression(Lookup->getArg(1));
+    if (!Output || directVariable(Output->getSubExpr()) != Target ||
+        !Ctx.hasSameType(Output->getType(), Ctx.getPointerType(Claim)))
+      return false;
+    Verified.insert(Output);
+  } else {
+    // The borrowed accessor is valid only for the legacy, GIL-protected SDK.
+    // Modern SDKs have the independent strong-reference entry point.
+    const auto StrongAPI = Ctx.getTranslationUnitDecl()->lookup(
+        DeclarationName(&Ctx.Idents.get("PyWeakref_GetRef")));
+    for (const NamedDecl *Decl : StrongAPI)
+      if (inCPythonHeaders(SM, Decl->getLocation(), "weakrefobject.h"))
+        return false;
+    Lookup = directCall(Target->getInit());
+    const auto *Null = emptyReferenceGuard(Items[2], Fn);
+    const auto *None = directCall(returnsEmptyReferenceOn(Items[3], Fn));
+    const auto *Retain = directCall(Result->getArg(0));
+    if (!Lookup || !fromCPython(*Lookup, Ctx, "weakrefobject.h") ||
+        Lookup->getDirectCallee()->getName() != "PyWeakref_GetObject" || Lookup->getNumArgs() != 1 ||
+        !Ctx.hasSameType(Lookup->getType(), Claim) ||
+        !Null || directVariable(Null->getLHS()) != Target ||
+        !None || !fromCPython(*None, Ctx, "object.h") ||
+        None->getDirectCallee()->getName() != "Py_IsNone" || None->getNumArgs() != 1 ||
+        directVariable(None->getArg(0)) != Target ||
+        !Retain || operation(Retain, Ctx) != Operation::Retain ||
+        Retain->getNumArgs() != 1 || directVariable(Retain->getArg(0)) != Target)
+      return false;
+    Verified.insert(None);
+    Verified.insert(Retain);
+  }
+  const auto *Read = readOwnedReference(Lookup->getArg(0), Input, Owner, Claim);
+  if (!Read)
+    return false;
+  Operations.insert(Verified.begin(), Verified.end());
+  const Expr *Proved[] = {Attached, Read, Lookup, Result};
+  Operations.insert(std::begin(Proved), std::end(Proved));
   return true;
 }
 
@@ -7528,6 +7663,10 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveNativeErrorMessage(Function, *Body, Operations);
   if (Kind == AdapterKind::TypeMROReference)
     return proveTypeMROReference(Function, *Body, Operations);
+  if (Kind == AdapterKind::NativeRecordAddress)
+    return proveNativeRecordAddress(Function, *Body, Operations);
+  if (Kind == AdapterKind::WeakReferenceTarget)
+    return proveWeakReferenceTarget(Function, *Body, Operations);
   if (Kind == AdapterKind::OwnedTupleSize || Kind == AdapterKind::OwnedTupleItem)
     return proveOwnedTupleAccess(Function, *Body, Kind, Operations);
   if (Kind == AdapterKind::IsTypeReference)
@@ -7607,6 +7746,8 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::SystemError:
   case AdapterKind::NativeErrorMessage:
   case AdapterKind::TypeMROReference:
+  case AdapterKind::NativeRecordAddress:
+  case AdapterKind::WeakReferenceTarget:
   case AdapterKind::OwnedTupleSize:
   case AdapterKind::OwnedTupleItem:
   case AdapterKind::NewExceptionType:
@@ -9784,7 +9925,8 @@ void collectClosedReferenceOperations(
     const auto *Record = Statement && Statement->isSingleDecl()
                              ? dyn_cast<CXXRecordDecl>(Statement->getSingleDecl()) : nullptr;
     if (Record)
-      if (const auto Scope = scopedThreadDetach(*Record)) {
+      if (const auto Scope = scopedThreadOperation(
+              *Record, hasMarker(*Record, "safe_cxx.cpython.thread_attach_scope"))) {
         Out.insert(Scope->Save);
         Out.insert(Scope->Restore);
       }
@@ -9814,14 +9956,16 @@ void collectClosedReferenceOperations(
       if (Proved)
         Out.insert(Operations.begin(), Operations.end());
     }
-    if (const auto *Storage = threadDetachField(*Method->getParent())) {
+    const bool Attach = hasMarker(*Method->getParent(), "safe_cxx.cpython.thread_attach_scope");
+    if (const auto *Storage = Attach ? threadAttachField(*Method->getParent()) :
+                                      threadDetachField(*Method->getParent())) {
       // Local class members can be checked before the enclosing function is
       // complete. Its stack scope and paired operations are checked at TU end.
       if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(Method)) {
-        if (const auto *Save = saveThreadState(*Ctor, *Storage))
+        if (const auto *Save = saveThreadState(*Ctor, *Storage, Attach))
           Out.insert(Save);
       } else if (const auto *Dtor = dyn_cast<CXXDestructorDecl>(Method)) {
-        if (const auto *Restore = restoreThreadState(*Dtor, *Storage))
+        if (const auto *Restore = restoreThreadState(*Dtor, *Storage, Attach))
           Out.insert(Restore);
       }
     }
@@ -9859,6 +10003,10 @@ namespace {
 
 bool isPublicDetachCall(const FunctionDecl *Fn) {
   return Fn && hasMarker(*Fn, "safe_cxx.cpython.public_detached_call");
+}
+
+bool isPublicAttachCall(const FunctionDecl *Fn) {
+  return Fn && hasMarker(*Fn, "safe_cxx.cpython.public_attached_call");
 }
 
 bool isNativeProofFactory(const FunctionDecl *Fn) {
@@ -9941,7 +10089,7 @@ public:
   void trust(const FunctionDecl *Fn) { Proven.insert(Fn); }
 
   bool check(const FunctionDecl *Fn) {
-    if (!Fn || Fn->isDependentContext() || isPublicDetachCall(Fn) ||
+    if (!Fn || Fn->isDependentContext() || isPublicDetachCall(Fn) || isPublicAttachCall(Fn) ||
         inCPythonHeaders(Fn->getASTContext().getSourceManager(), Fn->getLocation()))
       return false;
     if (Fn->getBuiltinID())
@@ -10022,7 +10170,8 @@ public:
 
   bool VisitCallExpr(const CallExpr *Call) {
     const auto *Adapter = Call->getDirectCallee();
-    if (!isPublicDetachCall(Adapter) && !isNativeProofFactory(Adapter))
+    const bool Attach = isPublicAttachCall(Adapter);
+    if (!Attach && !isPublicDetachCall(Adapter) && !isNativeProofFactory(Adapter))
       return true;
     DirectCalls.insert(Call->getCallee()->IgnoreParenImpCasts());
     if (isNativeProofFactory(Adapter)) {
@@ -10053,7 +10202,8 @@ public:
       if (const auto *Target = nativeProofTarget(Call->getArg(I)->getType()))
         Effects.trust(Target);
     if ((!Result->isVoidType() && !Result->isArithmeticType() && !Result->isEnumeralType()) ||
-        !Guard || !scopedThreadDetach(*Guard) || !Effects.check(Callable))
+        !Guard || !scopedThreadOperation(*Guard, Attach) ||
+        (Attach ? (!Callable || !Callable->getDefinition()) : !Effects.check(Callable)))
       Invalid.push_back(Lambda ? static_cast<const Decl *>(Lambda->getLambdaClass()) :
                         Guard ? static_cast<const Decl *>(Guard) : Adapter);
     return true;
@@ -10061,7 +10211,7 @@ public:
 
   bool VisitDeclRefExpr(const DeclRefExpr *Reference) {
     const auto *Fn = dyn_cast<FunctionDecl>(Reference->getDecl());
-    if (isPublicDetachCall(Fn) || isNativeProofFactory(Fn))
+    if (isPublicDetachCall(Fn) || isPublicAttachCall(Fn) || isNativeProofFactory(Fn))
       References.emplace_back(Reference, Fn);
     return true;
   }
