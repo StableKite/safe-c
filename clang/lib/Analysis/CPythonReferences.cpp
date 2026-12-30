@@ -193,7 +193,7 @@ enum class AdapterKind {
   DeallocEntry, ErrorIndicator, NativeErrorMessage, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError, PublishExportNames,
   IsNone, IsExactInt, IsExactTuple, AsDouble, AsInt64, SequenceSize, SequenceItem, ReadCharacter, UnicodeType, UTF8View, UTF8CString, WriteUTF8, WriteUTF16, MakeBytes, MakeFloatByteArray, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
-  ObjectModuleReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean,
+  ObjectModuleReference, RegisteredBaseModule, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean,
   IntegerType, IndexReference,
   EncodeUnicode, SequenceSnapshot, BytesReference, WriteBytes, WriteList,
   ReadNamedAttribute, WriteNamedAttribute, WriteFilesystemUTF8, TypeMROReference, SystemError,
@@ -225,6 +225,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::ConstructorError;
   if (hasMarker(Function, "safe_cxx.cpython.type_module_reference"))
     return AdapterKind::TypeModuleReference;
+  if (hasMarker(Function, "safe_cxx.cpython.registered_base_module"))
+    return AdapterKind::RegisteredBaseModule;
   if (hasMarker(Function, "safe_cxx.cpython.object_module_reference"))
     return AdapterKind::ObjectModuleReference;
   if (hasMarker(Function, "safe_cxx.cpython.set_type_attribute"))
@@ -5343,6 +5345,84 @@ static bool proveTypeModuleReference(const FunctionDecl &Fn, const CompoundStmt 
   return true;
 }
 
+static bool proveRegisteredBaseModule(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                       llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const SourceManager &SM = Ctx.getSourceManager();
+  const auto *Owner = Fn.getReturnType()->getAsCXXRecordDecl();
+  if (!Owner || !isProvenOwner(*Owner) || Body.size() != 6 || Fn.getNumParams() != 1)
+    return false;
+  const auto *Base = Fn.getParamDecl(0);
+  const auto *Reference = Base->getType()->getAs<LValueReferenceType>();
+  if (!Reference || !Reference->getPointeeType().isConstQualified() ||
+      !Ctx.hasSameUnqualifiedType(Reference->getPointeeType(), Fn.getReturnType()))
+    return false;
+
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Check = directCall(negatedOperand(returnsEmptyReferenceOn(Items[1], Fn)));
+  const auto *CheckFn = Check ? Check->getDirectCallee() : nullptr;
+  const auto *Module = localVariable(Items[2]);
+  if (!Attached || !CheckFn || Check->getNumArgs() != 1 || directVariable(Check->getArg(0)) != Base ||
+      adapterKind(*CheckFn) != AdapterKind::IsTypeReference || !hasProvenCPythonAdapter(*CheckFn) ||
+      !Module || !Module->getInit() || !Ctx.hasSameType(Module->getType(), Fn.getReturnType()))
+    return false;
+  const auto *Lookup = directCall(Module->getInit()->IgnoreImplicit());
+  const auto *LookupFn = Lookup ? Lookup->getDirectCallee() : nullptr;
+  const auto *TypeCast = Lookup && Lookup->getNumArgs() == 1
+                            ? dyn_cast<CXXReinterpretCastExpr>(Lookup->getArg(0)->IgnoreParenImpCasts()) : nullptr;
+  const auto *BaseRead = TypeCast ? directCall(TypeCast->getSubExpr()) : nullptr;
+  if (!LookupFn || !TypeCast || !BaseRead || adapterKind(*LookupFn) != AdapterKind::TypeModuleReference ||
+      !hasProvenCPythonAdapter(*LookupFn) || !isCPythonPointer(TypeCast->getType(), SM, "_typeobject") ||
+      !isCPythonPointer(BaseRead->getType(), SM, "_object") ||
+      !readOwnedReference(BaseRead, Base, Owner, BaseRead->getType()))
+    return false;
+
+  const auto *Missing = dyn_cast<IfStmt>(Items[3]);
+  const auto *Null = dyn_cast_or_null<BinaryOperator>(simpleGuardCondition(Missing));
+  const auto *Failure = Missing ? dyn_cast<CompoundStmt>(Missing->getThen()) : nullptr;
+  const auto *Clear = Failure && Failure->size() == 2 ? directCall(Failure->body_front()) : nullptr;
+  const auto *ClearFn = Clear ? Clear->getDirectCallee() : nullptr;
+  const auto *Empty = Clear ? returnedClaimConstruction(Failure->body_back()) : nullptr;
+  if (!Null || Null->getOpcode() != BO_EQ || !isNullLiteral(Null->getRHS()) ||
+      !readOwnedReference(Null->getLHS(), Module, Owner, BaseRead->getType()) ||
+      !ClearFn || Clear->getNumArgs() != 0 || !Clear->getType()->isVoidType() ||
+      adapterKind(*ClearFn) != AdapterKind::ErrorIndicator || !hasProvenCPythonAdapter(*ClearFn) ||
+      !Empty || Empty->getNumArgs() != 1 || !isNullLiteral(Empty->getArg(0)) ||
+      !Ctx.hasSameType(Empty->getType(), Fn.getReturnType()))
+    return false;
+
+  const auto *Identity = dyn_cast_or_null<BinaryOperator>(returnsEmptyReferenceOn(Items[4], Fn));
+  const auto *ReadDefinition = Identity ? directCall(Identity->getLHS()) : nullptr;
+  const auto *ExpectedAddress = Identity ? addressExpression(Identity->getRHS()) : nullptr;
+  const auto *Expected = ExpectedAddress ? directVariable(ExpectedAddress->getSubExpr()) : nullptr;
+  if (!Identity || Identity->getOpcode() != BO_NE || !ReadDefinition ||
+      !fromCPython(*ReadDefinition, Ctx, "moduleobject.h") ||
+      ReadDefinition->getDirectCallee()->getName() != "PyModule_GetDef" || ReadDefinition->getNumArgs() != 1 ||
+      !readOwnedReference(ReadDefinition->getArg(0), Module, Owner, BaseRead->getType()) ||
+      !isCPythonPointer(ReadDefinition->getType(), SM, "PyModuleDef") || !Expected ||
+      !Ctx.hasSameType(ExpectedAddress->getType(), ReadDefinition->getType()) ||
+      !Expected->hasGlobalStorage() || Expected->isLocalVarDecl() || Expected->getTLSKind() != VarDecl::TLS_None ||
+      !Expected->getIdentifier() || Expected->getName() != "skbind_module" ||
+      !hasMarker(*Expected, "safe_cxx.cpython.static_table"))
+    return false;
+
+  const auto *Result = returnedValue(Body.body_back());
+  const auto *Move = Result ? dyn_cast<CXXConstructExpr>(Result->IgnoreImplicit()) : nullptr;
+  const auto *Returned = Move && Move->getNumArgs() == 1 && Move->getConstructor()->isMoveConstructor() &&
+                                 Ctx.hasSameType(Move->getType(), Fn.getReturnType()) ? Move->getArg(0) : Result;
+  if (!Returned || directVariable(Returned) != Module)
+    return false;
+
+  // The cast follows the successful type predicate and the definition query
+  // uses the strong module returned by the SDK. Neither borrowed pointer escapes.
+  Operations.insert(Attached);
+  Operations.insert(TypeCast);
+  Operations.insert(ReadDefinition);
+  Operations.insert(ExpectedAddress);
+  return true;
+}
+
 static bool proveObjectModuleReference(const FunctionDecl &Fn, const CompoundStmt &Body,
                                        llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const ASTContext &Ctx = Fn.getASTContext();
@@ -7698,6 +7778,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveIsTypeReference(Function, *Body, Operations);
   if (Kind == AdapterKind::TypeModuleReference)
     return proveTypeModuleReference(Function, *Body, Operations);
+  if (Kind == AdapterKind::RegisteredBaseModule)
+    return proveRegisteredBaseModule(Function, *Body, Operations);
   if (Kind == AdapterKind::ObjectModuleReference)
     return proveObjectModuleReference(Function, *Body, Operations);
   if (Kind == AdapterKind::ReferenceBorrow)
@@ -7784,6 +7866,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::IsTypeReference:
   case AdapterKind::TypeModuleReference:
   case AdapterKind::ObjectModuleReference:
+  case AdapterKind::RegisteredBaseModule:
   case AdapterKind::ReferenceBorrow:
     // These helpers do not transfer the caller's claim. The ordinary call and
     // lifetime checks still apply to the validated interface.
