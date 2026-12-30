@@ -65,6 +65,7 @@ def main():
     parser.add_argument("--record-construction", action="store_true")
     parser.add_argument("--record-thread", action="store_true")
     parser.add_argument("--float-bytearray", action="store_true")
+    parser.add_argument("--registered-base-module", action="store_true")
     args = parser.parse_args()
     is_free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     expected_version = (3, 15) if args.free_threaded else (3, 12)
@@ -134,6 +135,14 @@ def main():
         matrix.extend(record_thread_probes(fixture, is_free_threaded))
     if args.float_bytearray:
         matrix.extend(float_bytearray_probes(fixture))
+    if args.registered_base_module and not is_free_threaded:
+        rejected = ("PyModule_GetDef", "SCX0028")
+        matrix.append((fixture.with_name("cpython-registered-base-module-probe.cpp"), (
+            (None, None),
+            ("TEST_BASE_MODULE_NO_ATTACHMENT", rejected),
+            ("TEST_BASE_MODULE_UNCHECKED_TYPE", rejected),
+            ("TEST_BASE_MODULE_WRONG_DEFINITION", rejected),
+        )))
     for source, probes in matrix:
         for mode, defines in (("full", []), ("limited", [limited])):
             for define, diagnostic in probes:
