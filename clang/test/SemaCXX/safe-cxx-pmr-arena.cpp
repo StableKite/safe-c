@@ -210,10 +210,10 @@ void swapAcross(std::pmr::vector<int> &out) {
   std::pmr::vector<int> x(&a1);
   std::pmr::vector<int> y(&a2);
   x.swap(y); // expected-error {{these std::pmr containers may be on different memory resources; swappi}}
-  std::swap(x, y); // expected-error {{these std::pmr containers may be on different memory resources; swappi}}
+  std::swap(x, y); // expected-error {{these std::pmr containers may be on different memory resources [SCX0212]}}
   std::pmr::vector<int> d;
-  d.swap(x); // expected-error {{these std::pmr containers may be on different memory resources; swappi}}
-  out.swap(d); // expected-error {{these std::pmr containers may be on different memory resources; swappi}}
+  d.swap(x); // expected-error {{these std::pmr containers may be on different memory resources [SCX0212]}}
+  out.swap(d); // expected-error {{these std::pmr containers may be on different memory resources [SCX0212]}}
 }
 
 void spliceAcross() {

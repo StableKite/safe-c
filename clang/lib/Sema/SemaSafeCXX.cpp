@@ -48,6 +48,7 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -224,9 +225,9 @@ void clang::SafeCXXRefuse(Sema &S, SourceLocation Loc, SafeCXXRule R,
            .insert(std::to_string(Loc.getRawEncoding()) + Code + Text)
            .second)
     return;
-  S.Diag(Loc, diag::err_safe_cxx_rule) << Text << Code;
   SmallVector<StringRef, 4> Notes;
   StringRef(T.Notes).split(Notes, '\n', -1, /*KeepEmpty=*/false);
+  SmallVector<std::pair<SourceLocation, std::string>, 4> Shown;
   bool First = true;
   for (unsigned I = 0; I < Notes.size(); ++I) {
     StringRef N = Notes[I];
@@ -247,8 +248,27 @@ void clang::SafeCXXRefuse(Sema &S, SourceLocation Loc, SafeCXXRule R,
     SourceLocation L = I < NoteLocs.size() && NoteLocs[I].isValid()
                            ? NoteLocs[I]
                            : Loc;
-    S.Diag(L, diag::note_safe_cxx_fix) << fillRule(N, Args);
+    Shown.emplace_back(L, fillRule(N, Args));
   }
+  // A function that breaks one rule many times gets the reason and the fix
+  // once. A later refusal with the same words keeps its error, so every place
+  // is still reported, but only up to the reason. A note at a place of its
+  // own (where the borrow began) differs each time and is kept.
+  bool Again = false;
+  if (S.safeC().SafeCXXBody) {
+    std::string Key = Code + Text;
+    for (const auto &[L, N] : Shown)
+      if (L == Loc)
+        Key += "\n" + N;
+    Again = !S.safeC().SafeCXXExplained.insert(Key).second;
+  }
+  StringRef Said = Text;
+  if (Again)
+    Said = Said.split(';').first;
+  S.Diag(Loc, diag::err_safe_cxx_rule) << Said << Code;
+  for (const auto &[L, N] : Shown)
+    if (!Again || L != Loc)
+      S.Diag(L, diag::note_safe_cxx_fix) << N;
 }
 
 static void refuse(Sema &S, SourceLocation Loc, Rule R,
@@ -10032,6 +10052,9 @@ void clang::SafeCXXCheckFileScopeAsm(Sema &S, SourceLocation Loc) {
 
 void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
                                  AnalysisDeclContext &AC) {
+  // Each function explains a rule once (SafeCXXRefuse).
+  llvm::SaveAndRestore InBody(S.safeC().SafeCXXBody, D);
+  S.safeC().SafeCXXExplained.clear();
   // Its body is only asm, so nothing makes it return.
   if (D->hasAttr<NakedAttr>() && !isTrusted(S, D->getLocation()) &&
       !isSuppressed(D))

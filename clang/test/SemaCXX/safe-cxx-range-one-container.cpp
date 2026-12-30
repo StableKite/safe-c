@@ -115,7 +115,7 @@ struct DerivedEnd : std::deque<int> {
 void derivedEnd() {
   DerivedEnd t;
   std::ranges::fill(t, 7); // expected-error {{this class's begin() and end() may come from different containers; a loop from one to the}}
-  for (int &x : t) // expected-error {{this class's begin() and end() may come from different containers; a loop from one to the}}
+  for (int &x : t) // expected-error {{this class's begin() and end() may come from different containers [SCX0037]}}
     x = 7;
 }
 
@@ -169,7 +169,5 @@ void ok() {
 // expected-note@39 {{or use that member as the range}}
 // expected-note@51 {{forward begin() and end() (and size() or data(), if any) to one member}}
 // expected-note@51 {{or use that member as the range}}
-// expected-note@52 {{forward begin() and end() (and size() or data(), if any) to one member}}
-// expected-note@52 {{or use that member as the range}}
 // expected-note@79 {{forward begin() and end() (and size() or data(), if any) to one member}}
 // expected-note@79 {{or use that member as the range}}

@@ -131,14 +131,13 @@ int unmarked(const lib::Unmarked &u, const lib::UnmarkedUsing &w) {
   return lib::unmarked_fn(1) + // expected-error {{'unmarked_fn' is not on the Safe C++ library list; the checker does not know what it}}
          u.get() +             // expected-error {{'get' is not on the Safe C++ library list; the checker does not know what it keeps,}}
          lib::Unmarked::make() + // expected-error {{'make' is not on the Safe C++ library list; the checker does not know what it keeps,}}
-         w.get(); // expected-error {{'get' is not on the Safe C++ library list; the checker does not know what it keeps,}}
+         w.get(); // expected-error {{'get' is not on the Safe C++ library list [SCX0028]}}
 }
 
 // Safe C++ fix notes.
 // expected-note@20 {{describe 'lib::unmarked_fn' in an API notes file next to the library's headers, and compile with -fapinotes}}
 // expected-note@21 {{describe 'lib::Unmarked' in an API notes file next to the library's headers, and compile with -fapinotes}}
 // expected-note@22 {{describe 'lib::Unmarked' in an API notes file next to the library's headers, and compile with -fapinotes}}
-// expected-note@23 {{describe 'lib::Unmarked' in an API notes file next to the library's headers, and compile with -fapinotes}}
 
 // Safe C++ fix notes.
 // expected-note@6 {{use a range-for loop, an index or a method that returns a reference}}
