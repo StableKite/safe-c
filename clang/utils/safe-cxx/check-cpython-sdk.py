@@ -66,6 +66,7 @@ def main():
     parser.add_argument("--record-thread", action="store_true")
     parser.add_argument("--float-bytearray", action="store_true")
     parser.add_argument("--registered-base-module", action="store_true")
+    parser.add_argument("--owned-record-claims", action="store_true")
     args = parser.parse_args()
     is_free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     expected_version = (3, 15) if args.free_threaded else (3, 12)
@@ -142,6 +143,19 @@ def main():
             ("TEST_BASE_MODULE_NO_ATTACHMENT", rejected),
             ("TEST_BASE_MODULE_UNCHECKED_TYPE", rejected),
             ("TEST_BASE_MODULE_WRONG_DEFINITION", rejected),
+        )))
+    if args.owned_record_claims:
+        matrix.append((fixture.with_name("cpython-owned-record-claims-probe.cpp"), (
+            (None, None),
+            ("TEST_WEAK_NO_ATTACHMENT", ("new_weak_reference", "SCX0028")),
+            ("TEST_WEAK_UNCHECKED_NULL", ("new_weak_reference", "SCX0028")),
+            ("TEST_WEAK_WRONG_SOURCE", ("new_weak_reference", "SCX0028")),
+            ("TEST_WEAK_WITH_CALLBACK", ("new_weak_reference", "SCX0028")),
+            ("TEST_WEAK_BORROWED", ("new_weak_reference", "SCX0028")),
+            ("TEST_REPLACE_BORROWED", ("replace_owned_reference", "SCX0028")),
+            ("TEST_MONITOR_UNMARKED", ("Reference take", "SCX0168")),
+            ("TEST_MONITOR_UNLOCKED", ("Reference take", "SCX0168")),
+            ("TEST_MONITOR_BORROWED", ("Reference take", "SCX0168")),
         )))
     for source, probes in matrix:
         for mode, defines in (("full", []), ("limited", [limited])):

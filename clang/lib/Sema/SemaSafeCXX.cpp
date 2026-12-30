@@ -10074,6 +10074,90 @@ bool hasCPythonProofAnnotation(const FunctionDecl &Function, StringRef Name) {
   return false;
 }
 
+// These monitor results carry independently owned CPython references. The
+// proof is local to this return boundary; the result's Send status is unchanged.
+bool isOwnedCPythonMonitorResult(const Expr *Result, QualType Type,
+                                const ASTContext &Ctx) {
+  if (!Result || !Ctx.hasSameType(Result->getType(), Type) ||
+      Type.hasQualifiers() || !Type->isRecordType())
+    return false;
+  const auto *Record = Type->getAsCXXRecordDecl();
+  if (!Record || !Record->getDefinition() ||
+      !safe_cxx::cpython::hasProvenScopedReferenceOperations(*Record))
+    return false;
+
+  Result = Result->IgnoreImplicit();
+  if (const auto *Cast = dyn_cast<CXXFunctionalCastExpr>(Result);
+      Cast && Cast->getCastKind() == CK_ConstructorConversion)
+    Result = Cast->getSubExpr()->IgnoreImplicit();
+  if (const auto *Init = dyn_cast<CXXConstructExpr>(Result)) {
+    const auto *Ctor = Init->getConstructor();
+    return Ctor->getParent()->getCanonicalDecl() == Record->getCanonicalDecl() &&
+           (safe_cxx::cpython::isProvenEmptyOwnerInitialization(*Init) ||
+            (Ctor->isMoveConstructor() &&
+             safe_cxx::cpython::isProvenReferenceMember(*Ctor)));
+  }
+  const auto *Call = dyn_cast<CallExpr>(Result);
+  const auto *Callee = Call ? Call->getDirectCallee() : nullptr;
+  return Callee && Ctx.hasSameType(Callee->getReturnType(), Type) &&
+         (hasCPythonProofAnnotation(*Callee, "safe_cxx.cpython.weak_reference_target") ||
+          hasCPythonProofAnnotation(*Callee, "safe_cxx.cpython.replace_owned_reference")) &&
+         safe_cxx::cpython::hasProvenCPythonAdapter(*Callee);
+}
+
+bool isOwnedCPythonMonitorAggregate(const Expr *Result, QualType Type,
+                                   const ASTContext &Ctx) {
+  if (!Result || Type.hasQualifiers() || !Type->isRecordType() ||
+      !Ctx.hasSameType(Result->getType(), Type))
+    return false;
+  const auto *Record = Type->getAsCXXRecordDecl()->getDefinition();
+  const auto *List = dyn_cast<InitListExpr>(Result->IgnoreImplicit());
+  if (List && !List->isSemanticForm())
+    List = List->getSemanticForm();
+  if (!Record || !Record->isAggregate() || !Record->isStruct() ||
+      Record->getNumBases() || Record->hasUserDeclaredDestructor() || !List)
+    return false;
+
+  unsigned Index = 0;
+  bool HasOwner = false;
+  for (const FieldDecl *Field : Record->fields()) {
+    if (Index >= List->getNumInits())
+      return false;
+    const Expr *Init = List->getInit(Index++);
+    if (isOwnedCPythonMonitorResult(Init, Field->getType(), Ctx))
+      HasOwner = true;
+    else if (!Field->getType()->isIntegralOrEnumerationType() ||
+             !Init || !Ctx.hasSameType(Init->getType(), Field->getType()))
+      return false;
+  }
+  return HasOwner && Index == List->getNumInits();
+}
+
+bool provesOwnedCPythonMonitorResult(const CXXMethodDecl &Method) {
+  if (!hasCPythonProofAnnotation(Method, "safe_cxx.cpython.monitor_result") ||
+      !Method.doesThisDeclarationHaveABody() || !locksFirst(&Method) ||
+      isSuppressed(&Method))
+    return false;
+
+  const QualType Type = Method.getReturnType();
+  const ASTContext &Ctx = Method.getASTContext();
+  struct Returns : RecursiveASTVisitor<Returns> {
+    QualType Type;
+    const ASTContext &Ctx;
+    bool SawReturn = false;
+    Returns(QualType Type, const ASTContext &Ctx) : Type(Type), Ctx(Ctx) {}
+    bool TraverseLambdaExpr(LambdaExpr *) { return true; }
+    bool TraverseCXXRecordDecl(CXXRecordDecl *) { return true; }
+    bool VisitReturnStmt(ReturnStmt *Statement) {
+      SawReturn = true;
+      const Expr *Result = Statement->getRetValue();
+      return isOwnedCPythonMonitorResult(Result, Type, Ctx) ||
+             isOwnedCPythonMonitorAggregate(Result, Type, Ctx);
+    }
+  } Checked(Type, Ctx);
+  return Checked.TraverseStmt(Method.getBody()) && Checked.SawReturn;
+}
+
 bool declaresCPythonReferenceAdoption(const FunctionDecl &Function) {
   const auto *Member = dyn_cast<CXXMethodDecl>(&Function);
   return Member && Member->isStatic() &&
@@ -10204,7 +10288,8 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
       !isa<CXXConstructorDecl>(MD) && !isa<CXXDestructorDecl>(MD) &&
       isMonitorClass(MD->getParent())) {
     QualType R = MD->getReturnType();
-    if (!R->isVoidType() && !isSendType(R.getUnqualifiedType()))
+    if (!R->isVoidType() && !isSendType(R.getUnqualifiedType()) &&
+        !provesOwnedCPythonMonitorResult(*MD))
       refuse(S, MD->getLocation(), Rule::MonitorMethodReturnsBorrowSharedObject);
     // A method that names no field (it only calls methods, which lock
     // themselves, or computes from its parameters) needs no lock. Whether the

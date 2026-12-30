@@ -193,7 +193,7 @@ enum class AdapterKind {
   DeallocEntry, ErrorIndicator, NativeErrorMessage, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError, PublishExportNames,
   IsNone, IsExactInt, IsExactTuple, AsDouble, AsInt64, SequenceSize, SequenceItem, ReadCharacter, UnicodeType, UTF8View, UTF8CString, WriteUTF8, WriteUTF16, MakeBytes, MakeFloatByteArray, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
-  ObjectModuleReference, RegisteredBaseModule, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean,
+  ObjectModuleReference, RegisteredBaseModule, ReplaceOwnedReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean,
   IntegerType, IndexReference,
   EncodeUnicode, SequenceSnapshot, BytesReference, WriteBytes, WriteList,
   ReadNamedAttribute, WriteNamedAttribute, WriteFilesystemUTF8, TypeMROReference, SystemError,
@@ -201,7 +201,7 @@ enum class AdapterKind {
   NewExceptionType, NewDictionary, CopyDictionary, DictionaryItems, WriteDictionaryEntry,
   IsTypeReference,
   RetainRegistrationObject, RetainModuleName, PublishNamedMember, WriteNumber,
-  ReadNumber, CompactInteger, AcceptsBuiltin, RetainResult, WeakReferenceTarget, NativeRecordAddress
+  ReadNumber, CompactInteger, AcceptsBuiltin, RetainResult, WeakReferenceTarget, NewWeakReference, NativeRecordAddress
 };
 
 AdapterKind adapterKind(const FunctionDecl &Function) {
@@ -225,6 +225,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::ConstructorError;
   if (hasMarker(Function, "safe_cxx.cpython.type_module_reference"))
     return AdapterKind::TypeModuleReference;
+  if (hasMarker(Function, "safe_cxx.cpython.replace_owned_reference"))
+    return AdapterKind::ReplaceOwnedReference;
   if (hasMarker(Function, "safe_cxx.cpython.registered_base_module"))
     return AdapterKind::RegisteredBaseModule;
   if (hasMarker(Function, "safe_cxx.cpython.object_module_reference"))
@@ -239,6 +241,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::TypeMROReference;
   if (hasMarker(Function, "safe_cxx.cpython.native_record_address"))
     return AdapterKind::NativeRecordAddress;
+  if (hasMarker(Function, "safe_cxx.cpython.new_weak_reference"))
+    return AdapterKind::NewWeakReference;
   if (hasMarker(Function, "safe_cxx.cpython.weak_reference_target"))
     return AdapterKind::WeakReferenceTarget;
   if (hasMarker(Function, "safe_cxx.cpython.owned_tuple_size"))
@@ -5345,6 +5349,59 @@ static bool proveTypeModuleReference(const FunctionDecl &Fn, const CompoundStmt 
   return true;
 }
 
+static bool proveReplaceOwnedReference(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                       llvm::SmallPtrSetImpl<const Expr *> &Operations) {
+  const ASTContext &Ctx = Fn.getASTContext();
+  const auto *Owner = Fn.getReturnType()->getAsCXXRecordDecl();
+  const auto *Field = Owner && isProvenOwner(*Owner) ? ownerField(*Owner) : nullptr;
+  if (!Field || Fn.getNumParams() != 2 || Body.size() != 4)
+    return false;
+  const auto *Destination = Fn.getParamDecl(0);
+  const auto *Incoming = Fn.getParamDecl(1);
+  if (!Ctx.hasSameType(Destination->getType(), Ctx.getLValueReferenceType(Fn.getReturnType())) ||
+      !Ctx.hasSameType(Incoming->getType(), Fn.getReturnType()))
+    return false;
+
+  const auto Items = Body.body_begin();
+  const auto *Attached = attachmentCheck(Items[0], Ctx);
+  const auto *Previous = localVariable(Items[1]);
+  if (!Attached || !Previous || !Previous->getInit() ||
+      !Ctx.hasSameType(Previous->getType(), Fn.getReturnType()))
+    return false;
+  const auto *Moved = forwardedMoveSource(Previous->getInit(), *Owner);
+  if (!Moved || directVariable(Moved) != Destination)
+    return false;
+
+  const auto *Reset = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Items[2]));
+  const auto *ResetMethod = Reset ? Reset->getMethodDecl() : nullptr;
+  if (!ResetMethod || Reset->getNumArgs() != 1 ||
+      ResetMethod->getParent()->getCanonicalDecl() != Owner->getCanonicalDecl() ||
+      ownerMethod(*ResetMethod, Field->getType()) != OwnerMethod::Reset ||
+      directVariable(Reset->getImplicitObjectArgument()) != Destination)
+    return false;
+  const auto *Release = dyn_cast_or_null<CXXMemberCallExpr>(directCall(Reset->getArg(0)));
+  const auto *ReleaseMethod = Release ? Release->getMethodDecl() : nullptr;
+  if (!ReleaseMethod || Release->getNumArgs() != 0 ||
+      ReleaseMethod->getParent()->getCanonicalDecl() != Owner->getCanonicalDecl() ||
+      ownerMethod(*ReleaseMethod, Field->getType()) != OwnerMethod::Release ||
+      directVariable(Release->getImplicitObjectArgument()) != Incoming)
+    return false;
+
+  const auto *Result = returnedValue(Items[3]);
+  const auto *Move = Result ? dyn_cast<CXXConstructExpr>(Result->IgnoreImplicit()) : nullptr;
+  const auto *Returned = Move && Move->getNumArgs() == 1 && Move->getConstructor()->isMoveConstructor() &&
+                                 Ctx.hasSameType(Move->getType(), Fn.getReturnType()) ? Move->getArg(0) : Result;
+  if (!Returned || directVariable(Returned) != Previous)
+    return false;
+
+  // The checked move empties the destination before reset. Reset consumes the
+  // incoming strong claim, and the displaced claim leaves with the result.
+  Operations.insert(Attached);
+  Operations.insert(Release);
+  Operations.insert(Reset);
+  return true;
+}
+
 static bool proveRegisteredBaseModule(const FunctionDecl &Fn, const CompoundStmt &Body,
                                        llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const ASTContext &Ctx = Fn.getASTContext();
@@ -6982,8 +7039,8 @@ static bool proveNewDictionary(const FunctionDecl &Fn, const CompoundStmt &Body,
   return true;
 }
 
-static bool proveDictionarySnapshot(const FunctionDecl &Fn, const CompoundStmt &Body,
-                                    StringRef Expected,
+static bool proveNullableOwnedReference(const FunctionDecl &Fn, const CompoundStmt &Body,
+                                        AdapterKind Kind,
                                     llvm::SmallPtrSetImpl<const Expr *> &Operations) {
   const ASTContext &Ctx = Fn.getASTContext();
   const auto *Owner = Fn.getReturnType()->getAsCXXRecordDecl();
@@ -7006,15 +7063,21 @@ static bool proveDictionarySnapshot(const FunctionDecl &Fn, const CompoundStmt &
     return false;
 
   const auto *Adopt = returnedClaimConstruction(Items[2]);
-  const auto *Copy = Adopt && Adopt->getNumArgs() == 1 ? directCall(Adopt->getArg(0)) : nullptr;
-  if (!Copy || !fromCPython(*Copy, Ctx, "dictobject.h") ||
-      Copy->getDirectCallee()->getName() != Expected || Copy->getNumArgs() != 1 ||
-      directVariable(Copy->getArg(0)) != Input ||
-      !Ctx.hasSameType(Copy->getType(), Input->getType()) ||
+  const auto *Create = Adopt && Adopt->getNumArgs() == 1 ? directCall(Adopt->getArg(0)) : nullptr;
+  const bool WeakReference = Kind == AdapterKind::NewWeakReference;
+  const StringRef Expected = WeakReference ? "PyWeakref_NewRef"
+                             : Kind == AdapterKind::CopyDictionary ? "PyDict_Copy"
+                                                                  : "PyDict_Items";
+  if (!Create || !fromCPython(*Create, Ctx, WeakReference ? "weakrefobject.h" : "dictobject.h") ||
+      Create->getDirectCallee()->getName() != Expected ||
+      Create->getNumArgs() != (WeakReference ? 2 : 1) ||
+      directVariable(Create->getArg(0)) != Input ||
+      (WeakReference && !isNullLiteral(Create->getArg(1))) ||
+      !Ctx.hasSameType(Create->getType(), Input->getType()) ||
       !Ctx.hasSameType(Adopt->getType(), Fn.getReturnType()) ||
-      ownerMethod(*Adopt->getConstructor(), Copy->getType()) != OwnerMethod::Adopt)
+      ownerMethod(*Adopt->getConstructor(), Create->getType()) != OwnerMethod::Adopt)
     return false;
-  const Expr *Proof[] = {Attached, Empty, Adopt, Copy};
+  const Expr *Proof[] = {Attached, Empty, Adopt, Create};
   Operations.insert(std::begin(Proof), std::end(Proof));
   return true;
 }
@@ -7699,10 +7762,9 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveNamedAttribute(Function, *Body, Kind == AdapterKind::WriteNamedAttribute, Operations);
   if (Kind == AdapterKind::NewDictionary)
     return proveNewDictionary(Function, *Body, Operations);
-  if (Kind == AdapterKind::CopyDictionary)
-    return proveDictionarySnapshot(Function, *Body, "PyDict_Copy", Operations);
-  if (Kind == AdapterKind::DictionaryItems)
-    return proveDictionarySnapshot(Function, *Body, "PyDict_Items", Operations);
+  if (Kind == AdapterKind::CopyDictionary || Kind == AdapterKind::DictionaryItems ||
+      Kind == AdapterKind::NewWeakReference)
+    return proveNullableOwnedReference(Function, *Body, Kind, Operations);
   if (Kind == AdapterKind::WriteDictionaryEntry)
     return proveWriteDictionaryEntry(Function, *Body, Operations);
   if (Kind == AdapterKind::NewExceptionType)
@@ -7778,6 +7840,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveIsTypeReference(Function, *Body, Operations);
   if (Kind == AdapterKind::TypeModuleReference)
     return proveTypeModuleReference(Function, *Body, Operations);
+  if (Kind == AdapterKind::ReplaceOwnedReference)
+    return proveReplaceOwnedReference(Function, *Body, Operations);
   if (Kind == AdapterKind::RegisteredBaseModule)
     return proveRegisteredBaseModule(Function, *Body, Operations);
   if (Kind == AdapterKind::ObjectModuleReference)
@@ -7856,6 +7920,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::TypeMROReference:
   case AdapterKind::NativeRecordAddress:
   case AdapterKind::WeakReferenceTarget:
+  case AdapterKind::NewWeakReference:
   case AdapterKind::OwnedTupleSize:
   case AdapterKind::OwnedTupleItem:
   case AdapterKind::NewExceptionType:
@@ -7866,6 +7931,8 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::IsTypeReference:
   case AdapterKind::TypeModuleReference:
   case AdapterKind::ObjectModuleReference:
+  case AdapterKind::ReplaceOwnedReference:
+    return !hasProvenCPythonAdapter(Function);
   case AdapterKind::RegisteredBaseModule:
   case AdapterKind::ReferenceBorrow:
     // These helpers do not transfer the caller's claim. The ordinary call and
@@ -8107,6 +8174,8 @@ bool provesIndependentClaimResult(const FunctionDecl &Function,
         Call.getDirectCallee()->getName() == "PyDict_New") ||
        (Kind == AdapterKind::CopyDictionary && fromCPython(Call, Function.getASTContext(), "dictobject.h") &&
         Call.getDirectCallee()->getName() == "PyDict_Copy") ||
+       (Kind == AdapterKind::NewWeakReference && fromCPython(Call, Function.getASTContext(), "weakrefobject.h") &&
+        Call.getDirectCallee()->getName() == "PyWeakref_NewRef") ||
        (Kind == AdapterKind::DictionaryItems && fromCPython(Call, Function.getASTContext(), "dictobject.h") &&
         Call.getDirectCallee()->getName() == "PyDict_Items") ||
        (Kind == AdapterKind::NewExceptionType && fromCPython(Call, Function.getASTContext(), "pyerrors.h") &&
@@ -8118,7 +8187,8 @@ bool provesIndependentClaimResult(const FunctionDecl &Function,
     return proveAdapter(Function, Operations) && Operations.contains(&Call);
   if (const auto *Callee = Call.getDirectCallee();
       Callee && (adapterKind(*Callee) == AdapterKind::CopyDictionary ||
-                 adapterKind(*Callee) == AdapterKind::DictionaryItems))
+                 adapterKind(*Callee) == AdapterKind::DictionaryItems ||
+                 adapterKind(*Callee) == AdapterKind::NewWeakReference))
     return hasProvenCPythonAdapter(*Callee);
   if (!hasIndependentClaimResult(Call))
     return false;
