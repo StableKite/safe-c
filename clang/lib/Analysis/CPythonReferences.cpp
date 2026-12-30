@@ -192,7 +192,7 @@ enum class AdapterKind {
   None, CallOne, MethodNoArgs, TypeSlot, Allocate, Finalize, ModuleState,
   DeallocEntry, ErrorIndicator, NativeErrorMessage, ModuleMember, ReferenceBorrow, ReferenceRelease,
   ReferenceAdopt, DictionaryReference, SetTypeAttribute, GetAttribute, RaiseError, PublishExportNames,
-  IsNone, IsExactInt, IsExactTuple, AsDouble, AsInt64, SequenceSize, SequenceItem, ReadCharacter, UnicodeType, UTF8View, UTF8CString, WriteUTF8, WriteUTF16, MakeBytes, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
+  IsNone, IsExactInt, IsExactTuple, AsDouble, AsInt64, SequenceSize, SequenceItem, ReadCharacter, UnicodeType, UTF8View, UTF8CString, WriteUTF8, WriteUTF16, MakeBytes, MakeFloatByteArray, BytesView, DescriptorSlot, ConstructorError, TypeModuleReference,
   ObjectModuleReference, NoneReference, WriteAddressCapsule, ReadAddressCapsule, ExactBoolean, WriteBoolean,
   IntegerType, IndexReference,
   EncodeUnicode, SequenceSnapshot, BytesReference, WriteBytes, WriteList,
@@ -323,6 +323,8 @@ AdapterKind adapterKind(const FunctionDecl &Function) {
     return AdapterKind::EncodeUnicode;
   if (hasMarker(Function, "safe_cxx.cpython.make_bytes"))
     return AdapterKind::MakeBytes;
+  if (hasMarker(Function, "safe_cxx.cpython.make_float_bytearray"))
+    return AdapterKind::MakeFloatByteArray;
   if (hasMarker(Function, "safe_cxx.cpython.bytes_view"))
     return AdapterKind::BytesView;
   if (hasMarker(Function, "safe_cxx.cpython.bytes_reference"))
@@ -5604,16 +5606,19 @@ static bool proveCopyFromView(const FunctionDecl &Fn, const CompoundStmt &Body, 
   const bool Filesystem = Kind == AdapterKind::WriteFilesystemUTF8;
   const bool Unicode = Filesystem || Kind == AdapterKind::WriteUTF8;
   const bool NativeBytes = Kind == AdapterKind::WriteBytes;
+  const bool FloatByteArray = Kind == AdapterKind::MakeFloatByteArray;
+  const bool RepresentationBytes = NativeBytes || FloatByteArray;
   const auto *Span = Unicode ? nullptr : systemStdType(Input->getType(), "span", SM);
   const auto *View = Span ? Span : systemStdType(Input->getType(), "basic_string_view", SM);
-  if (!View || (NativeBytes && !Span))
+  if (!View || (RepresentationBytes && !Span))
     return false;
   const TemplateArgumentList &Args = View->getTemplateArgs();
   if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type)
     return false;
   const QualType Element = Args[0].getAsType();
   const bool SpanElement = NativeBytes ? isStandardConstByte(Element, Ctx)
-                                       : Ctx.hasSameType(Element, Ctx.CharTy.withConst());
+                           : FloatByteArray ? Ctx.hasSameType(Element, Ctx.FloatTy.withConst())
+                                            : Ctx.hasSameType(Element, Ctx.CharTy.withConst());
   if (Span ? (!SpanElement ||
               Args[1].getKind() != TemplateArgument::Integral || !Args[1].getAsIntegral().isAllOnes())
            : (!Ctx.hasSameType(Args[0].getAsType(), Ctx.CharTy) || Args[1].getKind() != TemplateArgument::Type ||
@@ -5664,9 +5669,14 @@ static bool proveCopyFromView(const FunctionDecl &Fn, const CompoundStmt &Body, 
     Copy = directCall(Write->getArg(0));
   }
   const char *Entry = Unicode ? "PyUnicode_FromStringAndSize" : "PyBytes_FromStringAndSize";
+  const char *Header = Unicode ? "unicodeobject.h" : "bytesobject.h";
   if (Filesystem)
     Entry = "PyUnicode_DecodeUTF8";
-  if (!Copy || !fromCPython(*Copy, Ctx, Unicode ? "unicodeobject.h" : "bytesobject.h") ||
+  if (FloatByteArray) {
+    Entry = "PyByteArray_FromStringAndSize";
+    Header = "bytearrayobject.h";
+  }
+  if (!Copy || !fromCPython(*Copy, Ctx, Header) ||
       Copy->getDirectCallee()->getName() != Entry || Copy->getNumArgs() != (Filesystem ? 3u : 2u) ||
       !isCPythonPointer(Copy->getType(), SM, "_object"))
     return false;
@@ -5680,9 +5690,24 @@ static bool proveCopyFromView(const FunctionDecl &Fn, const CompoundStmt &Body, 
   const auto *Cast = dyn_cast<CXXStaticCastExpr>(Copy->getArg(1)->IgnoreParenImpCasts());
   Expr::EvalResult Max;
   if (!SignedSize->isSignedIntegerType() || !Cast || !Ctx.hasSameType(Cast->getType(), SignedSize) ||
-      directVariable(Cast->getSubExpr()) != Length ||
-      !Limit->getInit()->EvaluateAsInt(Max, Ctx) || Max.Val.getInt().isNegative() ||
-      Max.Val.getInt().getActiveBits() >= Ctx.getIntWidth(SignedSize))
+      !Limit->getInit()->EvaluateAsInt(Max, Ctx) || Max.Val.getInt().isNegative())
+    return false;
+  const Expr *Count = Cast->getSubExpr();
+  unsigned MaximumBits = Max.Val.getInt().getActiveBits();
+  if (FloatByteArray) {
+    const auto *Product = dyn_cast<BinaryOperator>(Count->IgnoreParenImpCasts());
+    const auto *Width = Product ? dyn_cast<UnaryExprOrTypeTraitExpr>(Product->getRHS()->IgnoreParenImpCasts())
+                                : nullptr;
+    if (!Product || Product->getOpcode() != BO_Mul || !Ctx.hasSameType(Product->getType(), Ctx.getSizeType()) ||
+        !Width || Width->getKind() != UETT_SizeOf || !Width->isArgumentType() ||
+        !Ctx.hasSameType(Width->getArgumentType(), Ctx.FloatTy) ||
+        Ctx.getTypeSizeInChars(Ctx.FloatTy).getQuantity() != 4)
+      return false;
+    Count = Product->getLHS();
+    MaximumBits += 2;
+  }
+  if (directVariable(Count) != Length || MaximumBits > Ctx.getIntWidth(Ctx.getSizeType()) ||
+      MaximumBits >= Ctx.getIntWidth(SignedSize))
     return false;
 
   const auto *DataArg = dyn_cast<ConditionalOperator>(Copy->getArg(0)->IgnoreParenImpCasts());
@@ -5691,7 +5716,7 @@ static bool proveCopyFromView(const FunctionDecl &Fn, const CompoundStmt &Body, 
   const Expr *DataExpr = DataArg ? DataArg->getFalseExpr() : nullptr;
   const QualType Chars = Ctx.getPointerType(Ctx.CharTy.withConst());
   const CXXReinterpretCastExpr *Representation = nullptr;
-  if (NativeBytes) {
+  if (RepresentationBytes) {
     Representation = DataExpr ? dyn_cast<CXXReinterpretCastExpr>(DataExpr->IgnoreParenImpCasts()) : nullptr;
     if (!Representation || Representation->getCastKind() != CK_BitCast ||
         !Ctx.hasSameType(Representation->getType(), Chars))
@@ -5699,7 +5724,7 @@ static bool proveCopyFromView(const FunctionDecl &Fn, const CompoundStmt &Body, 
     DataExpr = Representation->getSubExpr();
   }
   const auto *Data = DataExpr ? checkedBufferMember(DataExpr, Input, *View, "data", SM) : nullptr;
-  const QualType ExpectedData = NativeBytes ? Ctx.getPointerType(Element) : Chars;
+  const QualType ExpectedData = RepresentationBytes ? Ctx.getPointerType(Element) : Chars;
   if (!Zero || Zero->getOpcode() != BO_EQ || directVariable(Zero->getLHS()) != Length ||
       !isInteger(Zero->getRHS(), 0) || !Empty || !Empty->isOrdinary() || Empty->getLength() != 0 || !Data ||
       !Ctx.hasSameType(Data->getType(), ExpectedData))
@@ -7646,8 +7671,8 @@ static bool proveAdapter(const FunctionDecl &Function,
     return proveSequenceSnapshot(Function, *Body, Operations);
   if (Kind == AdapterKind::WriteList)
     return proveListWriter(Function, *Body, Operations);
-  if (Kind == AdapterKind::MakeBytes || Kind == AdapterKind::WriteUTF8 ||
-      Kind == AdapterKind::WriteFilesystemUTF8 || Kind == AdapterKind::WriteBytes)
+  if (Kind == AdapterKind::MakeBytes || Kind == AdapterKind::MakeFloatByteArray ||
+      Kind == AdapterKind::WriteUTF8 || Kind == AdapterKind::WriteFilesystemUTF8 || Kind == AdapterKind::WriteBytes)
     return proveCopyFromView(Function, *Body, Kind, Operations);
   if (Kind == AdapterKind::BytesView)
     return proveBytesView(Function, *Body, Operations);
@@ -7739,6 +7764,7 @@ bool requiresCheckedCPythonAdapterCall(const FunctionDecl &Function) {
   case AdapterKind::EncodeUnicode:
   case AdapterKind::ReadCharacter:
   case AdapterKind::MakeBytes:
+  case AdapterKind::MakeFloatByteArray:
   case AdapterKind::BytesView:
   case AdapterKind::BytesReference:
   case AdapterKind::DescriptorSlot:
