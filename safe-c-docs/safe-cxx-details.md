@@ -241,7 +241,7 @@ sets of views, containers of containers of views, and saying one lifetime outliv
 |---|---|
 | `new`, `delete`, raw memory functions | `std::make_unique`, `std::make_shared`, a container |
 | `reinterpret_cast`, `const_cast`, C casts, `static_cast` down a hierarchy (except a socket address, below) | `dynamic_cast`, `std::bit_cast` between integers (not `bool`), `std::byte`, `float`, `double` and arrays of those |
-| Pointer arithmetic, `&x`, indexing a raw pointer or C array (except reading a const table, and the socket and argv forms, below) | references, `std::array`, `std::vector`, `std::span` |
+| Pointer arithmetic, `&x`, indexing a raw pointer or C array (except comparing two addresses, `&a == &b`, reading a const table, and the socket and argv forms, below) | references, `std::array`, `std::vector`, `std::span` |
 | Unions, `mutable` | `std::variant`; const methods that change nothing |
 | A field that holds a borrow; a container of references or iterators (`optional<int&>`), a map or set of views, or a container of containers of views | an owning type, a view class, or one of the containers of views below |
 | A lambda that captures by reference and can outlive the call | capture by value, pass it to a standard algorithm, or keep it in a local that is only called |

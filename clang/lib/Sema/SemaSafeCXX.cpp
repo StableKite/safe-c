@@ -3768,6 +3768,15 @@ public:
       checkOwnerMemberPointer(E);
     if (E->getOpcode() == BO_Assign)
       checkViewFieldAssign(E->getLHS(), E->getOperatorLoc());
+    // '&a == &b' asks whether two names are one object. The address is used
+    // up by the comparison: only the bool is left, so no pointer can outlive
+    // anything. Ordering ('<') is left out; between two objects its result
+    // is unspecified.
+    if (E->isEqualityOp())
+      for (const Expr *Op : {E->getLHS(), E->getRHS()})
+        if (const auto *U = dyn_cast<UnaryOperator>(Op->IgnoreParenImpCasts());
+            U && U->getOpcode() == UO_AddrOf)
+          ComparedAddrs.insert(U);
     switch (E->getOpcode()) {
     case BO_Add:
     case BO_Sub:
@@ -3790,7 +3799,7 @@ public:
     // A raw pointer to an object has no length and no lifetime the library
     // can see; Safe C++ code borrows with references instead.
     if (E->getOpcode() == UO_AddrOf && E->getType()->isPointerType() &&
-        !PmrArenaAddrs.contains(E))
+        !PmrArenaAddrs.contains(E) && !ComparedAddrs.contains(E))
       refuse(S, E->getOperatorLoc(), Rule::TakingAddressObject);
     return true;
   }
@@ -4193,6 +4202,8 @@ public:
   llvm::SmallPtrSet<const Expr *, 2> SigIgnCasts;
   // &arena handed to a std::pmr container or arena (checkPmrResourceArg).
   llvm::SmallPtrSet<const Expr *, 4> PmrArenaAddrs;
+  // &x written as an operand of == or != (VisitBinaryOperator).
+  llvm::SmallPtrSet<const Expr *, 4> ComparedAddrs;
   static bool isMacroArg(const Expr *E, StringRef Macro, const Sema &S) {
     SourceLocation L = E->getBeginLoc();
     return L.isMacroID() &&
