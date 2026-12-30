@@ -161,8 +161,8 @@ Views make();
 void unseen() {
   (void)std::is_sorted(make(), // expected-error {{a container of several views that can write elements owning memory is not allowed; two of}}
                        [](std::span<Node> a, std::span<Node> b) { return true; }); // expected-error {{std::is_sorted may call the callable with the same element as both arguments, and the}}
-  Views named = make(); // expected-error {{a container of several views that can write elements owning memory is not allowed; two of}}
-  visit(make());        // expected-error {{a container of several views that can write elements owning memory is not allowed; two of}}
+  Views named = make(); // expected-error {{a container of several views that can write elements owning memory is not allowed [SCX0043]}}
+  visit(make());        // expected-error {{a container of several views that can write elements owning memory is not allowed [SCX0043]}}
 }
 Views make2() { return Views(); }
 void seen() { visit(make2()); }
@@ -289,7 +289,3 @@ void twoOk(std::array<Node, 1> &roots, std::vector<Node> &other) {
 // Safe C++ fix notes.
 // expected-note@116 {{keep each view in a variable of its own}}
 // expected-note@116 {{or store indices}}
-// expected-note@118 {{keep each view in a variable of its own}}
-// expected-note@118 {{or store indices}}
-// expected-note@119 {{keep each view in a variable of its own}}
-// expected-note@119 {{or store indices}}

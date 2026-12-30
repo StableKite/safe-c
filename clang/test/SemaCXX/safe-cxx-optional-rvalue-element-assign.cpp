@@ -73,7 +73,7 @@ void throughReference(std::vector<Node> &b) {
 void throughReferenceRvalue(std::vector<Node> &b) {
   std::optional<V> o;
   std::optional<V> &r = o; // expected-error {{a non-const reference to a reference, pointer, view or iterator is not allowed; a write}}
-  *std::move(r) = V(b);        // expected-error {{assigning a view through a reference is not allowed; the checker sees what a view borrows}} expected-error 2 {{changing a container of views other than through its variable is not allowed; the checker}}
+  *std::move(r) = V(b);        // expected-error {{assigning a view through a reference is not allowed; the checker sees what a view borrows}} expected-error {{changing a container of views other than through its variable is not allowed; the checker}} expected-error {{changing a container of views other than through its variable is not allowed [SCX0097]}}
 }
 void valueThroughReferenceRvalue(std::vector<Node> &b) {
   std::optional<V> o;
@@ -89,7 +89,6 @@ void valueThroughReferenceRvalue(std::vector<Node> &b) {
 // expected-note@33 {{use the variable itself}}
 // expected-note@34 {{assign the variable that holds it}}
 // expected-note@34 {{or the element (o = t, *o = t, v[i] = t)}}
-// expected-note@34 {{call the method on the variable that holds the container}}
 // expected-note@34 {{call the method on the variable that holds the container}}
 // expected-note@38 {{use the variable itself}}
 // expected-note@39 {{assign the variable that holds it}}
