@@ -719,6 +719,15 @@ int get(const std::vector&lt;int&gt; &amp;v, unsigned i) {
   return v[i];
 }
 </code></pre><p>Test the condition inside '…' with an 'if'.</p></td></tr>
+<tr class="code"><th colspan="2" id="scx0232">SCX0232: '…' is given a value that may not be a character</th></tr>
+<tr><td><pre><code class="language-cpp">#include &lt;cctype&gt;
+bool letter(char c) { return std::isalpha(c); }
+int main() { return letter(static_cast&lt;char&gt;(200)); }
+</code></pre><pre><code class="language-text">example.cpp:2:43: error: 'isalpha' is given a value that may not be a character; it looks the value up in a table that holds only 0 to 255 and EOF [SCX0232]
+</code></pre></td><td><pre><code class="language-cpp">#include &lt;cctype&gt;
+bool letter(char c) { return std::isalpha(static_cast&lt;unsigned char&gt;(c)); }
+int main() { return letter('a') ? 0 : 1; }
+</code></pre><p>Convert the character first: …(static_cast&lt;unsigned char&gt;(c)).</p></td></tr>
 </table>
 
 | Code | Error | Fix |

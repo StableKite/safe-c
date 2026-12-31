@@ -154,7 +154,7 @@ struct Opt {
   std::unique_ptr<T> _Nullable p;
   std::shared_ptr<const T> _Nullable s;
   void change();
-  int unchecked() { return p->v; } // expected-error {{dereferencing _Nullable member 'p' without checking it is not allowed in Safe C++; check it first in this function (if (p)), with no call to a non-const method or user function in between (bind auto &x = *p; once it is checked)}}
+  int unchecked() { return p->v; } // expected-error {{dereferencing _Nullable member 'p' without checking it is not allowed in Safe C++; check it in an 'if' right before the use (if (p)), with no call to a non-const method or user function in between; if it is checked already, simplify the code so the checker can see it: test p itself, not a saved bool, and bind auto &x = *p; once it is checked}}
   int callBetween() {
     if (p) {
       change();

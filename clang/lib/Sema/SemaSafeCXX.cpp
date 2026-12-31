@@ -9353,8 +9353,9 @@ class SmartMemberChecker {
         error(Loc,
               "dereferencing _Nullable member '" + F->getName() +
                   "' without checking it",
-              "check it through a variable or this (if (x.p)) right before "
-              "the use");
+              "a check on an expression this long isn't tracked; simplify it: "
+              "bind the object to a local (auto &x = ...), then check x.p "
+              "right before the use");
       return;
     }
     if (bit(St, *I))
@@ -9376,9 +9377,11 @@ class SmartMemberChecker {
             escaped(*I)
                 ? "this function also hands it out by non-const reference, "
                   "so a check cannot be trusted; do not hand it out"
-                : "check it first in this function (if (p)), with no call to "
-                  "a non-const method or user function in between (bind "
-                  "auto &x = *p; once it is checked)");
+                : "check it in an 'if' right before the use (if (p)), with no "
+                  "call to a non-const method or user function in between; if "
+                  "it is checked already, simplify the code so the checker can "
+                  "see it: test p itself, not a saved bool, and bind "
+                  "auto &x = *p; once it is checked");
       return;
     case MovedOut:
       error(Loc, "reading '" + F->getName() + "' after moving out of it",
