@@ -174,7 +174,7 @@ int member_reset(Holder &h) {
   Holder &g = h;
   if (!h.o)
     return 0;
-  g.o.reset();
+  g.o = std::nullopt;
   return h.o->size(); // expected-error {{dereferencing 'h.o', which may be null here is not allowed in Safe C++}}
 }
 

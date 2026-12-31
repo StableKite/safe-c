@@ -7705,6 +7705,31 @@ static bool mayReachMember(QualType T, unsigned Depth = 0) {
   });
 }
 
+static bool mayChangeObjects(const Stmt *St, bool Owners);
+
+// Whether E is a temporary, or what a chain of calls on one returns, that was
+// never given a way to change another object: Log(level).stream(). It can
+// change only itself.
+static bool isUnconnectedTemporary(const Expr *E) {
+  for (;;) {
+    E = E->IgnoreParenImpCasts();
+    if (const auto *M = dyn_cast<MaterializeTemporaryExpr>(E))
+      E = M->getSubExpr();
+    else if (const auto *B = dyn_cast<CXXBindTemporaryExpr>(E))
+      E = B->getSubExpr();
+    else if (const auto *F = dyn_cast<CXXFunctionalCastExpr>(E))
+      E = F->getSubExpr();
+    else
+      break;
+  }
+  if (isa<CXXConstructExpr>(E))
+    return !mayChangeObjects(E, /*Owners=*/true);
+  if (const auto *MC = dyn_cast<CXXMemberCallExpr>(E))
+    return isUnconnectedTemporary(MC->getImplicitObjectArgument()) &&
+           !mayChangeObjects(E, /*Owners=*/true);
+  return false;
+}
+
 // Whether running St may change an object that it was handed a way to reach. No
 // other call can change one that a check here has looked at: Safe C++ refuses a
 // mutable global, and an argument that overlaps another. Owners: also a library
@@ -7755,7 +7780,7 @@ static bool mayChangeObjects(const Stmt *St, bool Owners) {
         Of == "optional" || Of == "expected";
     if (!MD->isConst() && !Modeled &&
         !(Effect && Effect->getEffect() == SafeCXXEffectAttr::Reads) &&
-        mayReachMember(Obj->getType()))
+        mayReachMember(Obj->getType()) && !isUnconnectedTemporary(Obj))
       return true;
   }
   if (FD && isInStd(FD) && calledName(FD) == "as_const")
@@ -8111,8 +8136,11 @@ class NullChecker {
       }
       if (auto D = E.getAs<CFGImplicitDtor>()) {
         const CXXDestructorDecl *DD = D->getDestructorDecl(S.Context);
+        auto Temp = E.getAs<CFGTemporaryDtor>();
         if (DD &&
-            runsUserDestructor(S.Context.getCanonicalTagType(DD->getParent())))
+            runsUserDestructor(
+                S.Context.getCanonicalTagType(DD->getParent())) &&
+            !(Temp && isUnconnectedTemporary(Temp->getBindTemporaryExpr())))
           forgetReachable(St);
         continue;
       }
