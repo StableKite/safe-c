@@ -263,6 +263,7 @@ Namespaces:
           # Called, they end every borrow into the list (no effect note).
           - {Name: 'pop_front', SafeCXXMember: allowed}
           - {Name: 'pop_back', SafeCXXMember: allowed}
+          - {Name: 'resize', SafeCXXMember: allowed}
           - {Name: 'swap', SafeCXXMember: allowed}
           # Kept only without a comparison: a user's comparison may be
           # handed non-const elements and change them.
