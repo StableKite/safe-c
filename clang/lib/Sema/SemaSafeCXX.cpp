@@ -7649,6 +7649,7 @@ class NullChecker {
   llvm::DenseMap<const VarDecl *, unsigned> Index;
   SmallVector<const VarDecl *, 8> Vars;
   llvm::SmallPtrSet<const VarDecl *, 4> Reported;
+  llvm::SmallPtrSet<const VarDecl *, 2> EmptiedByLambda;
 
   static bool isNullableType(QualType T) {
     StringRef N = stdRecordName(T);
@@ -7858,6 +7859,15 @@ class NullChecker {
           }
         continue;
       }
+      // p.get() and *p run nothing of ours.
+      if (const auto *CE = dyn_cast<CallExpr>(St0); CE && !EmptiedByLambda.empty())
+        if (const auto *MD = dyn_cast_or_null<CXXMethodDecl>(CE->getDirectCallee());
+            !MD || !(MD->isConst() && !stdRecordName(MD->getParent()).empty()))
+          for (unsigned I = 0; I < Vars.size(); ++I)
+            if (EmptiedByLambda.contains(Vars[I])) {
+              St.resize(Vars.size());
+              St.set(I);
+            }
       if (const auto *CE = dyn_cast<CallExpr>(St0);
           CE && CE->getNumArgs() == 2 && CE->getDirectCallee() &&
           isInStd(CE->getDirectCallee()) &&
@@ -8011,6 +8021,54 @@ class NullChecker {
 
 public:
   NullChecker(Sema &S, AnalysisDeclContext &AC) : S(S), AC(AC) {}
+  // The captured smart pointers that the body of a lambda empties.
+  struct CaptureEmptied : RecursiveASTVisitor<CaptureEmptied> {
+    NullChecker &C;
+    const DeclContext *Closure;
+    SmallVectorImpl<const VarDecl *> &Out;
+    CaptureEmptied(NullChecker &C, const DeclContext *Closure,
+           SmallVectorImpl<const VarDecl *> &Out)
+        : C(C), Closure(Closure), Out(Out) {}
+    // The closure class has no captures yet when its body is checked, so a
+    // capture is known by how the body names it.
+    void empties(const Expr *E) {
+      const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
+      const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+      if (!VD || VD->getType()->isReferenceType() ||
+          !(VD->isInitCapture() ? VD->getDeclContext() == Closure
+                                : DRE->refersToEnclosingVariableOrCapture()))
+        return;
+      StringRef N = stdRecordName(VD->getType());
+      if ((N == "unique_ptr" || N == "shared_ptr") &&
+          !llvm::is_contained(Out, VD))
+        Out.push_back(VD);
+    }
+    bool VisitCXXStaticCastExpr(CXXStaticCastExpr *E) {
+      if (E->isXValue())
+        empties(E->getSubExpr());
+      return true;
+    }
+    bool VisitCallExpr(CallExpr *CE) {
+      const FunctionDecl *FD = CE->getDirectCallee();
+      if (const auto *MC = dyn_cast<CXXMemberCallExpr>(CE);
+          MC && FD && FD->getIdentifier() &&
+          (FD->getName() == "reset" || FD->getName() == "release" ||
+           FD->getName() == "swap"))
+        empties(MC->getImplicitObjectArgument());
+      if (auto OC = lifetimes::getSafeCXXCall(CE);
+          OC && OC->getOperator() == OO_Equal && OC->getNumArgs() == 2) {
+        auto V = C.classify(OC->getArg(1), llvm::BitVector());
+        if (!std::holds_alternative<bool>(V) || std::get<bool>(V))
+          empties(OC->getArg(0));
+      }
+      if (FD && isInStd(FD) &&
+          llvm::is_contained({"move", "forward", "exchange", "swap"},
+                             calledName(FD)))
+        for (const Expr *A : CE->arguments())
+          empties(A);
+      return true;
+    }
+  };
   // The captured smart pointers this lambda empties: its next call finds them
   // empty.
   SmallVector<const VarDecl *, 2> emptiedCaptures() {
@@ -8019,55 +8077,28 @@ public:
     if (!MD || !MD->getParent()->isLambda() ||
         MD->getOverloadedOperator() != OO_Call)
       return Out;
-    struct Finder : RecursiveASTVisitor<Finder> {
-      NullChecker &C;
-      const CXXMethodDecl *MD;
-      SmallVectorImpl<const VarDecl *> &Out;
-      Finder(NullChecker &C, const CXXMethodDecl *MD,
-             SmallVectorImpl<const VarDecl *> &Out)
-          : C(C), MD(MD), Out(Out) {}
-      // The closure class has no captures yet when its body is checked, so a
-      // capture is known by how the body names it.
-      void empties(const Expr *E) {
-        const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
-        const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-        if (!VD || VD->getType()->isReferenceType() ||
-            !(VD->isInitCapture() ? VD->getDeclContext() == MD
-                                  : DRE->refersToEnclosingVariableOrCapture()))
-          return;
-        StringRef N = stdRecordName(VD->getType());
-        if ((N == "unique_ptr" || N == "shared_ptr") &&
-            !llvm::is_contained(Out, VD))
-          Out.push_back(VD);
-      }
-      bool VisitCXXStaticCastExpr(CXXStaticCastExpr *E) {
-        if (E->isXValue())
-          empties(E->getSubExpr());
-        return true;
-      }
-      bool VisitCallExpr(CallExpr *CE) {
-        const FunctionDecl *FD = CE->getDirectCallee();
-        if (const auto *MC = dyn_cast<CXXMemberCallExpr>(CE);
-            MC && FD && FD->getIdentifier() &&
-            (FD->getName() == "reset" || FD->getName() == "release" ||
-             FD->getName() == "swap"))
-          empties(MC->getImplicitObjectArgument());
-        if (auto OC = lifetimes::getSafeCXXCall(CE);
-            OC && OC->getOperator() == OO_Equal && OC->getNumArgs() == 2) {
-          auto V = C.classify(OC->getArg(1), llvm::BitVector());
-          if (!std::holds_alternative<bool>(V) || std::get<bool>(V))
-            empties(OC->getArg(0));
-        }
-        if (FD && isInStd(FD) &&
-            llvm::is_contained({"move", "forward", "exchange", "swap"},
-                               calledName(FD)))
-          for (const Expr *A : CE->arguments())
-            empties(A);
-        return true;
-      }
-    } V(*this, MD, Out);
-    V.TraverseStmt(const_cast<Stmt *>(AC.getBody()));
+    CaptureEmptied(*this, MD, Out)
+        .TraverseStmt(const_cast<Stmt *>(AC.getBody()));
     return Out;
+  }
+
+  // The locals a lambda here has by reference and empties. Any call may run the
+  // lambda, so what a check said of them is forgotten at each.
+  void findEmptiedByLambda() {
+    struct Lambdas : RecursiveASTVisitor<Lambdas> {
+      NullChecker &C;
+      explicit Lambdas(NullChecker &C) : C(C) {}
+      bool VisitLambdaExpr(LambdaExpr *LE) {
+        SmallVector<const VarDecl *, 2> Out;
+        CaptureEmptied(C, LE->getCallOperator(), Out).TraverseStmt(LE->getBody());
+        for (const LambdaCapture &Cap : LE->captures())
+          if (Cap.capturesVariable() && Cap.getCaptureKind() == LCK_ByRef &&
+              llvm::is_contained(Out, Cap.getCapturedVar()))
+            C.EmptiedByLambda.insert(cast<VarDecl>(Cap.getCapturedVar()));
+        return true;
+      }
+    } V(*this);
+    V.TraverseStmt(const_cast<Stmt *>(AC.getBody()));
   }
 
   void run() {
@@ -8088,6 +8119,7 @@ public:
       for (const ParmVarDecl *P : FD->parameters())
         if (trackedParam(P) && Index.try_emplace(P, Vars.size()).second)
           Vars.push_back(P);
+    findEmptiedByLambda();
     SmallVector<const VarDecl *, 2> Emptied = emptiedCaptures();
     for (const VarDecl *VD : Emptied)
       if (Index.try_emplace(VD, Vars.size()).second)
