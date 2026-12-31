@@ -233,6 +233,11 @@ struct State {
   // Absent: the variable is not declared on this path. Fields() with nothing
   // empty: nothing known.
   llvm::DenseMap<Value, Shared<Fields>> F;
+  // The local arrays of owners that were given one on some path here. Elements
+  // are not told apart: a loop that frees each one can't be told from a loop
+  // that frees some, so Taken stands for both. Where paths meet, the larger.
+  enum Given { Once, Often, Taken };
+  llvm::DenseMap<Value, Given> Arrays;
   // The global locks held on this path (canonical declarations, in source
   // order so that equal sets compare equal). Every path into a block must
   // hold the same ones: the lock set is not joined, a difference is an error.
@@ -413,6 +418,37 @@ private:
     auto It = Vars.find(V);
     return It == Vars.end() || It->second.Name.empty() ? std::string("this pointer")
                                                         : "'" + It->second.Name + "'";
+  }
+
+  /// The local variable P points into, if arrays of owners are part of it.
+  Value ownerArray(Value P) const {
+    Value Root = rootOf(*S, P);
+    auto A = Root ? Root.getDefiningOp<cir::AllocaOp>() : cir::AllocaOp();
+    return A && hasOwnerArray(A.getAllocaType()) ? Root : Value();
+  }
+  bool hasOwnerArray(mlir::Type T) const {
+    if (auto A = mlir::dyn_cast<cir::ArrayType>(T))
+      return ownersIn(A.getElementType());
+    if (auto RT = mlir::dyn_cast<cir::RecordType>(T))
+      if (const RecordDecl *RD = recordOf(RT); RD && R.mine(RD))
+        return llvm::any_of(RT.getMembers(), [&](mlir::Type M) { return hasOwnerArray(M); });
+    return false;
+  }
+  void takenFrom(Value P) {
+    if (Value A = ownerArray(P))
+      if (auto It = S->Arrays.find(A); It != S->Arrays.end())
+        It->second = State::Taken;
+  }
+  /// The array A was given an owner, and nothing was taken out of it.
+  bool lostElements(Value A, const Twine &When) {
+    auto It = S->Arrays.find(A);
+    if (It == S->Arrays.end() || It->second == State::Taken)
+      return false;
+    fail(SafeCRule::MayLeak,
+         (Vars.lookup(A).VD ? nameOf(A) : std::string("this unnamed array")) +
+             " was given memory to own, and nothing is taken out of it " + When +
+             "; free each element (free(_Take(...))), or give it away");
+    return true;
   }
 
   const Node *node(Value V) const { return node(*S, V); }
@@ -2571,6 +2607,13 @@ void FunctionCheck::flow(mlir::Block *To, mlir::ValueRange Args, State O) {
           Changed = true;
     Old.F = std::move(J);
   }
+  for (auto [A, G] : O.Arrays) {
+    auto [It, New] = Old.Arrays.try_emplace(A, G);
+    if (New || It->second < G) {
+      It->second = G;
+      Changed = true;
+    }
+  }
   if (Changed)
     Work.push_back(To);
 }
@@ -2590,6 +2633,9 @@ void FunctionCheck::alloca_(cir::AllocaOp Op) {
     return fail(SafeCRule::NoOwnershipRule, "a variable-length array of owners has no rule");
   if (Vars.count(V) && Vars[V].Owned && lost(V, "when its block ends"))
     return;
+  if (lostElements(V, "when its block ends"))
+    return;
+  S->Arrays.erase(V);
   // A struct variable starts empty: its pointers are set before they are read.
   if (const RecordDecl *RD = recordOf(T); RD && !leaves(RD).empty()) {
     S->F[V] = Fields();
@@ -3235,6 +3281,7 @@ void FunctionCheck::load(cir::LoadOp Op) {
     dependentsNulled(TakeStore, Addr, "'_Take' emptied");
     if (Failed())
       return;
+    takenFrom(*B);
     setNode(Res, plain(Node::Own));
     S->N[Res].edit().Made = declaredMaker(declaredType(Addr));
     Val N = mk(Val::Owner);
@@ -3631,6 +3678,8 @@ void FunctionCheck::store(cir::StoreOp Op) {
   }
   if (forgetsMaker(V, declaredType(D), "the place it is stored in"))
     return;
+  const Node *Given = node(XV && XV->Of ? XV->Of : V);
+  const bool Full = !Given || holds(*Given);
   takeOwner(V, "stored");
   if (Failed())
     return;
@@ -3643,6 +3692,11 @@ void FunctionCheck::store(cir::StoreOp Op) {
   if (!*B)
     return fail(SafeCRule::NoOwnershipRule, "an owner is stored in static data, which has no rule");
   mutate(*B, "a store" + here(), "this store", "the store");
+  if (Value A = Full && !place(D) ? ownerArray(*B) : Value()) {
+    auto [It, New] = S->Arrays.try_emplace(A, State::Once);
+    if (!New)
+      It->second = It->second == State::Taken ? State::Once : State::Often;
+  }
 }
 
 void FunctionCheck::call(cir::CallOp Op) {
@@ -3781,6 +3835,8 @@ void FunctionCheck::call(cir::CallOp Op) {
       Val *V = val(A);
       if (V && (V->K == Val::Owner || V->K == Val::Null || V->K == Val::Static))
         continue;
+      if (V && V->Of && node(V->Of))
+        takenFrom(V->Of);
       auto Pl = placeOf(A);
       if (Pl && !PT.isNull() && pointerKind(PT) == "empties") {
         Emptied.push_back(*Pl);
@@ -4672,6 +4728,9 @@ void FunctionCheck::ret(cir::ReturnOp Op) {
     if (Failed())
       return;
   }
+  for (auto &KV : Vars)
+    if (lostElements(KV.first, "before the function returns"))
+      return;
   // Struct variables end here: their owning fields hold nothing. An
   // '_Empties' parameter is left that way too.
   for (auto &KV : Vars) {
@@ -5001,6 +5060,14 @@ void FunctionCheck::operation(mlir::Operation *Op) {
           // 'if (!n->next)': on this branch the field holds nothing.
           E.F[Pl->first].edit().set(Pl->second, true);
         }
+        // 'a[0] = malloc(n); if (!a[0]) return;': the one owner the array was
+        // given is null here.
+        // (Another field of the element says nothing about its owner.)
+        const FieldDecl *Tested = fieldOf(T->first);
+        Val *At = !Tested || isOwned(Tested->getType()) ? val(T->first) : nullptr;
+        if (Value A = At && At->Of && node(At->Of) ? ownerArray(At->Of) : Value())
+          if (auto It = E.Arrays.find(A); It != E.Arrays.end() && It->second == State::Once)
+            E.Arrays.erase(It);
       }
       flow(To, Ops, E);
     };
