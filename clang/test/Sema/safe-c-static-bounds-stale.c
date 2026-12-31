@@ -147,3 +147,45 @@ __bounds_proven int nan_path(double d, int v) {
     return 0;
   return a[v]; // expected-error {{cannot prove}} expected-note 0+{{}}
 }
+
+// A call's result is one value, but the call may change what another operand
+// reads: a count read from memory, before or after the call.
+struct Len { size_t n; unsigned char st[16]; };
+struct Flex { size_t n; unsigned char d[] __counted_by(n); };
+extern size_t g_len;
+const unsigned char *__counted_by(len) view(const void *_Nullable p, size_t len); // expected-note 0+{{}}
+const unsigned char *__counted_by(len) view_s(struct Len *s, size_t len); // expected-note 0+{{}}
+void take(const unsigned char *__counted_by(len) p, size_t len); // expected-note 0+{{}}
+void take2(const unsigned char *__counted_by(len) p, const unsigned char *__counted_by(len) q, size_t len); // expected-note 0+{{}}
+void take_st(unsigned char st[16], const unsigned char *__counted_by(len) p, size_t len); // expected-note 0+{{}}
+size_t next_len(void);
+struct Len *other(void);
+__bounds_proven void result_field_count(struct Len *s) {
+  take(view_s(s, s->n), s->n); // expected-error {{cannot prove}} expected-note 0+{{}}
+}
+__bounds_proven void result_global_count(const void *p) {
+  take(view(p, g_len), g_len); // expected-error {{cannot prove}} expected-note 0+{{}}
+}
+__bounds_proven void result_count_written(struct Len *s, const void *p) {
+  take(view(p, s->n), s->n + (s->n = 0, 0)); // expected-error {{cannot prove}} expected-note 0+{{}}
+}
+__bounds_proven void result_larger_count(const void *p, size_t n) {
+  take(view(p, n), n + 1); // expected-error {{cannot prove}} expected-note 0+{{}}
+}
+__bounds_proven void result_other_count(const void *p, size_t n) {
+  take(view(p, n), next_len()); // expected-error {{cannot prove}} expected-note 0+{{}}
+}
+__bounds_proven void two_results(const void *p, size_t n, size_t m) {
+  take2(view(p, n), view(p, m), n); // expected-error 1+{{cannot prove}} expected-note 0+{{}}
+}
+__bounds_proven void two_results_field_count(struct Len *s, const void *p) {
+  take2(view(p, s->n), view_s(s, s->n), s->n); // expected-error 1+{{cannot prove}} expected-note 0+{{}}
+}
+// An array field's address reads the pointer it is reached through.
+__bounds_proven void array_field_pointer_written(struct Len *s, const void *p, size_t n) {
+  take_st((s = other())->st, view_s(s, n), n); // expected-error 1+{{cannot prove}} expected-note 0+{{}}
+}
+// A flexible array's bounds are its count, which the call may change.
+__bounds_proven void flexible_beside_call(struct Flex *f, struct Len *s) {
+  take2(f->d, view_s(s, f->n), f->n); // expected-error 1+{{cannot prove}} expected-note 0+{{}}
+}

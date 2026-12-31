@@ -1988,12 +1988,22 @@ private:
     if (!E || isa<UnaryExprOrTypeTraitExpr, OffsetOfExpr>(E))
       return;
     if (const auto *OVE = dyn_cast<OpaqueValueExpr>(E))
-      return effects(OVE->getSourceExpr(), Out);
-    // An array's address is not a read of it.
+      return SharedCalls && SharedCalls->count(OVE)
+                 ? void()
+                 : effects(OVE->getSourceExpr(), Out);
+    // An array's address is not a read of it. For an array field of fixed
+    // size reached through a pointer ('s->buf'), it reads the pointer only:
+    // neither the address nor the size depends on what the struct holds.
     if (const auto *CE = dyn_cast<ImplicitCastExpr>(E);
-        CE && CE->getCastKind() == CK_ArrayToPointerDecay &&
-        isa<DeclRefExpr>(CE->getSubExpr()->IgnoreParens()))
-      return;
+        CE && CE->getCastKind() == CK_ArrayToPointerDecay) {
+      const Expr *A = CE->getSubExpr()->IgnoreParens();
+      if (isa<DeclRefExpr>(A))
+        return;
+      if (const auto *ME = dyn_cast<MemberExpr>(A);
+          ME && ME->isArrow() && isa<FieldDecl>(ME->getMemberDecl()) &&
+          Ctx.getAsConstantArrayType(ME->getType()))
+        return effects(ME->getBase(), Out);
+    }
     // A pointer is read with its count.
     auto Counts = [&](QualType T) {
       if (const auto *BT = T->getAs<BoundsAttributedType>())
@@ -2052,11 +2062,35 @@ private:
                                          Y.Reads.empty());
            });
   }
+  /// The call results in E that were computed once and saved: opaque values
+  /// whose source is a call.
+  static void savedCalls(const Stmt *E,
+                         llvm::SmallPtrSetImpl<const OpaqueValueExpr *> &Out) {
+    if (!E)
+      return;
+    if (const auto *OVE = dyn_cast<OpaqueValueExpr>(E)) {
+      if (isa<CallExpr>(OVE->getSourceExpr()->IgnoreParens()))
+        Out.insert(OVE);
+      return savedCalls(OVE->getSourceExpr(), Out);
+    }
+    for (const Stmt *C : E->children())
+      savedCalls(C, Out);
+  }
+  /// Set while Y's effects are collected: the saved call results X holds too.
+  const llvm::SmallPtrSetImpl<const OpaqueValueExpr *> *SharedCalls = nullptr;
   bool disturbs(const Expr *X, const Expr *Y) {
     Effects EX, EY;
     effects(X, EX);
     if (!EX.writes())
       return false;
+    // A call result that both operands hold is one call, made once: its
+    // value is the result, which nothing later changes, so the call does not
+    // disturb itself ('use(get(p, n), n)' checks get's result against its
+    // own bounds). Whatever else Y reads is still compared with all X writes,
+    // that call included.
+    llvm::SmallPtrSet<const OpaqueValueExpr *, 4> Shared;
+    savedCalls(X, Shared);
+    llvm::SaveAndRestore<decltype(SharedCalls)> Skip(SharedCalls, &Shared);
     effects(Y, EY);
     return disturbs(EX, EY);
   }
