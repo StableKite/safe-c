@@ -37,7 +37,7 @@ std::unordered_map<std::string, std::string> make_map_try_emplace() {
 
 int main() {
   return make_pair_lit().first.size() + make_pair_mixed().second +
-                 make_map_lit().size() + make_opt_lit()->size() +
+                 make_map_lit().size() + make_opt_lit().value().size() +
                  make_vec_emplace().size() + make_map_try_emplace().size() ==
                  8
              ? 0

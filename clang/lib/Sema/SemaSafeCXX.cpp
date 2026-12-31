@@ -7707,8 +7707,9 @@ class NullChecker {
   // Whether an expression of std::optional type may be empty. Like
   // std::expected, an optional is how a function says it may have nothing to
   // give, so one that comes back from a call is empty until checked
-  // (std::make_optional and a moved or copied local excepted). Parameters and
-  // members stay trusted, as for smart pointers.
+  // (std::make_optional and a moved or copied local excepted). So is a
+  // parameter: its type tells the caller that it may pass nothing. Members stay
+  // trusted.
   std::variant<bool, unsigned> classifyOptional(const Expr *E,
                                                 const llvm::BitVector &St) {
     for (;;) {
@@ -7759,28 +7760,89 @@ class NullChecker {
     }
     return false;
   }
+  // std::optional, std::expected and safe::result say in their type that the
+  // value may be missing, which a smart pointer says with _Nullable.
+  static bool mayLackValue(QualType T) {
+    return isExpectedType(T) || stdRecordName(T) == "optional";
+  }
   // A smart pointer parameter taken by value starts non-null unless it is
   // declared _Nullable (those have their own rule), and reset(), release() or
-  // assigning nullptr empties it like a local.
+  // assigning nullptr empties it like a local. One whose type may lack a value
+  // starts without one, however it is passed.
   static bool trackedParam(const VarDecl *VD) {
     const auto *P = dyn_cast<ParmVarDecl>(VD);
+    if (P && mayLackValue(P->getType().getNonReferenceType()))
+      return true;
     if (!P || P->getType()->isLValueReferenceType())
       return false;
     StringRef N = stdRecordName(P->getType().getNonReferenceType());
     return (N == "unique_ptr" || N == "shared_ptr") && !isNullableParam(P);
   }
+  // Whether a call has argument A by a reference it can empty it through. The
+  // object of an operator is not one: transfer() knows what each does to it.
+  static bool mayTakeValue(const Stmt *Call, const Expr *A) {
+    if (!mayLackValue(A->getType()))
+      return false;
+    const auto *CE = dyn_cast<CallExpr>(Call);
+    const FunctionDecl *FD =
+        CE ? CE->getDirectCallee()
+           : cast<CXXConstructExpr>(Call)->getConstructor();
+    if (isa<CXXOperatorCallExpr>(Call) && isa_and_nonnull<CXXMethodDecl>(FD) &&
+        CE->getArg(0) == A)
+      return false;
+    if (FD && isInStd(FD) &&
+        llvm::is_contained({"move", "forward", "as_const", "swap"},
+                           calledName(FD)))
+      return false;
+    const ParmVarDecl *P = paramForArg(Call, A);
+    if (!P)
+      return A->isLValue() && !A->getType().isConstQualified();
+    QualType T = P->getType();
+    return T->isLValueReferenceType() &&
+           !T.getNonReferenceType().isConstQualified();
+  }
+  // A local, or a reference to something whose type may lack a value.
+  static bool trackedLocal(const VarDecl *VD) {
+    QualType T = VD->getType();
+    return VD->isLocalVarDecl() &&
+           (T->isLValueReferenceType() ? mayLackValue(T.getNonReferenceType())
+                                       : isNullableType(T.getNonReferenceType()));
+  }
   std::optional<unsigned> var(const Expr *E) {
     const auto *DRE =
         dyn_cast_or_null<DeclRefExpr>(E ? E->IgnoreParenImpCasts() : nullptr);
     const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-    if (!VD || !(VD->isLocalVarDecl() || trackedParam(VD)) ||
-        VD->getType()->isLValueReferenceType() ||
-        !isNullableType(VD->getType().getNonReferenceType()))
+    if (!VD || !(trackedLocal(VD) || trackedParam(VD)))
       return std::nullopt;
     auto [It, New] = Index.try_emplace(VD, Vars.size());
     if (New)
       Vars.push_back(VD);
     return It->second;
+  }
+  // A new value that a call returns, or one of two: no check can name it. An
+  // element (v[i], v.front()) is trusted, as members are.
+  static bool isUnnamedValue(const Expr *E) {
+    if (!mayLackValue(E->getType()))
+      return false;
+    E = E->IgnoreParenImpCasts();
+    return !E->isLValue() || isa<MaterializeTemporaryExpr>(E) ||
+           isa<AbstractConditionalOperator>(E);
+  }
+  void swapStates(const Expr *A, const Expr *B, llvm::BitVector &St) {
+    auto IA = var(A), IB = var(B);
+    St.resize(Vars.size());
+    bool SA = mayBeMissing(A, St), SB = mayBeMissing(B, St);
+    if (IA)
+      St[*IA] = SB;
+    if (IB)
+      St[*IB] = SA;
+  }
+  bool mayBeMissing(const Expr *E, const llvm::BitVector &St) {
+    auto V = classify(E, St);
+    if (const bool *B = std::get_if<bool>(&V))
+      return *B;
+    unsigned I = std::get<unsigned>(V);
+    return I >= St.size() || St[I];
   }
   // What a value assigned or used to initialize gives: true if it may be
   // null, false if not, or the state of another tracked local.
@@ -7849,7 +7911,7 @@ class NullChecker {
       if (const auto *DS = dyn_cast<DeclStmt>(St0)) {
         for (const Decl *D : DS->decls())
           if (const auto *VD = dyn_cast<VarDecl>(D);
-              VD && VD->isLocalVarDecl() && isNullableType(VD->getType())) {
+              VD && trackedLocal(VD)) {
             auto [It, New] = Index.try_emplace(VD, Vars.size());
             if (New) {
               Vars.push_back(VD);
@@ -7876,6 +7938,12 @@ class NullChecker {
           St.resize(Vars.size());
           set(St, *I, classify(CE->getArg(1), St));
         }
+      if (const auto *CE = dyn_cast<CallExpr>(St0);
+          CE && CE->getNumArgs() == 2 && CE->getDirectCallee() &&
+          isInStd(CE->getDirectCallee()) &&
+          calledName(CE->getDirectCallee()) == "swap" &&
+          mayLackValue(CE->getArg(0)->getType()))
+        swapStates(CE->getArg(0), CE->getArg(1), St);
       if (auto OC = lifetimes::getSafeCXXCall(St0); OC && OC->getNumArgs() > 0)
         if (auto I = var(OC->getArg(0))) {
           if (*I >= St.size())
@@ -7898,6 +7966,18 @@ class NullChecker {
                     .c_str(),
                 Hint.c_str());
           }
+        } else if (Report &&
+                   (OC->getOperator() == OO_Star ||
+                    OC->getOperator() == OO_Arrow) &&
+                   isUnnamedValue(OC->getArg(0)) &&
+                   mayBeMissing(OC->getArg(0), St)) {
+          // Nothing here checked it.
+          bool Exp = isExpectedType(OC->getArg(0)->getType());
+          ban(S, Rule::MayBeNull, OC->getBeginLoc(),
+              Exp ? "dereferencing a result that may hold an error"
+                  : "dereferencing an optional that may be empty",
+              "store it in a local and check it first (if (o)), or use "
+              ".value(), which throws");
         }
       // A callee taking std::unique_ptr<T> _Nullable & may empty it, and so
       // may one nobody can see here.
@@ -7909,6 +7989,7 @@ class NullChecker {
           if (auto I = var(A);
               I && (smartRefParamKind(paramForArg(St0, A)) ==
                         SmartField::Nullable ||
+                    mayTakeValue(St0, A) ||
                     emptiedOutOfSight(cast<Expr>(St0), A))) {
             if (*I >= St.size())
               St.resize(Vars.size());
@@ -7938,8 +8019,11 @@ class NullChecker {
               St[*I] = true;
             else if (N == "reset" || N == "emplace")
               St[*I] = false;
+            else if (N == "swap" && MC->getNumArgs() == 1 &&
+                     mayLackValue(Vars[*I]->getType().getNonReferenceType()))
+              swapStates(MC->getImplicitObjectArgument(), MC->getArg(0), St);
             else if (N == "swap")
-              St[*I] = isExpected(Vars[*I]);
+              St[*I] = false;
           }
     }
   }
@@ -7949,6 +8033,9 @@ class NullChecker {
     if (!C)
       return std::nullopt;
     C = C->IgnoreParenImpCasts();
+    // std::nullopt == o runs o == std::nullopt.
+    if (const auto *RB = dyn_cast<CXXRewrittenBinaryOperator>(C))
+      return test(RB->getSemanticForm());
     if (const auto *U = dyn_cast<UnaryOperator>(C);
         U && U->getOpcode() == UO_LNot) {
       if (auto T = test(U->getSubExpr()))
@@ -7971,11 +8058,8 @@ class NullChecker {
         std::swap(A, B);
       auto I = var(A);
       const Expr *BI = B->IgnoreImplicit();
-      bool IsNull = isa<CXXNullPtrLiteralExpr>(BI->IgnoreParenImpCasts());
-      if (const auto *D = dyn_cast<DeclRefExpr>(BI->IgnoreParenImpCasts());
-          D && D->getDecl()->getIdentifier() &&
-          D->getDecl()->getName() == "nullopt")
-        IsNull = true;
+      bool IsNull = isa<CXXNullPtrLiteralExpr>(BI->IgnoreParenImpCasts()) ||
+                    stdRecordName(B->getType()) == "nullopt_t";
       if (I && IsNull)
         return std::make_pair(*I, OC->getOperator() == OO_ExclaimEqual);
     }
@@ -8122,15 +8206,21 @@ public:
     if (!Cfg)
       return;
     // Collect the tracked locals first so every state has their size.
+    bool Unnamed = false; // an optional with no name is dereferenced
     for (const CFGBlock *B : *Cfg)
       for (const CFGElement &E : *B)
-        if (auto CS = E.getAs<CFGStmt>())
+        if (auto CS = E.getAs<CFGStmt>()) {
+          if (auto OC = lifetimes::getSafeCXXCall(CS->getStmt());
+              OC && (OC->getOperator() == OO_Star ||
+                     OC->getOperator() == OO_Arrow))
+            Unnamed |= isUnnamedValue(OC->getArg(0));
           if (const auto *DS = dyn_cast<DeclStmt>(CS->getStmt()))
             for (const Decl *D : DS->decls())
               if (const auto *VD = dyn_cast<VarDecl>(D);
-                  VD && VD->isLocalVarDecl() && isNullableType(VD->getType()))
+                  VD && trackedLocal(VD))
                 Index.try_emplace(VD, Vars.size()).second ? Vars.push_back(VD)
                                                           : void();
+        }
     if (const auto *FD = dyn_cast_or_null<FunctionDecl>(AC.getDecl()))
       for (const ParmVarDecl *P : FD->parameters())
         if (trackedParam(P) && Index.try_emplace(P, Vars.size()).second)
@@ -8140,12 +8230,16 @@ public:
     for (const VarDecl *VD : Emptied)
       if (Index.try_emplace(VD, Vars.size()).second)
         Vars.push_back(VD);
-    if (Vars.empty())
+    if (Vars.empty() && !Unnamed)
       return;
     unsigned N = Vars.size();
     llvm::BitVector Start(N);
     for (const VarDecl *VD : Emptied)
       Start.set(Index[VD]);
+    for (const VarDecl *VD : Vars)
+      if (isa<ParmVarDecl>(VD) &&
+          mayLackValue(VD->getType().getNonReferenceType()))
+        Start.set(Index[VD]);
     std::vector<llvm::BitVector> Out(Cfg->getNumBlockIDs(), llvm::BitVector(N));
     std::vector<bool> Seen(Cfg->getNumBlockIDs(), false);
     auto In = [&](const CFGBlock &B) {
