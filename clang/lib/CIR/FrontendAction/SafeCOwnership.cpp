@@ -287,6 +287,9 @@ class FunctionCheck {
   llvm::DenseMap<Value, Val> Vals;
   struct Var {
     const VarDecl *VD = nullptr; // null for the return slot
+    // The type of a struct the program gave no name, such as a compound
+    // literal; null for the rest.
+    const RecordDecl *Unnamed = nullptr;
     std::string Scope, Name;
     bool Pointer = false, Owned = false, Capable = true;
     const RecordDecl *View = nullptr;
@@ -642,6 +645,9 @@ private:
     if (VIt != Vars.end() && VIt->second.VD) {
       QualType T = VIt->second.VD->getType();
       RD = (Ptr ? T->getPointeeType() : T)->getAsRecordDecl();
+    } else if (VIt != Vars.end() && VIt->second.Unnamed) {
+      RD = VIt->second.Unnamed;
+      Out = "(unnamed " + QualType(R.Ctx.getCanonicalTagType(RD)).getAsString() + ")";
     }
     bool First = true;
     for (unsigned I : P) {
@@ -676,10 +682,12 @@ private:
   /// The struct a place's fields belong to.
   const RecordDecl *placeRecord(Value Root, ArrayRef<unsigned> P) const {
     auto VIt = Vars.find(Root);
-    if (VIt == Vars.end() || !VIt->second.VD)
+    if (VIt == Vars.end())
       return nullptr;
-    QualType T = VIt->second.VD->getType();
-    const RecordDecl *RD = (VIt->second.Pointer ? T->getPointeeType() : T)->getAsRecordDecl();
+    const RecordDecl *RD = VIt->second.Unnamed;
+    if (const VarDecl *VD = VIt->second.VD)
+      RD = (VIt->second.Pointer ? VD->getType()->getPointeeType() : VD->getType())
+               ->getAsRecordDecl();
     for (unsigned I : P) {
       const FieldDecl *F = nullptr;
       if (RD)
@@ -2600,6 +2608,8 @@ void FunctionCheck::alloca_(cir::AllocaOp Op) {
   X.Name = Op.getReturnSlot() ? std::string("__retval") : Op.getName().str();
   X.Pointer = isPtr(T);
   const VarDecl *VD = Op.getReturnSlot() ? nullptr : Gen.getLocalVar(Op);
+  if (!VD && !Op.getReturnSlot())
+    X.Unnamed = recordOf(T);
   const auto *Parm = dyn_cast_or_null<ParmVarDecl>(VD);
   if (auto L = Locals.find(VD); L != Locals.end()) {
     X.VD = VD;
@@ -4666,12 +4676,13 @@ void FunctionCheck::ret(cir::ReturnOp Op) {
   // '_Empties' parameter is left that way too.
   for (auto &KV : Vars) {
     const Var &X = KV.second;
-    if (!X.VD || X.Name.empty() || X.Name.front() == '.')
+    if (!X.VD && !X.Unnamed)
       continue;
-    bool Empties = isa<ParmVarDecl>(X.VD) && pointerKind(X.VD->getType()) == "empties";
-    if (X.Pointer ? !Empties : isa<ParmVarDecl>(X.VD))
+    const bool Parm = isa_and_nonnull<ParmVarDecl>(X.VD);
+    bool Empties = Parm && pointerKind(X.VD->getType()) == "empties";
+    if (X.Pointer ? !Empties : Parm)
       continue;
-    if (!X.Pointer && !X.VD->getType()->getAsRecordDecl())
+    if (!X.Pointer && !placeRecord(KV.first, {}))
       continue;
     if (!node(KV.first)) // not declared on this path
       continue;
@@ -4679,7 +4690,9 @@ void FunctionCheck::ret(cir::ReturnOp Op) {
       return fail(SafeCRule::MayLeak, pathName(KV.first, *Full) +
                                           " may still own memory when the function "
                                           "returns; " +
-                                          (Empties ? "an '_Empties' parameter is left empty"
+                                          (X.Unnamed ? "give the struct a name, so that the field "
+                                                       "can be freed"
+                                           : Empties ? "an '_Empties' parameter is left empty"
                                                    : "free it, or pass the struct to a function "
                                                      "whose parameter is '_Empties'"));
   }
