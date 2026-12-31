@@ -3061,6 +3061,12 @@ CIRGenFunction::emitAArch64BuiltinExpr(unsigned builtinID, const CallExpr *expr,
   // defer to common code if it's been added to our special map.
   assert(!cir::MissingFeatures::aarch64SIMDIntrinsics());
 
+  // Safe C: a general builtin this file has no code for also lands here
+  // ('__builtin_stack_address()'); with no arguments it is no NEON intrinsic,
+  // and the caller reports it as unimplemented.
+  if (expr->getNumArgs() == 0)
+    return std::nullopt;
+
   const Expr *arg = expr->getArg(expr->getNumArgs() - 1);
   NeonTypeFlags type(0);
   // A trailing constant integer is used for discriminating overloaded builtin
