@@ -8796,7 +8796,7 @@ static const FieldDecl *namedField(const Expr *E) {
 // the type, which is easy to get wrong, so the fix shows the whole spelling.
 static std::string declareNullable(const ValueDecl *F) {
   if (!F)
-    return "declare it _Nullable";
+    return "keep it in a struct as a _Nullable member";
   return "declare it '" +
          F->getType().getAsString(F->getASTContext().getPrintingPolicy()) +
          " _Nullable " + F->getName().str() + "'";
