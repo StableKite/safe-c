@@ -35,6 +35,7 @@ int main() {
       n += v[i][j].size();
   std::vector<std::optional<std::string_view>> o;
   o.push_back(std::optional<std::string_view>(lines[0]));
-  size_t m = o[0] ? o[0]->size() : 0;
+  const auto &first = o[0];
+  size_t m = first ? first->size() : 0;
   return n == 2 * lines[0].size() && m == lines[0].size() && v.back().back() == lines[1] && count(v) > 0 ? 0 : 1;
 }

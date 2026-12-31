@@ -152,13 +152,30 @@ int copied_after_check(int n) {
   return b->size();
 }
 
-// Members are trusted.
+// So may a member be, whatever code ran before this.
 struct Holder {
   std::optional<Vec> o;
 };
 int member(Holder &h) {
   std::optional<Vec> b = h.o;
+  return b->size() + // expected-error {{dereferencing 'b', which may be null here is not allowed in Safe C++}}
+         h.o->size(); // expected-error {{dereferencing 'h.o', which may be null here is not allowed in Safe C++}}
+}
+int member_checked(Holder &h) {
+  if (!h.o)
+    return 0;
+  std::optional<Vec> b = h.o;
   return b->size() + h.o->size();
+}
+int member_other(Holder &h, Holder &g) {
+  return h.o ? g.o->size() : 0; // expected-error {{dereferencing 'g.o', which may be null here is not allowed in Safe C++}}
+}
+int member_reset(Holder &h) {
+  Holder &g = h;
+  if (!h.o)
+    return 0;
+  g.o.reset();
+  return h.o->size(); // expected-error {{dereferencing 'h.o', which may be null here is not allowed in Safe C++}}
 }
 
 // A parameter may be empty, however it is passed: its type says so to callers.
