@@ -8029,22 +8029,30 @@ public:
     CaptureEmptied(NullChecker &C, const DeclContext *Closure,
            SmallVectorImpl<const VarDecl *> &Out)
         : C(C), Closure(Closure), Out(Out) {}
+    // An instance of a generic lambda names the captures of its pattern.
+    bool isOurs(const VarDecl *VD) const {
+      const auto *Of = dyn_cast<CXXMethodDecl>(VD->getDeclContext());
+      return Of && Of->getParent()->getTemplateInstantiationPattern() ==
+                       cast<CXXMethodDecl>(Closure)
+                           ->getParent()
+                           ->getTemplateInstantiationPattern() &&
+             Of->getParent()->getBeginLoc() ==
+                 cast<CXXMethodDecl>(Closure)->getParent()->getBeginLoc();
+    }
     // The closure class has no captures yet when its body is checked, so a
     // capture is known by how the body names it.
     void empties(const Expr *E) {
       const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
       const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
       if (!VD || VD->getType()->isReferenceType() ||
-          !(VD->isInitCapture() ? VD->getDeclContext() == Closure
+          !(VD->isInitCapture() ? isOurs(VD)
                                 : DRE->refersToEnclosingVariableOrCapture()))
         return;
-      StringRef N = stdRecordName(VD->getType());
-      if ((N == "unique_ptr" || N == "shared_ptr") &&
-          !llvm::is_contained(Out, VD))
+      if (isNullableType(VD->getType()) && !llvm::is_contained(Out, VD))
         Out.push_back(VD);
     }
     bool VisitCXXStaticCastExpr(CXXStaticCastExpr *E) {
-      if (E->isXValue())
+      if (E->isXValue() && isSmartPtrValueType(E->getSubExpr()->getType().getUnqualifiedType()))
         empties(E->getSubExpr());
       return true;
     }
@@ -8062,10 +8070,18 @@ public:
           empties(OC->getArg(0));
       }
       if (FD && isInStd(FD) &&
-          llvm::is_contained({"move", "forward", "exchange", "swap"},
+          llvm::is_contained({"move", "forward", "swap"},
                              calledName(FD)))
         for (const Expr *A : CE->arguments())
-          empties(A);
+          if (calledName(FD) == "swap" ||
+              isSmartPtrValueType(A->getType().getUnqualifiedType()))
+            empties(A);
+      if (FD && isInStd(FD) && calledName(FD) == "exchange" &&
+          CE->getNumArgs() == 2) {
+        auto V = C.classify(CE->getArg(1), llvm::BitVector());
+        if (!std::holds_alternative<bool>(V) || std::get<bool>(V))
+          empties(CE->getArg(0));
+      }
       return true;
     }
   };
