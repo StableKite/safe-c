@@ -267,7 +267,7 @@ safe::task<int> shared_scope_ends_first() {
   co_return co_await one();
 }
 
-int take(const std::shared_ptr<int> &, int);
+int take(const std::shared_ptr<int> _Nullable &, int);
 safe::task<int> temporary_across() {
   co_return take(std::shared_ptr<int>(), co_await one()); // expected-error {{a value that is not safe to send to another thread alive across co_await}}
 }

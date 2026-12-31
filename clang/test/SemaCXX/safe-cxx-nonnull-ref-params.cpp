@@ -24,7 +24,7 @@ int via_ref() {
 }
 
 void emptying(std::unique_ptr<T> &p, std::shared_ptr<T> &s,
-              std::unique_ptr<T> q) {
+              std::unique_ptr<T> _Nullable q) {
   p.reset(); // expected-error {{resetting non-null reference parameter 'p' is not allowed in Safe C++}}
   T *raw = p.release(); // expected-error {{releasing non-null reference parameter 'p' is not allowed in Safe C++}}
   p = nullptr; // expected-error {{assigning a value that may be null to non-null reference parameter 'p' is not allowed in Safe C++}}
