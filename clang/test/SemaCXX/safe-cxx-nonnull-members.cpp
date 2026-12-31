@@ -77,7 +77,7 @@ struct Ops {
   std::unique_ptr<T> &handOut() { return p; } // expected-error {{a non-const reference to non-null member 'p' is not allowed in Safe C++; the code holding it could reset it; pass it as a const reference, or pass *p}}
   void viaRef() {
     auto &r = p; // expected-error {{a non-const reference to non-null member 'p'}}
-    r.reset();
+    r.reset(); // expected-error {{resetting an element is not allowed in Safe C++}}
   }
   void sharedReset() { s.reset(); } // expected-error {{resetting non-null member 's' is not allowed in Safe C++; assign a new value with std::make_shared, or declare it 'std::shared_ptr<T> _Nullable s' and check it before use}}
   void sharedNull() { s = nullptr; } // expected-error {{assigning a value that may be null to non-null member 's'}}
@@ -154,7 +154,7 @@ struct Opt {
   std::unique_ptr<T> _Nullable p;
   std::shared_ptr<const T> _Nullable s;
   void change();
-  int unchecked() { return p->v; } // expected-error {{dereferencing _Nullable member 'p' without checking it is not allowed in Safe C++; check it first in this function (if (p)), with no call to a non-const method or user function in between (bind auto &x = *p; once it is checked)}}
+  int unchecked() { return p->v; } // expected-error {{dereferencing _Nullable member 'p' without checking it is not allowed in Safe C++; check it in an 'if' right before the use (if (p)), with no call to a non-const method or user function in between; if it is checked already, simplify the code so the checker can see it: test p itself, not a saved bool, and bind auto &x = *p; once it is checked}}
   int callBetween() {
     if (p) {
       change();

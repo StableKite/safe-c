@@ -131,7 +131,7 @@ lldb-scripted-process-buffer	refused	SCX0215	accepted	-
 llvm-cgdata-options	banned	SCX0103	accepted	-
 llvm-globalisel-matcher-moved	refused	SCX0216	accepted	-
 llvm-lcssa-densemap-ref	refused	SCX0004	accepted	-
-llvm-matrix-fused-insts	stopped	-	accepted	-
+llvm-matrix-fused-insts	refused	SCX0216	refused	SCX0216
 llvm-pgo-loop-candidates	refused	SCX0004	accepted	-
 llvm-yaml-block-scalar	refused	SCX0004	accepted	-
 mediainfo-riff-alignment	stopped	-	accepted	-
@@ -199,7 +199,7 @@ tensorflow-session-handle	refused	SCX0216	accepted	-
 tensorflow-sparse-count-weights	stopped	-	accepted	-
 tensorflow-sparse-fill-empty-rows-grad	stopped	-	accepted	-
 tensorflow-string-ngrams-splits	stopped	-	accepted	-
-tensorflow-switch-output	stopped	-	accepted	-
+tensorflow-switch-output	refused	SCX0216	refused	SCX0216
 terminal-alt-buffer	refused	SCX0004	accepted	-
 tf-access-info-erase	refused	SCX0001	accepted	-
 tf-boosted-trees-double-owner	banned	SCX0030	accepted	-
