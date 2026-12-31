@@ -7831,6 +7831,9 @@ class NullChecker {
     return false;
   }
   void set(llvm::BitVector &St, unsigned I, std::variant<bool, unsigned> V) {
+    // Classifying V may have been the first look at a variable.
+    if (St.size() < Vars.size())
+      St.resize(Vars.size());
     if (const bool *B = std::get_if<bool>(&V))
       St[I] = *B;
     else
@@ -8008,46 +8011,33 @@ class NullChecker {
 
 public:
   NullChecker(Sema &S, AnalysisDeclContext &AC) : S(S), AC(AC) {}
-  // The smart pointers this lambda keeps a copy of and empties: the next call
-  // finds them empty.
+  // The captured smart pointers this lambda empties: its next call finds them
+  // empty.
   SmallVector<const VarDecl *, 2> emptiedCaptures() {
     SmallVector<const VarDecl *, 2> Out;
     const auto *MD = dyn_cast_or_null<CXXMethodDecl>(AC.getDecl());
-    if (!MD || !MD->getParent()->isLambda() || MD->isConst() ||
+    if (!MD || !MD->getParent()->isLambda() ||
         MD->getOverloadedOperator() != OO_Call)
-      return Out;
-    llvm::SmallPtrSet<const VarDecl *, 4> Copies;
-    auto Add = [&](const ValueDecl *D) {
-      const auto *VD = dyn_cast<VarDecl>(D);
-      StringRef N = VD ? stdRecordName(VD->getType()) : StringRef();
-      if (N == "unique_ptr" || N == "shared_ptr")
-        Copies.insert(VD);
-    };
-    // The body is checked before the closure class is given its captures; an
-    // instantiated body, after.
-    if (const sema::LambdaScopeInfo *LSI = S.getCurLambda();
-        LSI && LSI->CallOperator == MD) {
-      for (const sema::Capture &C : LSI->Captures)
-        if (C.isVariableCapture() && C.isCopyCapture())
-          Add(C.getVariable());
-    } else {
-      for (const LambdaCapture &C : MD->getParent()->captures())
-        if (C.capturesVariable() && C.getCaptureKind() == LCK_ByCopy)
-          Add(C.getCapturedVar());
-    }
-    if (Copies.empty())
       return Out;
     struct Finder : RecursiveASTVisitor<Finder> {
       NullChecker &C;
-      llvm::SmallPtrSetImpl<const VarDecl *> &Copies;
+      const CXXMethodDecl *MD;
       SmallVectorImpl<const VarDecl *> &Out;
-      Finder(NullChecker &C, llvm::SmallPtrSetImpl<const VarDecl *> &Copies,
+      Finder(NullChecker &C, const CXXMethodDecl *MD,
              SmallVectorImpl<const VarDecl *> &Out)
-          : C(C), Copies(Copies), Out(Out) {}
+          : C(C), MD(MD), Out(Out) {}
+      // The closure class has no captures yet when its body is checked, so a
+      // capture is known by how the body names it.
       void empties(const Expr *E) {
         const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
         const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-        if (VD && Copies.erase(VD))
+        if (!VD || VD->getType()->isReferenceType() ||
+            !(VD->isInitCapture() ? VD->getDeclContext() == MD
+                                  : DRE->refersToEnclosingVariableOrCapture()))
+          return;
+        StringRef N = stdRecordName(VD->getType());
+        if ((N == "unique_ptr" || N == "shared_ptr") &&
+            !llvm::is_contained(Out, VD))
           Out.push_back(VD);
       }
       bool VisitCXXStaticCastExpr(CXXStaticCastExpr *E) {
@@ -8075,7 +8065,7 @@ public:
             empties(A);
         return true;
       }
-    } V(*this, Copies, Out);
+    } V(*this, MD, Out);
     V.TraverseStmt(const_cast<Stmt *>(AC.getBody()));
     return Out;
   }
