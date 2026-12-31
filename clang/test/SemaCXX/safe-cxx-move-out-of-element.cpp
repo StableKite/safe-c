@@ -96,6 +96,7 @@ void allowed(std::array<std::unique_ptr<int>, 5> &a,
 // A local reference names an element too: the one a range-for visits, or
 // a[0] bound to a name.
 void take(std::unique_ptr<int>);
+void take_nullable(std::unique_ptr<int> _Nullable);
 void through_reference(std::array<std::unique_ptr<int>, 5> &a) {
   for (std::unique_ptr<int> &m : a)
     take(std::move(m)); // expected-error {{moving out of element 'm' is not allowed in Safe C++}}
@@ -106,5 +107,5 @@ void through_reference(std::array<std::unique_ptr<int>, 5> &a) {
   for (std::unique_ptr<int> &m : a)
     take(std::exchange(m, std::make_unique<int>(3)));
   std::unique_ptr<int> _Nullable &s = slot(a);
-  take(std::move(s));
+  take_nullable(std::move(s));
 }

@@ -32,10 +32,11 @@ std::unique_ptr<T> maybe_local(bool c) {
 std::unique_ptr<T> from_nullable_call() {
   return find(1); // expected-error {{returning a value that may be null}}
 }
-// A parameter taken by value may be empty.
-std::unique_ptr<T> pass_through(std::unique_ptr<T> p) {
+// A _Nullable parameter may be empty. Any other holds an object.
+std::unique_ptr<T> pass_nullable(std::unique_ptr<T> _Nullable p) {
   return p; // expected-error {{returning a value that may be null}}
 }
+std::unique_ptr<T> pass_through(std::unique_ptr<T> p) { return p; }
 struct Base {
   virtual std::unique_ptr<T> create();
   virtual std::unique_ptr<T> _Nullable lookup();

@@ -41,9 +41,10 @@ struct Ctors {
   std::shared_ptr<int> s;
   Ctors() : s(std::make_shared<int>(1)) {} // expected-error {{a constructor that leaves non-null member 'p' empty or possibly null is not allowed in Safe C++; initialize it in the member initializer list or with a default member initializer, from std::make_unique(...) or a pointer checked non-null, or declare it 'std::unique_ptr<int> _Nullable p'}}
   explicit Ctors(int) : p(nullptr), s(std::make_shared<int>(1)) {} // expected-error {{a constructor that leaves non-null member 'p' empty or possibly null}}
-  // A parameter may be empty, _Nonnull or not.
-  explicit Ctors(std::unique_ptr<int> q) : p(std::move(q)), s(std::make_shared<int>(2)) {} // expected-error {{a constructor that leaves non-null member 'p' empty or possibly null}}
-  explicit Ctors(std::unique_ptr<int> _Nonnull q, int) : p(std::move(q)), s(std::make_shared<int>(2)) {} // expected-error {{a constructor that leaves non-null member 'p' empty or possibly null}}
+  // A _Nullable parameter may be empty.
+  explicit Ctors(std::unique_ptr<int> _Nullable q) : p(std::move(q)), s(std::make_shared<int>(2)) {} // expected-error {{a constructor that leaves non-null member 'p' empty or possibly null}}
+  // Any other holds an object: every call proves it.
+  explicit Ctors(std::unique_ptr<int> q, int) : p(std::move(q)), s(std::make_shared<int>(2)) {}
   explicit Ctors(char) : p(std::make_unique<int>(1)), s() {} // expected-error {{a constructor that leaves non-null member 's' empty or possibly null is not allowed in Safe C++; initialize it in the member initializer list or with a default member initializer, from std::make_shared(...)}}
   // Set in the body is too late: the member is empty until then.
   explicit Ctors(long) : s(std::make_shared<int>(1)) { p = std::make_unique<int>(2); } // expected-error {{a constructor that leaves non-null member 'p' empty or possibly null}}
@@ -68,8 +69,8 @@ struct Ops {
   T *release() { return p.release(); } // expected-error {{releasing non-null member 'p' is not allowed in Safe C++; assign a new value with std::make_unique, or declare it 'std::unique_ptr<T> _Nullable p' and check it before use}}
   void assignNull() { p = nullptr; } // expected-error {{assigning a value that may be null to non-null member 'p' is not allowed in Safe C++; assign std::make_unique(...) or a pointer checked non-null first, or declare it 'std::unique_ptr<T> _Nullable p'}}
   void assignEmpty() { p = {}; } // expected-error {{assigning a value that may be null to non-null member 'p'}}
-  void assignParam(std::unique_ptr<T> q) { p = std::move(q); } // expected-error {{assigning a value that may be null to non-null member 'p'}}
-  void swapParam(std::unique_ptr<T> q) { p.swap(q); } // expected-error {{swapping non-null member 'p' with a value that may be null is not allowed in Safe C++; swap it with another non-null member or a pointer checked non-null, or declare it _Nullable}}
+  void assignParam(std::unique_ptr<T> _Nullable q) { p = std::move(q); } // expected-error {{assigning a value that may be null to non-null member 'p'}}
+  void swapParam(std::unique_ptr<T> _Nullable q) { p.swap(q); } // expected-error {{swapping non-null member 'p' with a value that may be null is not allowed in Safe C++; swap it with another non-null member or a pointer checked non-null, or declare it _Nullable}}
   void stdSwap(std::unique_ptr<T> _Nullable &r) { std::swap(p, r); } // expected-error {{swapping non-null member 'p' with a value that may be null}}
   std::unique_ptr<T> moveOut() { return std::move(p); } // expected-error {{moving out of non-null member 'p' is not allowed in Safe C++; it would be empty afterwards; use std::exchange(p, std::make_unique(...)) to take it and put a new value in, or declare it _Nullable}}
   std::unique_ptr<T> exchangeNull() { return std::exchange(p, nullptr); } // expected-error {{std::exchange of non-null member 'p' with a value that may be null is not allowed in Safe C++; exchange it with std::make_unique(...) or a pointer checked non-null, or declare it 'std::unique_ptr<T> _Nullable p'}}
@@ -186,7 +187,7 @@ struct Opt {
 };
 
 // A function declared to return _Nonnull has its returns checked.
-std::unique_ptr<T> _Nonnull makeT(bool c, std::unique_ptr<T> q) {
+std::unique_ptr<T> _Nonnull makeT(bool c, std::unique_ptr<T> _Nullable q) {
   if (c)
     return std::make_unique<T>();
   return q; // expected-error {{returning a value that may be null from a function declared to return _Nonnull is not allowed in Safe C++; return std::make_unique(...) or a pointer checked non-null first}}

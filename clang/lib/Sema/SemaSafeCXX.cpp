@@ -7494,7 +7494,9 @@ public:
 // checked (if (e), e.has_value()); e.value() stays allowed (it throws).
 enum class SmartField { None, Nonnull, Nullable };
 static SmartField smartRefParamKind(const Decl *D);
+static bool isNullableParam(const ParmVarDecl *P, unsigned Depth = 0);
 static const ParmVarDecl *paramForArg(const Stmt *Call, const Expr *Arg);
+static bool emptiedOutOfSight(const Expr *Call, const Expr *Arg);
 
 class NullChecker {
   Sema &S;
@@ -7615,21 +7617,19 @@ class NullChecker {
   // declared _Nullable (those have their own rule), and reset(), release() or
   // assigning nullptr empties it like a local.
   static bool trackedParam(const VarDecl *VD) {
-    QualType T = VD->getType();
-    if (!isa<ParmVarDecl>(VD) || T->isReferenceType())
+    const auto *P = dyn_cast<ParmVarDecl>(VD);
+    if (!P || P->getType()->isLValueReferenceType())
       return false;
-    StringRef N = stdRecordName(T);
-    if (N != "unique_ptr" && N != "shared_ptr")
-      return false;
-    auto K = T->getNullability();
-    return !K || *K == NullabilityKind::NonNull;
+    StringRef N = stdRecordName(P->getType().getNonReferenceType());
+    return (N == "unique_ptr" || N == "shared_ptr") && !isNullableParam(P);
   }
   std::optional<unsigned> var(const Expr *E) {
     const auto *DRE =
         dyn_cast_or_null<DeclRefExpr>(E ? E->IgnoreParenImpCasts() : nullptr);
     const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
     if (!VD || !(VD->isLocalVarDecl() || trackedParam(VD)) ||
-        VD->getType()->isReferenceType() || !isNullableType(VD->getType()))
+        VD->getType()->isLValueReferenceType() ||
+        !isNullableType(VD->getType().getNonReferenceType()))
       return std::nullopt;
     auto [It, New] = Index.try_emplace(VD, Vars.size());
     if (New)
@@ -7726,14 +7726,17 @@ class NullChecker {
                 Hint.c_str());
           }
         }
-      // A callee taking std::unique_ptr<T> _Nullable & may empty it.
+      // A callee taking std::unique_ptr<T> _Nullable & may empty it, and so
+      // may one nobody can see here.
       if (isa<CallExpr, CXXConstructExpr>(St0)) {
         auto Args = isa<CallExpr>(St0)
                         ? cast<CallExpr>(St0)->arguments()
                         : cast<CXXConstructExpr>(St0)->arguments();
         for (const Expr *A : Args)
-          if (auto I = var(A); I && smartRefParamKind(paramForArg(St0, A)) ==
-                                        SmartField::Nullable) {
+          if (auto I = var(A);
+              I && (smartRefParamKind(paramForArg(St0, A)) ==
+                        SmartField::Nullable ||
+                    emptiedOutOfSight(cast<Expr>(St0), A))) {
             if (*I >= St.size())
               St.resize(Vars.size());
             St[*I] = true;
@@ -7936,9 +7939,10 @@ public:
 // What counts as non-null: std::make_unique / make_shared, new, a call to a
 // function whose return type is declared _Nonnull (its returns are checked),
 // another non-null member, or a local, parameter or _Nullable member this
-// function has checked. A _Nonnull smart pointer parameter is not trusted:
-// std::make_unique<T>(args...) and function pointers call it from code that
-// passes whatever it was given.
+// function has checked. A smart pointer parameter not declared _Nullable is
+// non-null too: every call proves it, and where the callee is out of sight
+// (a function pointer, std::function, std::make_unique<T>(args...)) the call
+// must pass an object whatever the callee declares.
 static bool isSmartPtrValueType(QualType T) {
   if (T.isNull() || T->isReferenceType())
     return false;
@@ -7950,6 +7954,27 @@ static bool isDeclaredNullable(QualType T) {
   auto K = T.getNonReferenceType()->getNullability();
   return K && (*K == NullabilityKind::Nullable ||
                *K == NullabilityKind::NullableResult);
+}
+
+// Whether parameter P may be null: a declaration of its function, or a method
+// that one overrides, says _Nullable, so a caller may have passed null.
+static bool isNullableParam(const ParmVarDecl *P, unsigned Depth) {
+  if (isDeclaredNullable(P->getType()))
+    return true;
+  const auto *FD = dyn_cast<FunctionDecl>(P->getDeclContext());
+  unsigned I = P->getFunctionScopeIndex();
+  if (!FD || Depth > 8)
+    return Depth > 8;
+  for (const FunctionDecl *R : FD->redecls())
+    if (I < R->getNumParams() &&
+        isDeclaredNullable(R->getParamDecl(I)->getType()))
+      return true;
+  if (const auto *MD = dyn_cast<CXXMethodDecl>(FD))
+    for (const CXXMethodDecl *O : MD->overridden_methods())
+      if (I < O->getNumParams() &&
+          isNullableParam(O->getParamDecl(I), Depth + 1))
+        return true;
+  return false;
 }
 
 static bool isDeclaredNonnull(QualType T) {
@@ -7988,11 +8013,104 @@ static SmartField smartRefParamKind(const Decl *D) {
   if (T.isConstQualified() || !isSmartPtrValueType(T.getUnqualifiedType()) ||
       P->getASTContext().getSourceManager().isInSystemHeader(P->getLocation()))
     return SmartField::None;
-  return isDeclaredNullable(T) ? SmartField::Nullable : SmartField::Nonnull;
+  return isNullableParam(P) ? SmartField::Nullable : SmartField::Nonnull;
 }
 
 static bool isNonnullRefParam(const Decl *D) {
   return smartRefParamKind(D) == SmartField::Nonnull;
+}
+
+// A parameter that takes a smart pointer by value, by const reference or by
+// rvalue reference and holds an object on entry. The function may empty it: the
+// caller gave it up, or cannot see the change.
+static bool isNonnullInParam(const Decl *D) {
+  const auto *P = dyn_cast_or_null<ParmVarDecl>(D);
+  return P &&
+         isSmartPtrValueType(
+             P->getType().getNonReferenceType().getUnqualifiedType()) &&
+         smartRefParamKind(P) == SmartField::None && !isNullableParam(P) &&
+         !P->getASTContext().getSourceManager().isInSystemHeader(
+             P->getLocation());
+}
+
+static bool holdsNonnullMember(QualType T, unsigned Depth = 0);
+
+// Whether code out of sight that is given a T, or builds one, may pass a smart
+// pointer to a parameter that needs an object. The elements of a std class
+// that are smart pointers themselves are not parameters (T itself may be the
+// smart pointer that std::make_unique returns: what counts is what it owns).
+static bool mayNeedObject(QualType T, unsigned Depth = 0) {
+  T = T.getNonReferenceType().getCanonicalType();
+  if (Depth > 8 || T->isFunctionType() || T->isFunctionPointerType() ||
+      T->isMemberFunctionPointerType())
+    return true;
+  const auto *RD = T->getAsCXXRecordDecl();
+  if (!RD || (Depth && isSmartPtrValueType(T)))
+    return false;
+  if (!RD->hasDefinition())
+    return true;
+  auto AnyOf = [&](ArrayRef<TemplateArgument> Args) {
+    return llvm::any_of(Args, [&](const TemplateArgument &A) {
+      return A.getKind() == TemplateArgument::Type &&
+             mayNeedObject(A.getAsType(), Depth + 1);
+    });
+  };
+  if (isInStd(RD)) {
+    const auto *CTSD = dyn_cast<ClassTemplateSpecializationDecl>(RD);
+    return CTSD && llvm::any_of(CTSD->getTemplateArgs().asArray(),
+                                [&](const TemplateArgument &A) {
+                                  return A.getKind() == TemplateArgument::Pack
+                                             ? AnyOf(A.pack_elements())
+                                             : AnyOf(A);
+                                });
+  }
+  if (RD->isAggregate())
+    return holdsNonnullMember(T);
+  for (const Decl *D : RD->decls()) {
+    const auto *FT = dyn_cast<FunctionTemplateDecl>(D);
+    const auto *MD =
+        dyn_cast<CXXMethodDecl>(FT ? FT->getTemplatedDecl() : D);
+    if (!MD || !(isa<CXXConstructorDecl>(MD) ||
+                 MD->getOverloadedOperator() == OO_Call))
+      continue;
+    if (FT || llvm::any_of(MD->parameters(), [](const ParmVarDecl *P) {
+          return isNonnullInParam(P) || isNonnullRefParam(P);
+        }))
+      return true;
+  }
+  return false;
+}
+
+// Whether library function FD hands its argument I on to a function chosen by
+// its caller: a parameter pack (make_unique, emplace, invoke, std::function's
+// operator()), or what a std class builds its value from (std::optional's
+// optional(U &&), operator=(U &&)). A function that builds a value of a type we
+// can see hands the argument to that type's constructor.
+static bool handsOnToUnseen(const FunctionDecl *FD, unsigned I) {
+  const FunctionDecl *Pattern = FD->getTemplateInstantiationPattern();
+  if (!Pattern || Pattern->getNumParams() == 0)
+    return false;
+  unsigned Last = Pattern->getNumParams() - 1;
+  const ParmVarDecl *P = Pattern->getParamDecl(std::min(I, Last));
+  const auto *MD = dyn_cast<CXXMethodDecl>(FD);
+  if (MD && isSmartPtrValueType(
+                FD->getASTContext().getCanonicalTagType(MD->getParent())))
+    return false;
+  const auto *Ref = P->getType()->getAs<RValueReferenceType>();
+  if (!P->isParameterPack() &&
+      !(MD && Pattern->getDescribedFunctionTemplate() && Ref &&
+        Ref->getPointeeType()->isTemplateTypeParmType()))
+    return false;
+  if (MD) {
+    const auto *CTSD =
+        dyn_cast<ClassTemplateSpecializationDecl>(MD->getParent());
+    // std::thread takes any callable.
+    return !CTSD || mayNeedObject(FD->getASTContext().getCanonicalTagType(CTSD));
+  }
+  StringRef N = calledName(FD);
+  if (isInStd(FD) && (N.starts_with("make_") || N == "allocate_shared"))
+    return mayNeedObject(FD->getReturnType());
+  return true;
 }
 
 // The parameter a call binds Arg to, if Arg is one of its arguments (the
@@ -8020,6 +8138,50 @@ static const ParmVarDecl *paramForArg(const Stmt *Call, const Expr *Arg) {
   return nullptr;
 }
 
+// The type of the parameter Arg is bound to, known or not from a
+// declaration: a call through a pointer has only the function's type.
+static QualType paramTypeForArg(const Expr *Call, const Expr *Arg) {
+  if (const ParmVarDecl *P = paramForArg(Call, Arg))
+    return P->getType();
+  const auto *CE = dyn_cast<CallExpr>(Call);
+  if (!CE || CE->getDirectCallee())
+    return QualType();
+  QualType T = CE->getCallee()->getType();
+  if (T->isPointerType() || T->isReferenceType())
+    T = T->getPointeeType();
+  const auto *FT = T->getAs<FunctionProtoType>();
+  for (unsigned I = 0; FT && I < CE->getNumArgs(); ++I)
+    if (CE->getArg(I) == Arg && I < FT->getNumParams())
+      return FT->getParamType(I);
+  return QualType();
+}
+// Whether Arg, a smart pointer or nullptr, reaches a function this call does
+// not name, so that nothing here says whether it may be null.
+static bool goesToUnseen(const Expr *Call, const Expr *Arg) {
+  bool Smart = isSmartPtrValueType(Arg->getType().getUnqualifiedType());
+  if (!Smart && !Arg->getType()->isNullPtrType())
+    return false;
+  if (const auto *CE = dyn_cast<CallExpr>(Call);
+      CE && !CE->getDirectCallee())
+    return Smart;
+  const ParmVarDecl *P = paramForArg(Call, Arg);
+  const auto *FD =
+      P ? dyn_cast<FunctionDecl>(P->getDeclContext()) : nullptr;
+  return FD && FD->getASTContext().getSourceManager().isInSystemHeader(P->getLocation()) &&
+         handsOnToUnseen(FD, P->getFunctionScopeIndex());
+}
+
+// Whether that function may also empty Arg, which it was given by non-const
+// reference.
+static bool emptiedOutOfSight(const Expr *Call, const Expr *Arg) {
+  if (!goesToUnseen(Call, Arg) || !Arg->isLValue() ||
+      Arg->getType().isConstQualified())
+    return false;
+  QualType T = paramTypeForArg(Call, Arg);
+  return T.isNull() || (T->isReferenceType() &&
+                        !T.getNonReferenceType().isConstQualified());
+}
+
 static std::string smartMaker(QualType T) {
   return stdRecordName(T) == "shared_ptr" ? "std::make_shared"
                                           : "std::make_unique";
@@ -8029,7 +8191,7 @@ static std::string smartMaker(QualType T) {
 // would leave empty: T's own fields and bases, and what std::optional, pair,
 // tuple, array, variant and expected hold in place. A moved-from vector or
 // map is empty, so its elements need no care.
-static bool holdsNonnullMember(QualType T, unsigned Depth = 0) {
+static bool holdsNonnullMember(QualType T, unsigned Depth) {
   if (T.isNull())
     return false;
   // Too deep to follow: assume it holds one.
@@ -8135,6 +8297,8 @@ static const Expr *stripSmartValue(const Expr *E) {
       E = D->getExpr();
     else if (const auto *F = dyn_cast<CXXFunctionalCastExpr>(E))
       E = F->getSubExpr();
+    else if (const auto *C = dyn_cast<CXXStaticCastExpr>(E))
+      E = C->getSubExpr();
     else
       return E;
   }
@@ -8348,6 +8512,10 @@ class SmartMemberChecker {
       // argument, this, a lambda capture), so only uses of it change it.
       if (smartRefParamKind(VD) == SmartField::Nullable)
         return Local;
+      // The function may empty an rvalue reference parameter, then use it.
+      if (isa<ParmVarDecl>(VD) && VD->getType()->isRValueReferenceType() &&
+          isSmartPtrValueType(VD->getType().getNonReferenceType()))
+        return Local;
       return std::nullopt;
     }
     const auto *F = cast<FieldDecl>(K.back());
@@ -8500,7 +8668,7 @@ class SmartMemberChecker {
     const Stmt *Up = parentOf(E, Child);
     if (!Up)
       return false;
-    if (smartRefParamKind(paramForArg(Up, Child)) != SmartField::None)
+    if (isa<Expr>(Up) && checksArg(cast<Expr>(Up), Child))
       return true;
     // p.reset(), p.get(): the ParentMap parent of a call's object is the
     // callee MemberExpr. The methods that empty it are modeled in transfer.
@@ -8509,6 +8677,9 @@ class SmartMemberChecker {
       return true;
     if (const auto *OC = dyn_cast<CXXOperatorCallExpr>(Up);
         OC && OC->getNumArgs() > 0 && OC->getArg(0) == Child)
+      return true;
+    // static_cast<std::unique_ptr<T> &&>(p) is a move.
+    if (isa<CXXStaticCastExpr>(Up) && cast<Expr>(Up)->isXValue())
       return true;
     if (const auto *CE = dyn_cast<CallExpr>(Up);
         CE &&
@@ -8715,7 +8886,7 @@ class SmartMemberChecker {
     case Local:
       // Locals are NullChecker's; only a _Nullable parameter is checked here.
       if (const auto *P = dyn_cast<ParmVarDecl>(Keys[*I][0]);
-          P && isDeclaredNullable(P->getType().getNonReferenceType()))
+          P && isNullableParam(P))
         error(Loc,
               "dereferencing _Nullable parameter '" + P->getName() +
                   "' without checking it",
@@ -8980,6 +9151,12 @@ class SmartMemberChecker {
   // A smart pointer passed by non-const reference: a non-null parameter
   // needs a value known to be non-null (the callee trusts it and keeps it
   // so); a _Nullable one may come back empty.
+  bool checksArg(const Expr *Call, const Expr *Arg) const {
+    const ParmVarDecl *P = paramForArg(Call, Arg);
+    return smartRefParamKind(P) != SmartField::None || isNonnullInParam(P) ||
+           goesToUnseen(Call, Arg);
+  }
+
   void checkSmartRefArgs(const Expr *Call, llvm::BitVector &St) {
     ArrayRef<const Expr *> Args;
     if (const auto *CE = dyn_cast<CallExpr>(Call))
@@ -8990,6 +9167,32 @@ class SmartMemberChecker {
     for (const Expr *A : Args) {
       const ParmVarDecl *P = paramForArg(Call, A);
       SmartField K = smartRefParamKind(P);
+      if (isNonnullInParam(P) && !nonnull(A, St))
+        error(A->getExprLoc(),
+              "passing a smart pointer that may be null to " +
+                  (P->getName().empty() ? "a parameter"
+                                        : "parameter '" + P->getName().str() +
+                                              "',") +
+                  " which is not declared _Nullable",
+              "check it first, pass " +
+                  smartMaker(P->getType().getNonReferenceType()) +
+                  "(...), or declare the parameter 'std::" +
+                  stdRecordName(P->getType().getNonReferenceType()).str() +
+                  "<T> _Nullable'");
+      if (goesToUnseen(Call, A)) {
+        if (!nonnull(A, St))
+          error(A->getExprLoc(),
+                "passing a smart pointer that may be null to a function that "
+                "cannot be seen here",
+                "check it first; the function may use it unchecked");
+        if (emptiedOutOfSight(Call, A))
+          store(A, false, St, A->getExprLoc(),
+                "passing " + memberName(A) +
+                    " by reference to a function that cannot be seen here, "
+                    "which may empty it",
+                "pass it as a const reference (std::as_const), or call the "
+                "function directly");
+      }
       if (K == SmartField::Nonnull && !nonnull(A, St))
         error(A->getExprLoc(),
               "passing a smart pointer that may be null to non-null reference "
@@ -9212,7 +9415,7 @@ class SmartMemberChecker {
           (isMoveCall(CE) && holdsNonnullMember(CE->getArg(0)->getType())))
         Relevant = true;
       for (const Expr *A : CE->arguments())
-        if (smartRefParamKind(paramForArg(CE, A)) != SmartField::None)
+        if (C.checksArg(CE, A))
           Relevant = true;
       if (const FunctionDecl *FD = CE->getDirectCallee()) {
         StringRef N = calledName(FD);
@@ -9224,7 +9427,7 @@ class SmartMemberChecker {
     }
     bool VisitCXXConstructExpr(CXXConstructExpr *CE) {
       for (const Expr *A : CE->arguments())
-        if (smartRefParamKind(paramForArg(CE, A)) != SmartField::None)
+        if (C.checksArg(CE, A))
           Relevant = true;
       return true;
     }
@@ -9244,6 +9447,23 @@ public:
   SmartMemberChecker(Sema &S, AnalysisDeclContext &AC)
       : S(S), AC(AC), Fn(dyn_cast_or_null<FunctionDecl>(AC.getDecl())),
         PM(AC.getParentMap()) {}
+
+  // A caller of the overridden method keeps using the pointer it passed, so the
+  // override may not empty it.
+  void checkOverriddenParams(const CXXMethodDecl *MD) {
+    for (const CXXMethodDecl *O : MD->overridden_methods())
+      for (const ParmVarDecl *P : MD->parameters()) {
+        unsigned I = P->getFunctionScopeIndex();
+        if (I < O->getNumParams() &&
+            smartRefParamKind(P) == SmartField::Nullable &&
+            smartRefParamKind(O->getParamDecl(I)) == SmartField::Nonnull)
+          ban(S, Rule::MayBeNull, P->getLocation(),
+              "_Nullable reference parameter '" + P->getName().str() +
+                  "' that is not _Nullable in the method it overrides",
+              "declare both the same; callers of the overridden method rely on "
+              "the pointer not being emptied");
+      }
+  }
 
   void run() {
     if (!Fn || !Fn->hasBody())
@@ -9286,6 +9506,8 @@ public:
       track(Key{MoveRoot}, MovedParam);
     if (llvm::any_of(Fn->parameters(), isNonnullRefParam))
       Col.Relevant = true;
+    if (const auto *MD = dyn_cast<CXXMethodDecl>(Fn))
+      checkOverriddenParams(MD);
     if (!Col.Relevant && !returnsNonnullSmart(Fn))
       return;
 
@@ -9295,7 +9517,8 @@ public:
     unsigned N = Keys.size();
     llvm::BitVector Entry(N);
     for (unsigned I = 0; I < N; ++I)
-      Entry[I] = Kinds[I] == MovedOut || Kinds[I] == MovedParam;
+      Entry[I] = Kinds[I] == MovedOut || Kinds[I] == MovedParam ||
+                 (Kinds[I] == Local && isNonnullInParam(Keys[I][0]));
 
     std::vector<llvm::BitVector> Out(Cfg->getNumBlockIDs(), llvm::BitVector(N));
     std::vector<bool> Seen(Cfg->getNumBlockIDs(), false);
