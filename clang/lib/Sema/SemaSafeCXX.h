@@ -26,6 +26,7 @@ class Decl;
 class Expr;
 class FieldDecl;
 class FunctionDecl;
+class QualType;
 class Sema;
 class SourceLocation;
 class VarDecl;
@@ -106,6 +107,9 @@ void SafeCXXCheckGlobalInit(Sema &S, const VarDecl *VD);
 void SafeCXXCheckStaticTable(Sema &S, const VarDecl *VD);
 /// Mutable globals and statics.
 void SafeCXXCheckVar(Sema &S, const VarDecl *VD);
+/// Whether a moved-from T holds a smart pointer that is null but not _Nullable.
+bool SafeCXXMoveLeavesNull(QualType T);
+
 } // namespace clang
 
 #endif

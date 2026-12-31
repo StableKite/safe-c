@@ -87,7 +87,7 @@ void genericLambda() {
 }
 void localRef(std::unique_ptr<T> &p) {
   auto &r = p; // expected-error {{a non-const reference to non-null reference parameter 'p' is not allowed in Safe C++}}
-  r.reset();
+  r.reset(); // expected-error {{resetting an element is not allowed in Safe C++}}
 }
 std::unique_ptr<T> moveOut(std::unique_ptr<T> &p) {
   return std::move(p); // expected-error {{moving out of non-null reference parameter 'p' is not allowed in Safe C++}}

@@ -50,8 +50,20 @@ class MoveChecker {
     return It->second;
   }
 
+  // Whether MD may run on a moved-from object of our own class that expects
+  // non-null members: operator=(int) or a reset() that sets some of them.
+  // Only a whole new value makes them non-null again.
+  static bool needsLiveMembers(const FunctionDecl *FD) {
+    const auto *MD = dyn_cast_or_null<CXXMethodDecl>(FD);
+    if (!MD || MD->getParent()->isInStdNamespace() ||
+        MD->isCopyAssignmentOperator() || MD->isMoveAssignmentOperator())
+      return false;
+    return SafeCXXMoveLeavesNull(
+        MD->getASTContext().getCanonicalTagType(MD->getParent()));
+  }
+
   static bool reinitializes(const CXXMethodDecl *MD) {
-    if (!MD || MD->isStatic() || MD->isConst())
+    if (!MD || needsLiveMembers(MD) || MD->isStatic() || MD->isConst())
       return false;
     if (MD->hasAttr<ReinitializesAttr>())
       return true;
@@ -105,7 +117,7 @@ class MoveChecker {
       Moves[St] = *I;
     if (const auto *CE = dyn_cast<CallExpr>(St)) {
       if (auto A = lifetimes::getAssignmentOperands(CE);
-          A && !A->ThroughPointer)
+          A && !A->ThroughPointer && !needsLiveMembers(CE->getDirectCallee()))
         if (auto I = tracked(A->Obj)) {
           Revives[St] = *I;
           AssignedRefs.insert(A->Obj->IgnoreParenImpCasts());

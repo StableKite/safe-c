@@ -3338,6 +3338,21 @@ static bool isCNumericOverloadName(StringRef N) {
 }
 
 namespace {
+static bool isSmartPtrValueType(QualType T);
+static bool defaultHoldsNull(QualType T, unsigned Depth = 0);
+static bool libraryMakesNull(const FunctionDecl *FD,
+                             ArrayRef<const Expr *> Args);
+static bool isNonnullField(const Decl *D);
+static bool isNonnullSmartValue(
+    const Expr *E,
+    llvm::function_ref<std::optional<bool>(const Expr *)> Place);
+
+// A template argument cannot say _Nullable (the type is lost), so elements
+// that may be null need a type that says it.
+static constexpr const char *NullElementFix =
+    "std::optional elements, or a struct whose smart pointer member is "
+    "_Nullable";
+
 class BanVisitor : public RecursiveASTVisitor<BanVisitor> {
   Sema &S;
   ASTContext &Ctx;
@@ -3686,7 +3701,12 @@ public:
   // std::cout and friends are globals whose formatting state (width, reset
   // by every formatted write) every thread changes without a lock. stdio
   // locks its FILE.
+  // ::toupper handed to an algorithm is called with whatever the elements are.
+  llvm::SmallPtrSet<const Expr *, 4> CharacterCallees;
   bool VisitDeclRefExpr(DeclRefExpr *E) {
+    if (const auto *FD = dyn_cast<FunctionDecl>(E->getDecl());
+        FD && isCharacterFunction(FD) && !CharacterCallees.contains(E))
+      refuse(S, E->getBeginLoc(), Rule::CharacterOutOfRange, {nameOf(FD)});
     checkTrustedMember(E->getDecl(), E->getBeginLoc());
     if (const auto *FD = dyn_cast<FunctionDecl>(E->getDecl());
         FD && FD->getFirstDecl()->hasAttr<SafeCPreAttr>())
@@ -4354,6 +4374,7 @@ public:
     }
   }
   bool VisitInitListExpr(InitListExpr *E) {
+    checkNullElement(E, E->getBeginLoc());
     if (InitListExpr *Sem = E->isSemanticForm() ? E : E->getSemanticForm();
         Sem && !Sem->isSyntacticForm())
       checkListConstructors(Sem);
@@ -7341,7 +7362,130 @@ public:
     }
   }
 
+  // isalpha(c) and friends index a table with c. Only EOF and the values of an
+  // unsigned char are in it; glibc reads out of bounds for anything else.
+  static bool isCharacterValue(ASTContext &Ctx, const Expr *E) {
+    Expr::EvalResult R;
+    if (E->EvaluateAsInt(R, Ctx))
+      return R.Val.getInt() >= -1 && R.Val.getInt() <= 255;
+    E = E->IgnoreParenImpCasts();
+    if (const auto *CO = dyn_cast<ConditionalOperator>(E))
+      return isCharacterValue(Ctx, CO->getTrueExpr()) &&
+             isCharacterValue(Ctx, CO->getFalseExpr());
+    if (const auto *CE = dyn_cast<CallExpr>(E))
+      if (const FunctionDecl *FD = CE->getDirectCallee();
+          FD && isCharacterFunction(FD))
+        return true;
+    QualType T = E->getType();
+    return T->isBooleanType() || (T->isUnsignedIntegerType() &&
+                                  Ctx.getTypeSize(T) <= Ctx.getCharWidth());
+  }
+  static bool isCharacterFunction(const FunctionDecl *FD) {
+    return FD->getIdentifier() && FD->getNumParams() == 1 &&
+           FD->getParamDecl(0)->getType()->isSpecificBuiltinType(
+               BuiltinType::Int) &&
+           // macOS defines them as static inline functions, so linkage says
+           // nothing.
+           FD->getASTContext().getSourceManager().isInSystemHeader(
+               FD->getFirstDecl()->getLocation()) &&
+           llvm::is_contained({"isalnum", "isalpha", "isblank", "iscntrl",
+                               "isdigit", "isgraph", "islower", "isprint",
+                               "ispunct", "isspace", "isupper", "isxdigit",
+                               "tolower", "toupper"},
+                              FD->getName());
+  }
+
+  // m[key] = value: the null element m[key] adds is replaced before anything
+  // can see it. Before C++17 the value may be computed (and throw) after it.
+  llvm::SmallPtrSet<const Expr *, 4> AssignedSlots;
+  void refuseNullElement(SourceLocation L) {
+    ban(S, Rule::MayBeNull, L,
+        "making a smart pointer element without giving it a value",
+        std::string("it would be null, and later code reads elements "
+                    "unchecked; give each element a value (push_back, "
+                    "insert_or_assign, find to read a map), or store ") +
+            NullElementFix);
+  }
+  // Whether list IL leaves an array element out.
+  static bool leavesNullElement(const InitListExpr *IL) {
+    if (const InitListExpr *Sem = IL->getSemanticForm())
+      IL = Sem;
+    if (stdRecordName(IL->getType()) == "array") {
+      if (IL->getNumInits() == 0)
+        return defaultHoldsNull(IL->getType());
+      const Expr *Inner = IL->getInit(0);
+      const auto *InnerList = dyn_cast<InitListExpr>(Inner);
+      return InnerList ? leavesNullElement(InnerList)
+                       : defaultHoldsNull(IL->getType());
+    }
+    const auto *AT = dyn_cast_or_null<ConstantArrayType>(
+        IL->getType()->getAsArrayTypeUnsafe());
+    if (!AT)
+      return false;
+    QualType Elt = AT->getElementType();
+    bool Short = AT->getSize().ugt(IL->getNumInits());
+    if (defaultHoldsNull(Elt))
+      return Short || llvm::any_of(IL->inits(), [](const Expr *I) {
+               const auto *Sub = dyn_cast<InitListExpr>(I);
+               return isa<ImplicitValueInitExpr>(I) ||
+                      (Sub && leavesNullElement(Sub));
+             });
+    // The filler of an array of our own aggregates: {} for each.
+    const auto *Fill = dyn_cast_or_null<InitListExpr>(IL->getArrayFiller());
+    const auto *RD = Elt->getAsCXXRecordDecl();
+    if (!Short || !Fill || !RD || !RD->hasDefinition())
+      return false;
+    unsigned I = RD->getNumBases();
+    for (const FieldDecl *F : RD->fields()) {
+      if (F->isUnnamedBitField())
+        continue;
+      const Expr *Init = I < Fill->getNumInits() ? Fill->getInit(I) : nullptr;
+      ++I;
+      if (isNonnullField(F) &&
+          !(Init && isNonnullSmartValue(Init, [](const Expr *) {
+              return std::optional<bool>();
+            })))
+        return true;
+    }
+    return false;
+  }
+  void checkNullElement(const Expr *E, SourceLocation L) {
+    if (const auto *CE = dyn_cast<CXXConstructExpr>(E)) {
+      QualType T = CE->getType();
+      if (isSmartPtrValueType(T.getUnqualifiedType()))
+        return;
+      SmallVector<const Expr *, 4> Args(CE->arguments());
+      if (Args.empty() ? defaultHoldsNull(T)
+                       : libraryMakesNull(CE->getConstructor(), Args))
+        refuseNullElement(L);
+    } else if (const auto *CE = dyn_cast<CallExpr>(E)) {
+      SmallVector<const Expr *, 4> Args(CE->arguments());
+      const FunctionDecl *FD = CE->getDirectCallee();
+      if (isa<CXXOperatorCallExpr>(CE) && isa_and_nonnull<CXXMethodDecl>(FD) &&
+          !Args.empty())
+        Args.erase(Args.begin());
+      if (!AssignedSlots.contains(CE) && libraryMakesNull(FD, Args))
+        refuseNullElement(L);
+      if (const auto *OC = dyn_cast<CXXOperatorCallExpr>(CE);
+          OC && OC->getOperator() == OO_Equal && OC->getNumArgs() == 2 &&
+          isSmartPtrValueType(OC->getArg(0)->getType().getUnqualifiedType()) &&
+          S.getLangOpts().CPlusPlus17)
+        AssignedSlots.insert(OC->getArg(0)->IgnoreParenImpCasts());
+    } else if (const auto *IL = dyn_cast<InitListExpr>(E)) {
+      if (leavesNullElement(IL))
+        refuseNullElement(L);
+    }
+  }
+
   bool VisitCallExpr(CallExpr *CE) {
+    checkNullElement(CE, CE->getExprLoc());
+    if (const FunctionDecl *FD = CE->getDirectCallee();
+        FD && CE->getNumArgs() == 1 && isCharacterFunction(FD)) {
+      CharacterCallees.insert(CE->getCallee()->IgnoreParenImpCasts());
+      if (!isCharacterValue(S.Context, CE->getArg(0)))
+        refuse(S, CE->getArg(0)->getBeginLoc(), Rule::CharacterOutOfRange,
+               {nameOf(FD)});
+    }
     checkUnsafeBufferUsageCallee(CE->getDirectCallee(), CE->getBeginLoc());
     checkRule6Call(CE);
     checkUnseenMultiBorrow(CE);
@@ -7459,6 +7603,7 @@ public:
     return true;
   }
   bool VisitCXXConstructExpr(CXXConstructExpr *CE) {
+    checkNullElement(CE, CE->getBeginLoc());
     checkAliasUnsafeType(CE->getType(), CE->getBeginLoc(),
                          CE->getType().getAsString());
     // An inherited constructor is checked as the one it forwards to.
@@ -7663,6 +7808,13 @@ class NullChecker {
         return true;
       return classify(CE->getArg(0), St);
     }
+    // std::move(p) gives what p holds.
+    if (const auto *CE = dyn_cast<CallExpr>(E);
+        CE && CE->getNumArgs() == 1 && CE->getDirectCallee() &&
+        isInStd(CE->getDirectCallee()) &&
+        (calledName(CE->getDirectCallee()) == "move" ||
+         calledName(CE->getDirectCallee()) == "forward"))
+      return classify(CE->getArg(0), St);
     if (isa<CXXNullPtrLiteralExpr, GNUNullExpr>(E))
       return true;
     // pointer(): a value-initialized pointer is null.
@@ -7703,6 +7855,14 @@ class NullChecker {
           }
         continue;
       }
+      if (const auto *CE = dyn_cast<CallExpr>(St0);
+          CE && CE->getNumArgs() == 2 && CE->getDirectCallee() &&
+          isInStd(CE->getDirectCallee()) &&
+          calledName(CE->getDirectCallee()) == "exchange")
+        if (auto I = var(CE->getArg(0))) {
+          St.resize(Vars.size());
+          set(St, *I, classify(CE->getArg(1), St));
+        }
       if (auto OC = lifetimes::getSafeCXXCall(St0); OC && OC->getNumArgs() > 0)
         if (auto I = var(OC->getArg(0))) {
           if (*I >= St.size())
@@ -7848,6 +8008,78 @@ class NullChecker {
 
 public:
   NullChecker(Sema &S, AnalysisDeclContext &AC) : S(S), AC(AC) {}
+  // The smart pointers this lambda keeps a copy of and empties: the next call
+  // finds them empty.
+  SmallVector<const VarDecl *, 2> emptiedCaptures() {
+    SmallVector<const VarDecl *, 2> Out;
+    const auto *MD = dyn_cast_or_null<CXXMethodDecl>(AC.getDecl());
+    if (!MD || !MD->getParent()->isLambda() || MD->isConst() ||
+        MD->getOverloadedOperator() != OO_Call)
+      return Out;
+    llvm::SmallPtrSet<const VarDecl *, 4> Copies;
+    auto Add = [&](const ValueDecl *D) {
+      const auto *VD = dyn_cast<VarDecl>(D);
+      StringRef N = VD ? stdRecordName(VD->getType()) : StringRef();
+      if (N == "unique_ptr" || N == "shared_ptr")
+        Copies.insert(VD);
+    };
+    // The body is checked before the closure class is given its captures; an
+    // instantiated body, after.
+    if (const sema::LambdaScopeInfo *LSI = S.getCurLambda();
+        LSI && LSI->CallOperator == MD) {
+      for (const sema::Capture &C : LSI->Captures)
+        if (C.isVariableCapture() && C.isCopyCapture())
+          Add(C.getVariable());
+    } else {
+      for (const LambdaCapture &C : MD->getParent()->captures())
+        if (C.capturesVariable() && C.getCaptureKind() == LCK_ByCopy)
+          Add(C.getCapturedVar());
+    }
+    if (Copies.empty())
+      return Out;
+    struct Finder : RecursiveASTVisitor<Finder> {
+      NullChecker &C;
+      llvm::SmallPtrSetImpl<const VarDecl *> &Copies;
+      SmallVectorImpl<const VarDecl *> &Out;
+      Finder(NullChecker &C, llvm::SmallPtrSetImpl<const VarDecl *> &Copies,
+             SmallVectorImpl<const VarDecl *> &Out)
+          : C(C), Copies(Copies), Out(Out) {}
+      void empties(const Expr *E) {
+        const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
+        const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+        if (VD && Copies.erase(VD))
+          Out.push_back(VD);
+      }
+      bool VisitCXXStaticCastExpr(CXXStaticCastExpr *E) {
+        if (E->isXValue())
+          empties(E->getSubExpr());
+        return true;
+      }
+      bool VisitCallExpr(CallExpr *CE) {
+        const FunctionDecl *FD = CE->getDirectCallee();
+        if (const auto *MC = dyn_cast<CXXMemberCallExpr>(CE);
+            MC && FD && FD->getIdentifier() &&
+            (FD->getName() == "reset" || FD->getName() == "release" ||
+             FD->getName() == "swap"))
+          empties(MC->getImplicitObjectArgument());
+        if (auto OC = lifetimes::getSafeCXXCall(CE);
+            OC && OC->getOperator() == OO_Equal && OC->getNumArgs() == 2) {
+          auto V = C.classify(OC->getArg(1), llvm::BitVector());
+          if (!std::holds_alternative<bool>(V) || std::get<bool>(V))
+            empties(OC->getArg(0));
+        }
+        if (FD && isInStd(FD) &&
+            llvm::is_contained({"move", "forward", "exchange", "swap"},
+                               calledName(FD)))
+          for (const Expr *A : CE->arguments())
+            empties(A);
+        return true;
+      }
+    } V(*this, Copies, Out);
+    V.TraverseStmt(const_cast<Stmt *>(AC.getBody()));
+    return Out;
+  }
+
   void run() {
     CFG *Cfg = AC.getCFG();
     if (!Cfg)
@@ -7866,12 +8098,21 @@ public:
       for (const ParmVarDecl *P : FD->parameters())
         if (trackedParam(P) && Index.try_emplace(P, Vars.size()).second)
           Vars.push_back(P);
+    SmallVector<const VarDecl *, 2> Emptied = emptiedCaptures();
+    for (const VarDecl *VD : Emptied)
+      if (Index.try_emplace(VD, Vars.size()).second)
+        Vars.push_back(VD);
     if (Vars.empty())
       return;
     unsigned N = Vars.size();
+    llvm::BitVector Start(N);
+    for (const VarDecl *VD : Emptied)
+      Start.set(Index[VD]);
     std::vector<llvm::BitVector> Out(Cfg->getNumBlockIDs(), llvm::BitVector(N));
     std::vector<bool> Seen(Cfg->getNumBlockIDs(), false);
     auto In = [&](const CFGBlock &B) {
+      if (&B == &Cfg->getEntry())
+        return Start;
       llvm::BitVector St(N);
       for (CFGBlock::const_pred_iterator P = B.pred_begin(); P != B.pred_end();
            ++P) {
@@ -8157,6 +8398,30 @@ static QualType paramTypeForArg(const Expr *Call, const Expr *Arg) {
 }
 // Whether Arg, a smart pointer or nullptr, reaches a function this call does
 // not name, so that nothing here says whether it may be null.
+static bool libraryMayStore(const FunctionDecl *FD);
+static bool hasSmartElement(QualType T, unsigned Depth = 0);
+
+// Whether Arg, a smart pointer or nullptr, becomes an element of a std class:
+// v.push_back(p), std::pair<int, std::unique_ptr<T>>(1, nullptr).
+static bool becomesElement(const Expr *Call, const Expr *Arg) {
+  bool Smart = isSmartPtrValueType(Arg->getType().getUnqualifiedType());
+  if (!Smart && !Arg->getType()->isNullPtrType())
+    return false;
+  const ParmVarDecl *P = paramForArg(Call, Arg);
+  const auto *FD = P ? dyn_cast<FunctionDecl>(P->getDeclContext()) : nullptr;
+  if (!FD || !libraryMayStore(FD))
+    return false;
+  if (const auto *MD = dyn_cast<CXXMethodDecl>(FD))
+    return hasSmartElement(
+        FD->getASTContext().getCanonicalTagType(MD->getParent()), 0);
+  // std::fill(v.begin(), v.end(), nullptr)
+  if (const auto *CE = dyn_cast<CallExpr>(Call); CE && !Smart)
+    return llvm::any_of(CE->arguments(), [](const Expr *A) {
+      return hasSmartElement(A->getType().getNonReferenceType(), 0);
+    });
+  return Smart;
+}
+
 static bool goesToUnseen(const Expr *Call, const Expr *Arg) {
   bool Smart = isSmartPtrValueType(Arg->getType().getUnqualifiedType());
   if (!Smart && !Arg->getType()->isNullPtrType())
@@ -8180,6 +8445,175 @@ static bool emptiedOutOfSight(const Expr *Call, const Expr *Arg) {
   QualType T = paramTypeForArg(Call, Arg);
   return T.isNull() || (T->isReferenceType() &&
                         !T.getNonReferenceType().isConstQualified());
+}
+
+// The type class T names Name (value_type, mapped_type), if it does.
+static QualType memberType(QualType T, StringRef Name) {
+  const auto *RD = T.getNonReferenceType()->getAsCXXRecordDecl();
+  if (!RD || !RD->hasDefinition())
+    return QualType();
+  for (const NamedDecl *ND :
+       RD->lookup(&RD->getASTContext().Idents.get(Name)))
+    if (const auto *TD = dyn_cast<TypedefNameDecl>(ND))
+      return TD->getUnderlyingType();
+  return QualType();
+}
+
+static SmallVector<QualType, 4> typeArgs(QualType T) {
+  SmallVector<QualType, 4> Out;
+  const auto *CTSD = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
+      T.getNonReferenceType()->getAsCXXRecordDecl());
+  if (!CTSD)
+    return Out;
+  for (const TemplateArgument &A : CTSD->getTemplateArgs().asArray()) {
+    if (A.getKind() == TemplateArgument::Type)
+      Out.push_back(A.getAsType());
+    if (A.getKind() == TemplateArgument::Pack)
+      for (const TemplateArgument &P : A.pack_elements())
+        if (P.getKind() == TemplateArgument::Type)
+          Out.push_back(P.getAsType());
+  }
+  return Out;
+}
+
+// Whether the default value of a T is, or holds in place, a null smart
+// pointer that nothing declares _Nullable. A class of ours is not asked: its
+// constructor is checked for the members it leaves null.
+static bool defaultHoldsNull(QualType T, unsigned Depth) {
+  if (T.isNull())
+    return false;
+  if (Depth > 8)
+    return true;
+  T = T.getCanonicalType();
+  if (const ArrayType *AT = T->getAsArrayTypeUnsafe())
+    return defaultHoldsNull(AT->getElementType(), Depth + 1);
+  if (isSmartPtrValueType(T.getUnqualifiedType()))
+    return true;
+  StringRef N = stdRecordName(T);
+  SmallVector<QualType, 4> Args = typeArgs(T);
+  if (N == "tuple" || N == "pair")
+    return llvm::any_of(
+        Args, [&](QualType A) { return defaultHoldsNull(A, Depth + 1); });
+  // A default variant holds its first alternative; expected, its value.
+  if (N == "array" || N == "variant" || N == "expected")
+    return !Args.empty() && defaultHoldsNull(Args[0], Depth + 1);
+  return false;
+}
+
+// Whether a std class keeps smart pointers as elements, at any depth.
+static bool hasSmartElement(QualType T, unsigned Depth) {
+  if (stdRecordName(T).empty())
+    return false;
+  return Depth > 8 || llvm::any_of(typeArgs(T), [&](QualType A) {
+           return isSmartPtrValueType(
+                      A.getCanonicalType().getUnqualifiedType()) ||
+                  hasSmartElement(A, Depth + 1);
+         });
+}
+
+// Whether building a T from Args asks for a number of default elements that
+// would be null: vector<unique_ptr<X>>(3), and the pair or tuple that hands
+// the 3 on to one.
+static bool sizedWithNulls(QualType T, ArrayRef<const Expr *> Args) {
+  StringRef N = stdRecordName(T);
+  if (N == "pair" || N == "tuple") {
+    SmallVector<QualType, 4> Parts = typeArgs(T);
+    for (unsigned I = 0; I < Args.size() && I < Parts.size(); ++I)
+      if (sizedWithNulls(Parts[I], Args[I]))
+        return true;
+    return false;
+  }
+  if (N != "vector" && N != "deque" && N != "list" && N != "forward_list")
+    return false;
+  if (Args.empty() || !Args[0]->getType()->isIntegralOrEnumerationType() ||
+      !defaultHoldsNull(memberType(T, "value_type")))
+    return false;
+  if (Args.size() > 1 && !isa<CXXDefaultArgExpr>(Args[1]) &&
+      !stdRecordName(Args[1]->getType()).ends_with("allocator"))
+    return false;
+  const Expr *Count = Args[0]->IgnoreParenImpCasts();
+  const auto *Zero = dyn_cast<IntegerLiteral>(Count);
+  return !Zero || Zero->getValue() != 0;
+}
+
+// Whether library function FD, called with Args (without the object), makes an
+// element nobody gave a value, which would be a null smart pointer.
+static bool libraryMakesNull(const FunctionDecl *FD,
+                             ArrayRef<const Expr *> Args) {
+  if (!FD || !isInStd(FD))
+    return false;
+  ASTContext &Ctx = FD->getASTContext();
+  const auto *MD = dyn_cast<CXXMethodDecl>(FD);
+  QualType Obj = MD ? QualType(Ctx.getCanonicalTagType(MD->getParent()))
+                    : QualType();
+  if (MD && isSmartPtrValueType(Obj))
+    return false;
+  // m[key] adds a missing key with a default value.
+  if (MD && MD->getOverloadedOperator() == OO_Subscript)
+    return defaultHoldsNull(memberType(Obj, "mapped_type"));
+  // v.resize(n), without the value to fill with.
+  if (MD && MD->getIdentifier() && MD->getName() == "resize" &&
+      Args.size() == 1) {
+    const auto *Zero = dyn_cast<IntegerLiteral>(Args[0]->IgnoreParenImpCasts());
+    return defaultHoldsNull(memberType(Obj, "value_type")) &&
+           (!Zero || Zero->getValue() != 0);
+  }
+  // A trailing pack is what the new element is built from: emplace_back(),
+  // try_emplace(key), optional's emplace(), make_unique<T>().
+  const FunctionDecl *Pattern = FD->getTemplateInstantiationPattern();
+  if (Pattern && Pattern->getNumParams() &&
+      Pattern->getParamDecl(Pattern->getNumParams() - 1)->isParameterPack()) {
+    unsigned Before = Pattern->getNumParams() - 1;
+    ArrayRef<const Expr *> Rest =
+        Args.size() > Before ? Args.drop_front(Before) : ArrayRef<const Expr *>();
+    SmallVector<QualType, 4> Made;
+    QualType R = FD->getReturnType();
+    if (!MD) {
+      if (calledName(FD).starts_with("make_") ||
+          calledName(FD) == "allocate_shared")
+        Made = typeArgs(R);
+    } else if (R->isReferenceType()) {
+      Made.push_back(R.getNonReferenceType());
+    } else if (QualType M = memberType(Obj, "mapped_type");
+               !M.isNull() && calledName(FD) == "try_emplace") {
+      Made.push_back(M);
+    } else if (QualType V = memberType(Obj, "value_type"); !V.isNull()) {
+      Made.push_back(V);
+    } else {
+      Made = typeArgs(Obj);
+    }
+    if (llvm::any_of(Made, [&](QualType T) {
+          return Rest.empty() ? defaultHoldsNull(T) : sizedWithNulls(T, Rest);
+        }))
+      return true;
+  }
+  return isa<CXXConstructorDecl>(FD) && sizedWithNulls(Obj, Args);
+}
+
+// Whether a member of FD's std class, or a std function, may put a smart
+// pointer it is given where later code finds an element. Lookups, comparisons
+// and the functions this file models one by one do not.
+static bool libraryMayStore(const FunctionDecl *FD) {
+  if (!isInStd(FD))
+    return false;
+  OverloadedOperatorKind Op = FD->getOverloadedOperator();
+  if (const auto *MD = dyn_cast<CXXMethodDecl>(FD)) {
+    StringRef N = stdRecordName(MD->getParent());
+    if (N == "unique_ptr" || N == "shared_ptr" || N == "weak_ptr" ||
+        (MD->isConst() && !isa<CXXConstructorDecl>(MD)))
+      return false;
+    if (Op != OO_None && Op != OO_Equal && Op != OO_Subscript)
+      return false;
+  } else if (Op != OO_None) {
+    return false;
+  }
+  return !llvm::is_contained(
+      {"swap", "exchange", "move", "forward", "as_const", "get", "addressof",
+       "static_pointer_cast", "const_pointer_cast", "dynamic_pointer_cast",
+       "reinterpret_pointer_cast", "find", "count", "contains", "erase",
+       "remove", "equal_range", "lower_bound", "upper_bound", "invoke",
+       "print", "println", "format"},
+      calledName(FD));
 }
 
 static std::string smartMaker(QualType T) {
@@ -8213,12 +8647,14 @@ static bool holdsNonnullMember(QualType T, unsigned Depth) {
       return false;
     for (const TemplateArgument &A : CTSD->getTemplateArgs().asArray()) {
       if (A.getKind() == TemplateArgument::Type &&
-          holdsNonnullMember(A.getAsType(), Depth + 1))
+          (isSmartPtrValueType(A.getAsType().getUnqualifiedType()) ||
+           holdsNonnullMember(A.getAsType(), Depth + 1)))
         return true;
       if (A.getKind() == TemplateArgument::Pack)
         for (const TemplateArgument &P : A.pack_elements())
           if (P.getKind() == TemplateArgument::Type &&
-              holdsNonnullMember(P.getAsType(), Depth + 1))
+              (isSmartPtrValueType(P.getAsType().getUnqualifiedType()) ||
+               holdsNonnullMember(P.getAsType(), Depth + 1)))
             return true;
     }
     return false;
@@ -8522,13 +8958,16 @@ class SmartMemberChecker {
     SmartField SK = smartFieldKind(F);
     if (SK == SmartField::Nullable)
       return NullableField;
-    if (SK != SmartField::Nonnull || K.size() != 2 || F->getParent() != Cls)
+    if (SK != SmartField::Nonnull)
+      return std::nullopt;
+    // A move empties the members of members and of bases too.
+    if (InDtor && K[0] == nullptr)
+      return MaybeEmpty;
+    if (K.size() != 2 || F->getParent() != Cls)
       return std::nullopt;
     if ((MoveRootIsThis && K[0] == nullptr) ||
         (MoveRoot && !MoveRootIsThis && K[0] == MoveRoot))
       return MovedOut;
-    if (InDtor && K[0] == nullptr)
-      return MaybeEmpty;
     return std::nullopt;
   }
 
@@ -8605,7 +9044,7 @@ class SmartMemberChecker {
       return "non-null reference parameter '" + P->getName().str() + "'";
     if (const FieldDecl *F = namedField(E))
       return "non-null member '" + F->getName().str() + "'";
-    return "a non-null member";
+    return isElementPlace(E) ? "an element" : "a non-null member";
   }
   static std::string refillFix(const Expr *E) {
     return "assign a new value with " + smartMaker(E->getType()) + ", or " +
@@ -8624,7 +9063,7 @@ class SmartMemberChecker {
         St[*I] = Value;
       return;
     }
-    if (nonnullPlace(Place) && !Value)
+    if (!Value && (nonnullPlace(Place) || isElementPlace(Place)))
       error(Loc, What, Fix);
   }
 
@@ -8911,7 +9350,12 @@ class SmartMemberChecker {
       error(Loc,
             "dereferencing member '" + F->getName() +
                 "' in a destructor, where a move may have left it empty",
-            ("check it first (if (" + F->getName() + "))").str());
+            "check it first (if (" +
+                Lexer::getSourceText(
+                    CharSourceRange::getTokenRange(O->getSourceRange()),
+                    S.getSourceManager(), S.getLangOpts())
+                    .str() +
+                "))");
       return;
     case MovedParam:
       return;
@@ -9130,7 +9574,19 @@ class SmartMemberChecker {
     if (const auto *IL = dyn_cast<InitListExpr>(E)) {
       if (const InitListExpr *Sem =
               IL->isSemanticForm() ? IL : IL->getSemanticForm())
+{
         checkAggregate(Sem->getType(), Sem->inits(), Sem->getBeginLoc(), St);
+        if (Sem->getType()->isArrayType())
+          for (const Expr *I : Sem->inits()) {
+            if (isSmartPtrValueType(I->getType().getUnqualifiedType()) &&
+                !isa<ImplicitValueInitExpr>(I) && !nonnull(I, St))
+              error(I->getBeginLoc(),
+                    "storing a smart pointer that may be null as an element",
+                    std::string("later code reads elements unchecked; check "
+                                "it first, or store ") +
+                        NullElementFix);
+          }
+      }
     } else if (const auto *PL = dyn_cast<CXXParenListInitExpr>(E)) {
       checkAggregate(PL->getType(), PL->getInitExprs(), PL->getBeginLoc(), St);
     }
@@ -9154,7 +9610,7 @@ class SmartMemberChecker {
   bool checksArg(const Expr *Call, const Expr *Arg) const {
     const ParmVarDecl *P = paramForArg(Call, Arg);
     return smartRefParamKind(P) != SmartField::None || isNonnullInParam(P) ||
-           goesToUnseen(Call, Arg);
+           goesToUnseen(Call, Arg) || becomesElement(Call, Arg);
   }
 
   void checkSmartRefArgs(const Expr *Call, llvm::BitVector &St) {
@@ -9179,6 +9635,12 @@ class SmartMemberChecker {
                   "(...), or declare the parameter 'std::" +
                   stdRecordName(P->getType().getNonReferenceType()).str() +
                   "<T> _Nullable'");
+      if (!goesToUnseen(Call, A) && becomesElement(Call, A) && !nonnull(A, St))
+        error(A->getExprLoc(),
+              "storing a smart pointer that may be null as an element",
+              std::string("later code reads elements unchecked; check it "
+                          "first, or store ") +
+                  NullElementFix);
       if (goesToUnseen(Call, A)) {
         if (!nonnull(A, St))
           error(A->getExprLoc(),
@@ -9432,7 +9894,9 @@ class SmartMemberChecker {
       return true;
     }
     bool VisitInitListExpr(InitListExpr *IL) {
-      if (holdsNonnullMember(IL->getType()))
+      if (holdsNonnullMember(IL->getType()) ||
+          (IL->getType()->isArrayType() &&
+           defaultHoldsNull(IL->getType())))
         Relevant = true;
       return true;
     }
@@ -10546,8 +11010,10 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
     if (const auto *FD = dyn_cast<FunctionDecl>(D))
       AwaitFrameChecker(S, FD).run(C);
   if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(D))
-    for (const CXXCtorInitializer *I : Ctor->inits())
-      if (I->isWritten()) {
+    for (const CXXCtorInitializer *I : Ctor->inits()) {
+      if (!I->isWritten() && I->getInit()) {
+        V.checkNullElement(I->getInit(), Ctor->getLocation());
+      } else if (I->isWritten()) {
         if (const FieldDecl *F = I->getMember(); F && isOwnerStorageField(F))
           refuse(S, I->getSourceLocation(), Rule::OwnerRawStorageInCheckedCode,
                  {nameOf(F)});
@@ -10562,6 +11028,7 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
             makesTemporary(I->getInit()))
           refuse(S, I->getSourceLocation(), Rule::ViewClassInitializerMakesTemporary);
       }
+    }
   SafeCXXCheckUseAfterMove(S, AC);
   NullChecker(S, AC).run();
   SmartMemberChecker(S, AC).run();
@@ -10570,6 +11037,8 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
 // The default or inherited constructor the compiler writes: each non-null
 // smart pointer member must come out of its default member initializer
 // non-null. Checked where the constructor is first used.
+bool clang::SafeCXXMoveLeavesNull(QualType T) { return holdsNonnullMember(T); }
+
 void clang::SafeCXXCheckImplicitCtor(Sema &S, const CXXConstructorDecl *Ctor,
                                      SourceLocation UseLoc) {
   const CXXRecordDecl *RD = Ctor->getParent();
@@ -10577,6 +11046,10 @@ void clang::SafeCXXCheckImplicitCtor(Sema &S, const CXXConstructorDecl *Ctor,
     return;
   for (const CXXCtorInitializer *I : Ctor->inits()) {
     const FieldDecl *F = I->getMember();
+    if (I->getInit())
+      BanVisitor(S).checkNullElement(
+          I->getInit(),
+          isTrusted(S, UseLoc) && F ? F->getLocation() : UseLoc);
     if (!isNonnullField(F) || !I->getInit() ||
         isNonnullSmartValue(I->getInit(),
                             [](const Expr *) { return std::optional<bool>(); }))
