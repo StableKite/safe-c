@@ -34,6 +34,8 @@ public:
   ~optional() {}
   T &operator*() { return v_; }
   T *operator->() { return &v_; }
+  const T &operator*() const { return v_; }
+  const T *operator->() const { return &v_; }
   explicit operator bool() const noexcept { return has_; }
   bool has_value() const noexcept { return has_; }
   T &value() { return v_; }
@@ -45,6 +47,10 @@ template <class T, unsigned long N> struct array {
   const T *end() const { return d + N; }
   unsigned long size() const { return N; }
 };
+template <class T>
+constexpr bool operator==(const optional<T> &o, nullopt_t) noexcept {
+  return !o.has_value();
+}
 template <class T> optional<T> make_optional(T v) { return optional<T>(v); }
 } // namespace std
 
@@ -146,12 +152,68 @@ int copied_after_check(int n) {
   return b->size();
 }
 
-// Parameters and members are trusted, as for smart pointers.
+// Members are trusted.
 struct Holder {
   std::optional<Vec> o;
 };
-int param_and_member(std::optional<Vec> p, Holder &h) {
-  std::optional<Vec> a = p;
+int member(Holder &h) {
   std::optional<Vec> b = h.o;
-  return a->size() + b->size();
+  return b->size() + h.o->size();
+}
+
+// A parameter may be empty, however it is passed: its type says so to callers.
+int by_value(std::optional<Vec> p) {
+  return p->size(); // expected-error {{dereferencing 'p', which may be null here is not allowed in Safe C++}}
+}
+int by_const_reference(const std::optional<Vec> &p) {
+  return p->size(); // expected-error {{dereferencing 'p', which may be null here is not allowed in Safe C++}}
+}
+int by_reference(std::optional<Vec> &p) {
+  return p->size(); // expected-error {{dereferencing 'p', which may be null here is not allowed in Safe C++}}
+}
+int copied_parameter(std::optional<Vec> p) {
+  std::optional<Vec> a = p;
+  return a->size(); // expected-error {{dereferencing 'a', which may be null here is not allowed in Safe C++}}
+}
+int through_local_reference(std::optional<Vec> p) {
+  const std::optional<Vec> &r = p;
+  return r->size(); // expected-error {{dereferencing 'r', which may be null here is not allowed in Safe C++}}
+}
+template <class T> T instantiated(std::optional<T> p) {
+  return *p; // expected-error {{dereferencing 'p', which may be null here is not allowed in Safe C++}}
+}
+int instantiate() {
+  auto lambda = [](std::optional<int> p) {
+    return *p; // expected-error {{dereferencing 'p', which may be null here is not allowed in Safe C++}}
+  };
+  return instantiated<int>({}) + lambda({}); // expected-note {{requested here}}
+}
+int checked_parameter(const std::optional<Vec> &p, std::optional<Vec> q) {
+  if (!p || q == std::nullopt)
+    return 0;
+  return p->size() + q->size();
+}
+int assigned_parameter(std::optional<Vec> &p) {
+  p = Vec{};
+  return p->size();
+}
+
+// A call that has it by non-const reference may empty it.
+void clear(std::optional<Vec> &p) { p = std::nullopt; }
+int size_of(const std::optional<Vec> &p) {
+  return p ? int(p->size()) : 0;
+}
+int emptied_by_call(std::optional<Vec> p) {
+  if (!p)
+    return 0;
+  int n = size_of(p) + p->size();
+  clear(p);
+  return n + p->size(); // expected-error {{dereferencing 'p', which may be null here is not allowed in Safe C++}}
+}
+
+// Nothing has checked a value with no name.
+int unnamed(int n, bool c, std::optional<Vec> a, std::optional<Vec> b) {
+  int s = get(n)->size(); // expected-error {{dereferencing an optional that may be empty is not allowed in Safe C++}}
+  s += (c ? a : b)->size(); // expected-error {{dereferencing an optional that may be empty is not allowed in Safe C++}}
+  return s + std::make_optional(Vec{})->size();
 }

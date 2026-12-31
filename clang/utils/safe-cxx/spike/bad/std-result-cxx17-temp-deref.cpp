@@ -1,6 +1,5 @@
-// The compile-time check follows named results only: *f() on a temporary
-// that holds an error stops the program, as hardened libc++'s std::expected
-// does, instead of reading the error's bytes as a std::string.
+// expect: dereferencing a result that may hold an error
+// Nothing can have checked a call's result that has no name.
 // flags: -std=c++17
 #include <safe/result.hpp>
 #include <string>
