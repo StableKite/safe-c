@@ -9270,7 +9270,8 @@ static bool isStandardRecordPlacement(const CXXNewExpr &Placement, const ASTCont
   const auto *Allocate = Placement.getOperatorNew();
   return Placement.isGlobalNew() && !Placement.isArray() && Placement.getNumPlacementArgs() == 1 &&
          Allocate && Allocate->getNumParams() == 2 && !Allocate->isVariadic() &&
-         Allocate->getDeclContext()->isTranslationUnit() &&
+         // VCRuntime declares the global placement operator in extern "C++".
+         Allocate->getDeclContext()->getRedeclContext()->isTranslationUnit() &&
          Allocate->getOverloadedOperator() == OO_New &&
          Allocate->getReturnType()->isVoidPointerType() &&
          Ctx.hasSameType(Allocate->getParamDecl(0)->getType(), Ctx.getSizeType()) &&
