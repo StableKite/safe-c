@@ -2166,35 +2166,57 @@ public:
   /// so an aggregate alone cannot make a field a candidate), and a warning
   /// for a null value in a _Nonnull field (S{nullptr, &x}).
   void VisitInitListExpr(const InitListExpr *ILE) {
+    if (const auto *AT = Ctx.getAsConstantArrayType(ILE->getType())) {
+      if (Reporting && AT->getElementType()->isPointerType())
+        for (const Expr *Init : ILE->inits())
+          if (!saysNull(Init) &&
+              slotIsNonnull(AT->getElementType(), Init->getExprLoc()) &&
+              isExprNullable(Init->IgnoreParenImpCasts())) {
+            ++NumAssignmentWarnings;
+            Handler.handleNullableSlotAssignment(Init, ILE, /*IsElement=*/true);
+          }
+      return;
+    }
     const auto *RT = ILE->getType()->getAs<RecordType>();
-    if (!RT)
+    const RecordDecl *RD = RT ? RT->getDecl() : nullptr;
+    if (!RD)
       return;
-    const RecordDecl *RD = RT->getDecl();
-    if (!RD || (!RD->isStruct() && !RD->isClass()))
+    if (RD->isUnion()) {
+      if (const FieldDecl *FD = ILE->getInitializedFieldInUnion();
+          FD && ILE->getNumInits() == 1)
+        checkFieldInit(ILE, FD, ILE->getInit(0));
       return;
+    }
     auto FI = RD->field_begin();
     for (unsigned I = 0, N = ILE->getNumInits(); I < N && FI != RD->field_end();
          ++FI) {
       const FieldDecl *FD = *FI;
       if (FD->isUnnamedBitField()) // has no entry in the list
         continue;
-      const Expr *Init = ILE->getInit(I++);
-      if (!FD->getType()->isPointerType())
-        continue;
-      if (Reporting) {
-        NullabilityEvidence Kind =
-            classifyEvidence(Init, isProvablyNonnull(Init));
-        if (Kind != NullabilityEvidence::Nonnull)
-          Handler.handleMemberAssignEvidence(ILE, FD, Kind);
-      }
-      if (!isNonnullType(FD->getType()))
-        continue;
-      if (classifyStoredValue(Init) == StoredValue::Nullable) {
-        if (Reporting) {
-          ++NumAssignmentWarnings;
-          Handler.handleNullableMemberAssignment(Init, FD);
-        }
-      }
+      checkFieldInit(ILE, FD, ILE->getInit(I++));
+    }
+  }
+
+  /// Sema reports a null constant in a list, which includes globals, and
+  /// accepts one that zeroes the whole object for the code after it to fill in.
+  bool saysNull(const Expr *Init) const {
+    return isa<ImplicitValueInitExpr>(Init) ||
+           Init->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull);
+  }
+
+  void checkFieldInit(const InitListExpr *ILE, const FieldDecl *FD,
+                      const Expr *Init) {
+    if (!Reporting || !FD->getType()->isPointerType())
+      return;
+    NullabilityEvidence Kind = classifyEvidence(Init, isProvablyNonnull(Init));
+    if (Kind != NullabilityEvidence::Nonnull)
+      Handler.handleMemberAssignEvidence(ILE, FD, Kind);
+    // The same rule as for S.FD = Init.
+    if ((isNonnullType(FD->getType()) ||
+         unannotatedMeansNonnull(FD->getType(), FD)) &&
+        !saysNull(Init) && classifyStoredValue(Init) == StoredValue::Nullable) {
+      ++NumAssignmentWarnings;
+      Handler.handleNullableMemberAssignment(Init, FD);
     }
   }
 
@@ -2866,6 +2888,14 @@ private:
     }
   }
 
+  bool slotIsNonnull(QualType Ty, SourceLocation Loc) const {
+    auto K = Ty->getNullability();
+    return (K && *K == NullabilityKind::NonNull) ||
+           (Options.DefaultNullability == NullabilityKind::NonNull &&
+            (!K || *K == NullabilityKind::Unspecified) &&
+            !Ctx.getSourceManager().isInSystemHeader(Loc));
+  }
+
   /// `*pp = X` and `arr[i] = X` where the slot's pointer type is nonnull:
   /// explicitly, or unannotated under -fnullability-default=nonnull. Reads
   /// through such a slot trust that it is non-null (that is what makes
@@ -2886,12 +2916,8 @@ private:
     }
     if (!Base)
       return;
-    auto K = LHS->getType()->getNullability();
-    bool Nonnull = (K && *K == NullabilityKind::NonNull) ||
-                   (Options.DefaultNullability == NullabilityKind::NonNull &&
-                    (!K || *K == NullabilityKind::Unspecified) &&
-                    !Ctx.getSourceManager().isInSystemHeader(BO->getExprLoc()));
-    if (!Nonnull || !isExprNullable(BO->getRHS()->IgnoreParenImpCasts()))
+    if (!slotIsNonnull(LHS->getType(), BO->getExprLoc()) ||
+        !isExprNullable(BO->getRHS()->IgnoreParenImpCasts()))
       return;
     ++NumAssignmentWarnings;
     Handler.handleNullableSlotAssignment(

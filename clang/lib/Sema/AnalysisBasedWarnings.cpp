@@ -4079,7 +4079,8 @@ public:
                  << IsElement << Base->getSourceRange()
                  << (isa<DeclRefExpr>(Base)
                          ? cast<DeclRefExpr>(Base)->getDecl()->getName()
-                         : StringRef("this pointer")));
+                     : isa<InitListExpr>(Base) ? StringRef("this array")
+                                               : StringRef("this pointer")));
     PartialDiagnosticAt Note(Loc,
                              S.PDiag(diag::note_nullable_slot_assignment_fix));
     Warnings.emplace_back(std::move(Warning), OptionalNotes(1, Note));
