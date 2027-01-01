@@ -7655,7 +7655,7 @@ static std::optional<PlaceKey> placeKey(const Expr *E, bool ThroughOwners) {
     if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl()))
       return PlaceKey{VD};
     if (const auto *BD = dyn_cast<BindingDecl>(DRE->getDecl());
-        BD && ThroughOwners && BD->getBinding())
+        BD && BD->getBinding())
       return placeKey(BD->getBinding(), ThroughOwners);
     return std::nullopt;
   }
@@ -7675,19 +7675,72 @@ static std::optional<PlaceKey> placeKey(const Expr *E, bool ThroughOwners) {
   if (const auto *U = dyn_cast<UnaryOperator>(Base);
       U && U->getOpcode() == UO_Deref)
     Base = U->getSubExpr()->IgnoreParenImpCasts();
-  std::optional<PlaceKey> K =
-      isa<CXXThisExpr>(Base) ? PlaceKey{nullptr} : placeKey(Base, ThroughOwners);
+  std::optional<PlaceKey> K = isa<CXXThisExpr>(Base)
+                                  ? PlaceKey{nullptr}
+                                  : placeKey(Base, ThroughOwners);
   if (K)
     K->push_back(F);
   return K;
 }
 
+// The expressions E may be another way to write: both arms of ?:, the last
+// operand of a comma, what std::move is given. A change made through E changes
+// one of them.
+static void namedObjects(const Expr *E, SmallVectorImpl<const Expr *> &Out) {
+  E = E->IgnoreParenImpCasts();
+  if (const auto *CO = dyn_cast<AbstractConditionalOperator>(E)) {
+    namedObjects(CO->getTrueExpr(), Out);
+    namedObjects(CO->getFalseExpr(), Out);
+  } else if (const auto *BO = dyn_cast<BinaryOperator>(E);
+             BO && BO->getOpcode() == BO_Comma) {
+    namedObjects(BO->getRHS(), Out);
+  } else if (const auto *CE = dyn_cast<CallExpr>(E);
+             CE && CE->getNumArgs() == 1 && CE->getDirectCallee() &&
+             !isa<CXXMethodDecl>(CE->getDirectCallee()) &&
+             isInStd(CE->getDirectCallee()) &&
+             llvm::is_contained({"move", "forward", "as_const"},
+                                calledName(CE->getDirectCallee()))) {
+    namedObjects(CE->getArg(0), Out);
+  } else {
+    Out.push_back(E);
+  }
+}
+static SmallVector<const Expr *, 2> namedObjects(const Expr *E) {
+  SmallVector<const Expr *, 2> Out;
+  namedObjects(E, Out);
+  return Out;
+}
+
+// The type of the object a method is called on: for p->f(), what p points to.
+static QualType objectType(const Expr *Obj) {
+  QualType T = Obj->getType();
+  return T->isPointerType() ? T->getPointeeType() : T;
+}
+
+// std::optional, std::expected and safe::result say in their type that the
+// value may be missing, which a smart pointer says with _Nullable.
+static bool mayLackValue(QualType T) {
+  StringRef N = stdRecordName(T);
+  return N == "optional" || N == "expected" ||
+         isSafeStdClass(T.getNonReferenceType()->getAsCXXRecordDecl(),
+                        "result");
+}
+
+static bool isDeclaredNullable(QualType T);
+
 // Whether a T may hold a member that code could empty, or lead to one. A class
-// of ours may; a std class may if one of its type arguments may.
+// of ours may; a std class may if one of its type arguments may, or is an
+// optional; so may a smart pointer declared _Nullable. (Who changes T itself,
+// when that is the optional, is asked apart.)
 static bool mayReachMember(QualType T, unsigned Depth = 0) {
   if (T.isNull() || Depth > 8)
     return true;
+  if (Depth > 0 && isDeclaredNullable(T) &&
+      isSmartPtrValueType(T.getNonReferenceType().getUnqualifiedType()))
+    return true;
   T = T.getNonReferenceType().getCanonicalType();
+  if (Depth > 0 && mayLackValue(T))
+    return true;
   if (T->isPointerType() || T->isArrayType())
     return mayReachMember(T->isPointerType()
                               ? T->getPointeeType()
@@ -7700,9 +7753,64 @@ static bool mayReachMember(QualType T, unsigned Depth = 0) {
     return false;
   if (!isInStd(RD))
     return true;
-  return llvm::any_of(typeArgs(T), [&](QualType A) {
-    return mayReachMember(A, Depth + 1);
-  });
+  return llvm::any_of(typeArgs(T),
+                      [&](QualType A) { return mayReachMember(A, Depth + 1); });
+}
+
+// Whether a const T still gives a way to change an object that code could
+// empty: through a reference or pointer it holds (a view, a span), or a mutable
+// member. A const smart pointer doesn't: changing what it owns is refused
+// (ReachingNonConstObjectThroughConst,
+// ChangingObjectSharedThroughStdSharedPtr).
+static bool mayChangeThroughConst(QualType T,
+                                  llvm::SmallPtrSetImpl<const void *> &Seen) {
+  if (T.isNull())
+    return true;
+  if (T->isReferenceType() || T->isPointerType()) {
+    QualType To = T->getPointeeType();
+    return To.isConstQualified() ? mayChangeThroughConst(To, Seen)
+                                 : mayReachMember(To, 1);
+  }
+  T = T.getCanonicalType();
+  if (T->isArrayType())
+    return mayChangeThroughConst(QualType(T->getPointeeOrArrayElementType(), 0),
+                                 Seen);
+  const auto *RD = T->getAsCXXRecordDecl();
+  if (!RD || !Seen.insert(T.getTypePtr()).second)
+    return false;
+  // A derived class may hold anything.
+  if (!RD->hasDefinition() ||
+      (!isInStd(RD) && RD->isPolymorphic() && !RD->isEffectivelyFinal()))
+    return true;
+  auto Held = [&](QualType H) { return mayChangeThroughConst(H, Seen); };
+  if (isInStd(RD)) {
+    StringRef N = stdRecordName(T);
+    if (N.ends_with("function"))
+      return true; // what it captured
+    // A const vector gives const elements; a const span or iterator does not.
+    if (N != "unique_ptr" && N != "shared_ptr")
+      for (const CXXMethodDecl *M : RD->methods())
+        if (QualType R = M->getReturnType();
+            M->isConst() &&
+            (R->isLValueReferenceType() || R->isPointerType()) &&
+            !R->getPointeeType().isConstQualified() &&
+            !R->getPointeeType()->isFunctionType() &&
+            mayReachMember(R->getPointeeType(), 1))
+          return true;
+    return llvm::any_of(typeArgs(T), Held);
+  }
+  return llvm::any_of(RD->fields(),
+                      [&](const FieldDecl *F) {
+                        return F->isMutable() ? mayReachMember(F->getType(), 1)
+                                              : Held(F->getType());
+                      }) ||
+         llvm::any_of(RD->bases(), [&](const CXXBaseSpecifier &B) {
+           return Held(B.getType());
+         });
+}
+static bool mayChangeThroughConst(QualType T) {
+  llvm::SmallPtrSet<const void *, 8> Seen;
+  return mayChangeThroughConst(T.getNonReferenceType(), Seen);
 }
 
 static bool mayChangeObjects(const Stmt *St, bool Owners);
@@ -7758,8 +7866,8 @@ static bool mayChangeObjects(const Stmt *St, bool Owners) {
     const auto *RD = T->getAsCXXRecordDecl();
     return RD && RD->hasDefinition() && !(isInStd(RD) && RD->isEmpty()) &&
            (RD->isLambda() ||
-            !RD->lookup(RD->getASTContext()
-                            .DeclarationNames.getCXXOperatorName(OO_Call))
+            !RD->lookup(RD->getASTContext().DeclarationNames.getCXXOperatorName(
+                            OO_Call))
                  .empty());
   };
   // The object of a method.
@@ -7775,13 +7883,19 @@ static bool mayChangeObjects(const Stmt *St, bool Owners) {
     const auto *Effect = MD->getAttr<SafeCXXEffectAttr>();
     StringRef Of = stdRecordName(Obj->IgnoreParenImpCasts()->getType());
     // NullChecker models what each method of these does.
-    bool Modeled =
-        (!Owners && isSmartPtrValueType(Obj->getType().getUnqualifiedType())) ||
-        Of == "optional" || Of == "expected";
-    if (!MD->isConst() && !Modeled &&
-        !(Effect && Effect->getEffect() == SafeCXXEffectAttr::Reads) &&
-        mayReachMember(Obj->getType()) && !isUnconnectedTemporary(Obj))
-      return true;
+    bool Modeled = (!Owners && isSmartPtrValueType(
+                                   objectType(Obj).getUnqualifiedType())) ||
+                   Of == "optional" || Of == "expected";
+    if (!Modeled &&
+        !(Effect && Effect->getEffect() == SafeCXXEffectAttr::Reads)) {
+      if (!MD->isConst()) {
+        if (mayReachMember(Obj->getType()) && !isUnconnectedTemporary(Obj))
+          return true;
+      } else if (!isInStd(MD->getParent())) {
+        if (mayChangeThroughConst(objectType(Obj)))
+          return true;
+      }
+    }
   }
   if (FD && isInStd(FD) && calledName(FD) == "as_const")
     return false;
@@ -7796,10 +7910,14 @@ static bool mayChangeObjects(const Stmt *St, bool Owners) {
     if (!Owners && FD && isInStd(FD) &&
         isSmartPtrValueType(A->getType().getUnqualifiedType()))
       continue;
-    if (T->isReferenceType() ? T.getNonReferenceType().isConstQualified()
-                             : (P && T->isRecordType() &&
-                                !isInStd(T->getAsCXXRecordDecl())))
-      continue; // read, or a copy of one of our objects
+    if (T->isReferenceType()
+            ? T.getNonReferenceType().isConstQualified()
+            : (P && T->isRecordType() && !isInStd(T->getAsCXXRecordDecl()))) {
+      // Read, or a copy of one of our objects.
+      if (!(FD && isInStd(FD)) && mayChangeThroughConst(T))
+        return true;
+      continue;
+    }
     if (!P && !A->isLValue() && !T->isPointerType())
       continue;
     if (T->isPointerType() && T->getPointeeType().isConstQualified())
@@ -7810,9 +7928,42 @@ static bool mayChangeObjects(const Stmt *St, bool Owners) {
   return false;
 }
 
+// Calls Run on each expression that evaluating E runs, operands first.
+static void forEachEvaluated(const Stmt *E,
+                             llvm::function_ref<void(const Stmt *)> Run) {
+  if (!E)
+    return;
+  if (const auto *LE = dyn_cast<LambdaExpr>(E)) {
+    for (const Expr *Init : LE->capture_inits())
+      forEachEvaluated(Init, Run);
+    return;
+  }
+  for (const Stmt *C : E->children())
+    forEachEvaluated(C, Run);
+  Run(E);
+}
+
 class NullChecker {
   Sema &S;
   AnalysisDeclContext &AC;
+  // For each place: whether it may lack a value here, and whether something
+  // that ran before may have kept a way to change it.
+  struct State : llvm::BitVector {
+    llvm::BitVector Aliased;
+    explicit State(unsigned N = 0) : BitVector(N), Aliased(N) {}
+    void resize(unsigned N) {
+      BitVector::resize(N);
+      Aliased.resize(N);
+    }
+    State &operator|=(const State &O) {
+      BitVector::operator|=(O);
+      Aliased |= O.Aliased;
+      return *this;
+    }
+    bool operator!=(const State &O) const {
+      return BitVector::operator!=(O) || Aliased != O.Aliased;
+    }
+  };
   // A place is a variable, or a chain of members from a variable or from this
   // (nullptr) to something whose type may lack a value.
   std::map<PlaceKey, unsigned> Index;
@@ -7832,6 +7983,14 @@ class NullChecker {
     return isSafeStdClass(T.getNonReferenceType()->getAsCXXRecordDecl(), Name);
   }
   static bool isSafeResult(QualType T) { return isSafeStdRecord(T, "result"); }
+  // Locals that something else may keep a way to change: a view built from one,
+  // a pointer or reference to one, a lambda that changes what it captured.
+  // Each is aliased from the statement of the CFG that gives the name away.
+  llvm::DenseMap<const Stmt *, SmallVector<const VarDecl *, 1>> AliasedAt;
+  // Those that are aliased from the start: a static one, which an earlier call
+  // may have given away, and any the CFG does not show the expression of.
+  llvm::SmallPtrSet<const VarDecl *, 2> AlwaysAliased;
+
   static bool isExpectedType(QualType T) {
     return stdRecordName(T) == "expected" || isSafeResult(T);
   }
@@ -7847,18 +8006,24 @@ class NullChecker {
     return cast<ValueDecl>(Vars[I].back())->getType().getNonReferenceType();
   }
   // Whether the place may have another name here: a member, which a reference
-  // to its object also reaches, or a local reference.
-  bool hasOtherNames(unsigned I) const {
+  // to its object also reaches, a local reference, or a local that was aliased.
+  bool hasOtherNames(const State &St, unsigned I) const {
     const VarDecl *VD = variable(Vars[I]);
-    return !VD || (!isa<ParmVarDecl>(VD) && VD->getType()->isReferenceType());
+    return !VD || AlwaysAliased.contains(VD) || St.Aliased[I] ||
+           (!isa<ParmVarDecl>(VD) && VD->getType()->isReferenceType());
   }
-  bool mayBeSame(unsigned I, unsigned J) const {
+  bool mayBeSame(const State &St, unsigned I, unsigned J) const {
     if (!mayLackValue(typeOf(I)) ||
         !S.Context.hasSameUnqualifiedType(typeOf(I), typeOf(J)))
       return false;
     if (Vars[I].size() > 1 && Vars[J].size() > 1)
       return Vars[I].back() == Vars[J].back();
-    return hasOtherNames(I) || hasOtherNames(J);
+    // Two objects are never the same one; a reference may name either.
+    auto Refers = [&](unsigned K) {
+      return cast<ValueDecl>(Vars[K].back())->getType()->isReferenceType();
+    };
+    return (Refers(I) || Refers(J)) &&
+           (hasOtherNames(St, I) || hasOtherNames(St, J));
   }
   unsigned indexOf(const PlaceKey &K) {
     auto [It, New] = Index.try_emplace(K, Vars.size());
@@ -7868,28 +8033,42 @@ class NullChecker {
   }
   // Place I now has a value, or may lack one; then so may every other name of
   // it.
-  void change(llvm::BitVector &St, unsigned I, bool Missing) {
+  void change(State &St, unsigned I, bool Missing) {
     St.resize(Vars.size());
     if (Missing)
       for (unsigned J = 0; J < Vars.size(); ++J)
-        if (J != I && mayBeSame(I, J))
+        if (J != I && mayBeSame(St, I, J))
           St.set(J);
     St[I] = Missing;
   }
   // An optional that no place names (v[i]) was changed.
-  void changeUnnamed(llvm::BitVector &St, QualType T) {
+  void changeUnnamed(State &St, QualType T) {
     St.resize(Vars.size());
     for (unsigned J = 0; J < Vars.size(); ++J)
-      if (hasOtherNames(J) && S.Context.hasSameUnqualifiedType(
-                                  typeOf(J), T.getNonReferenceType()))
+      if (hasOtherNames(St, J) &&
+          S.Context.hasSameUnqualifiedType(typeOf(J), T.getNonReferenceType()))
         St.set(J);
   }
   // Code that may change any object it was given a way to reach.
-  void forgetReachable(llvm::BitVector &St) {
+  void forgetReachable(State &St) {
     St.resize(Vars.size());
     for (unsigned J = 0; J < Vars.size(); ++J)
-      if (hasOtherNames(J) && mayLackValue(typeOf(J)))
+      if (hasOtherNames(St, J) &&
+          (mayLackValue(typeOf(J)) || variable(Vars[J])))
         St.set(J);
+  }
+  // The object E names (or one of two, for ?:) is now missing its value, or has
+  // one.
+  void changeObject(State &St, const Expr *E, bool Missing) {
+    SmallVector<const Expr *, 2> Objects = namedObjects(E);
+    for (const Expr *O : Objects) {
+      if (auto I = var(O)) {
+        if (Missing || Objects.size() == 1)
+          change(St, *I, Missing);
+      } else if (Missing && mayLackValue(objectType(O))) {
+        changeUnnamed(St, objectType(O));
+      }
+    }
   }
   // Whether an expression of std::expected type may hold an error.
   std::variant<bool, unsigned> classifyExpected(const Expr *E,
@@ -7982,11 +8161,6 @@ class NullChecker {
     }
     return false;
   }
-  // std::optional, std::expected and safe::result say in their type that the
-  // value may be missing, which a smart pointer says with _Nullable.
-  static bool mayLackValue(QualType T) {
-    return isExpectedType(T) || stdRecordName(T) == "optional";
-  }
   // A smart pointer parameter taken by value starts non-null unless it is
   // declared _Nullable (those have their own rule), and reset(), release() or
   // assigning nullptr empties it like a local. One whose type may lack a value
@@ -8020,7 +8194,9 @@ class NullChecker {
     if (!P)
       return A->isLValue() && !A->getType().isConstQualified();
     QualType T = P->getType();
-    return T->isLValueReferenceType() &&
+    // The library leaves a value in what it moves from; ours may not.
+    return (T->isLValueReferenceType() ||
+            (T->isRValueReferenceType() && !isInStd(FD))) &&
            !T.getNonReferenceType().isConstQualified();
   }
   // A local, or a reference to something whose type may lack a value.
@@ -8047,20 +8223,16 @@ class NullChecker {
   // Something no check can name: what a call returns, one of two, or an
   // element (v[i], v.front()).
   bool isUnnamedValue(const Expr *E) {
-    return mayLackValue(E->getType()) && !var(E);
+    return mayLackValue(objectType(E)) && !var(E);
   }
-  void swapStates(const Expr *A, const Expr *B, llvm::BitVector &St) {
-    auto IA = var(A), IB = var(B);
+  void swapStates(const Expr *A, const Expr *B, State &St) {
+    for (const Expr *E : {A, B})
+      for (const Expr *O : namedObjects(E))
+        var(O);
     St.resize(Vars.size());
     bool SA = mayBeMissing(A, St), SB = mayBeMissing(B, St);
-    if (IA)
-      change(St, *IA, SB);
-    else
-      changeUnnamed(St, A->getType());
-    if (IB)
-      change(St, *IB, SA);
-    else
-      changeUnnamed(St, B->getType());
+    changeObject(St, A, SB);
+    changeObject(St, B, SA);
   }
   bool mayBeMissing(const Expr *E, const llvm::BitVector &St) {
     auto V = classify(E, St);
@@ -8118,14 +8290,41 @@ class NullChecker {
     }
     return false;
   }
-  void set(llvm::BitVector &St, unsigned I, std::variant<bool, unsigned> V) {
+  void set(State &St, unsigned I, std::variant<bool, unsigned> V) {
     // Classifying V may have been the first look at a variable.
     if (St.size() < Vars.size())
       St.resize(Vars.size());
     const bool *B = std::get_if<bool>(&V);
     change(St, I, B ? *B : St[std::get<unsigned>(V)]);
   }
-  void transfer(const CFGBlock &B, llvm::BitVector &St, bool Report) {
+  // E = V.
+  void assign(State &St, const Expr *E, std::variant<bool, unsigned> V) {
+    for (const Expr *O : namedObjects(E))
+      var(O);
+    St.resize(Vars.size());
+    const bool *B = std::get_if<bool>(&V);
+    changeObject(St, E, B ? *B : St[std::get<unsigned>(V)]);
+  }
+  // What St would be if E, which has run, had only emptied things.
+  void emptyAgain(const Expr *E, State &St) {
+    forEachEvaluated(E, [&](const Stmt *Sub) {
+      State After = St;
+      transferStmt(Sub, After, /*Report=*/false);
+      St.resize(Vars.size());
+      After.resize(Vars.size());
+      St |= After;
+    });
+  }
+  // The temporaries of a condition are destroyed before its branch.
+  void destroyTemporaries(const Expr *C, State &St) {
+    forEachEvaluated(C, [&](const Stmt *Sub) {
+      if (const auto *BT = dyn_cast<CXXBindTemporaryExpr>(Sub);
+          BT && runsUserDestructor(BT->getType()) &&
+          !isUnconnectedTemporary(BT))
+        forgetReachable(St);
+    });
+  }
+  void transfer(const CFGBlock &B, State &St, bool Report) {
     for (const CFGElement &E : B) {
       if (auto CI = E.getAs<CFGInitializer>()) {
         const FieldDecl *F = CI->getInitializer()->getMember();
@@ -8144,161 +8343,159 @@ class NullChecker {
           forgetReachable(St);
         continue;
       }
-      auto CS = E.getAs<CFGStmt>();
-      if (!CS)
-        continue;
-      if (mayChangeObjects(CS->getStmt(), /*Owners=*/true))
-        forgetReachable(St);
-      const Stmt *St0 = CS->getStmt();
-      if (const auto *DS = dyn_cast<DeclStmt>(St0)) {
-        for (const Decl *D : DS->decls())
-          if (const auto *VD = dyn_cast<VarDecl>(D)) {
-            St.resize(Vars.size());
-            // A declaration in a loop is a new object each time.
-            for (unsigned I = 0; I < Vars.size(); ++I)
-              if (Vars[I].size() > 1 && Vars[I][0] == VD)
-                St.set(I);
-            if (!trackedLocal(VD))
-              continue;
-            unsigned I = indexOf(PlaceKey{VD});
-            // A static one keeps what an earlier call left in it.
-            if (VD->isStaticLocal() && mayLackValue(typeOf(I)))
-              change(St, I, true);
-            else if (VD->getType()->isReferenceType()) {
-              // Another name for the same object, which changes nothing.
-              bool Missing = !VD->getInit() || mayBeMissing(VD->getInit(), St);
-              St.resize(Vars.size());
-              St[I] = Missing;
-            } else
-              set(St, I, classify(VD->getInit(), St));
-          }
-        continue;
+      if (auto CS = E.getAs<CFGStmt>())
+        transferStmt(CS->getStmt(), St, Report);
+    }
+    // emplace destroys the old value first, and throws if the new one does.
+    if (const auto *Try = dyn_cast_or_null<CXXTryStmt>(B.getTerminatorStmt()))
+      forEachEvaluated(Try->getTryBlock(), [&](const Stmt *Sub) {
+        alias(Sub, St);
+        if (const auto *MC = dyn_cast<CXXMemberCallExpr>(Sub);
+            MC && mayLackValue(objectType(MC->getImplicitObjectArgument())) &&
+            MC->getMethodDecl() && MC->getMethodDecl()->getIdentifier() &&
+            MC->getMethodDecl()->getName() == "emplace")
+          changeObject(St, MC->getImplicitObjectArgument(), true);
+      });
+  }
+  void alias(const Stmt *E, State &St) {
+    if (auto It = AliasedAt.find(E); It != AliasedAt.end())
+      for (const VarDecl *VD : It->second) {
+        unsigned I = indexOf(PlaceKey{VD});
+        St.resize(Vars.size());
+        St.Aliased.set(I);
       }
-      // p.get() and *p run nothing of ours.
-      if (const auto *CE = dyn_cast<CallExpr>(St0); CE && !EmptiedByLambda.empty())
-        if (const auto *MD = dyn_cast_or_null<CXXMethodDecl>(CE->getDirectCallee());
-            !MD || !(MD->isConst() && !stdRecordName(MD->getParent()).empty()))
-          for (unsigned I = 0; I < Vars.size(); ++I)
-            if (const VarDecl *VD = variable(Vars[I]);
-                VD && EmptiedByLambda.contains(VD)) {
-              St.resize(Vars.size());
-              St.set(I);
-            }
-      if (const auto *CE = dyn_cast<CallExpr>(St0);
-          CE && CE->getNumArgs() == 2 && CE->getDirectCallee() &&
-          isInStd(CE->getDirectCallee()) &&
-          calledName(CE->getDirectCallee()) == "exchange")
-        if (auto I = var(CE->getArg(0))) {
+  }
+  void transferStmt(const Stmt *St0, State &St, bool Report) {
+    alias(St0, St);
+    if (mayChangeObjects(St0, /*Owners=*/true))
+      forgetReachable(St);
+    if (const auto *DS = dyn_cast<DeclStmt>(St0)) {
+      for (const Decl *D : DS->decls())
+        if (const auto *VD = dyn_cast<VarDecl>(D)) {
           St.resize(Vars.size());
-          set(St, *I, classify(CE->getArg(1), St));
-        } else if (mayLackValue(CE->getArg(0)->getType()))
-          changeUnnamed(St, CE->getArg(0)->getType());
-      if (const auto *CE = dyn_cast<CallExpr>(St0);
-          CE && CE->getNumArgs() == 2 && CE->getDirectCallee() &&
-          isInStd(CE->getDirectCallee()) &&
-          calledName(CE->getDirectCallee()) == "swap" &&
-          mayLackValue(CE->getArg(0)->getType()))
-        swapStates(CE->getArg(0), CE->getArg(1), St);
-      if (auto OC = lifetimes::getSafeCXXCall(St0); OC && OC->getNumArgs() > 0)
-        if (auto I = var(OC->getArg(0))) {
-          if (*I >= St.size())
+          // A declaration in a loop is a new object each time.
+          for (unsigned I = 0; I < Vars.size(); ++I)
+            if (Vars[I].size() > 1 && Vars[I][0] == VD)
+              St.set(I);
+          if (!trackedLocal(VD))
+            continue;
+          unsigned I = indexOf(PlaceKey{VD});
+          St.resize(Vars.size());
+          St.Aliased.reset(I);
+          // A static one keeps what an earlier call left in it.
+          if (VD->isStaticLocal() && mayLackValue(typeOf(I)))
+            change(St, I, true);
+          else if (VD->getType()->isReferenceType()) {
+            // Another name for the same object, which changes nothing.
+            bool Missing = !VD->getInit() || mayBeMissing(VD->getInit(), St);
             St.resize(Vars.size());
-          if (OC->getOperator() == OO_Equal && OC->getNumArgs() == 2)
-            set(St, *I, classify(OC->getArg(1), St));
-          else if ((OC->getOperator() == OO_Star ||
-                    OC->getOperator() == OO_Arrow) &&
-                   St[*I] && Report && Reported.insert(*I).second) {
-            bool Exp = isExpectedType(typeOf(*I));
-            std::string N =
-                variable(Vars[*I])
-                    ? variable(Vars[*I])->getName().str()
-                    : Lexer::getSourceText(
-                          CharSourceRange::getTokenRange(
-                              OC->getArg(0)->IgnoreImplicit()->getSourceRange()),
-                          S.getSourceManager(), S.getLangOpts())
-                          .str();
-            std::string Hint =
-                Exp
-                    ? "check it first (if (" + N + ")), or use " + N +
-                          ".value(), which throws on an error"
-                    : "check it first (if (" + N + ")), or give it a value";
-            ban(S, Rule::MayBeNull, OC->getBeginLoc(),
-                ("dereferencing '" + N +
-                 (Exp ? "', which may hold an error here"
-                      : "', which may be null here"))
-                    .c_str(),
-                Hint.c_str());
-          }
-        } else if (OC->getOperator() == OO_Equal &&
-                   mayLackValue(OC->getArg(0)->getType())) {
-          changeUnnamed(St, OC->getArg(0)->getType());
-        } else if (Report &&
-                   (OC->getOperator() == OO_Star ||
-                    OC->getOperator() == OO_Arrow) &&
-                   isUnnamedValue(OC->getArg(0)) &&
-                   mayBeMissing(OC->getArg(0), St)) {
-          // Nothing here checked it.
-          bool Exp = isExpectedType(OC->getArg(0)->getType());
-          ban(S, Rule::MayBeNull, OC->getBeginLoc(),
-              Exp ? "dereferencing a result that may hold an error"
-                  : "dereferencing an optional that may be empty",
-              "give it a name and check that first (auto &&o = ...; if (o)), or "
-              "use .value(), which throws");
+            St[I] = Missing;
+          } else
+            set(St, I, classify(VD->getInit(), St));
         }
-      // A callee taking std::unique_ptr<T> _Nullable & may empty it, and so
-      // may one nobody can see here.
-      if (isa<CallExpr, CXXConstructExpr>(St0)) {
-        auto Args = isa<CallExpr>(St0)
-                        ? cast<CallExpr>(St0)->arguments()
-                        : cast<CXXConstructExpr>(St0)->arguments();
-        for (const Expr *A : Args)
-          if (smartRefParamKind(paramForArg(St0, A)) == SmartField::Nullable ||
-              mayTakeValue(St0, A) || emptiedOutOfSight(cast<Expr>(St0), A)) {
-            if (auto I = var(A))
-              change(St, *I, true);
-            else if (mayLackValue(A->getType()))
-              changeUnnamed(St, A->getType());
+      return;
+    }
+    // p.get() and *p run nothing of ours.
+    if (const auto *CE = dyn_cast<CallExpr>(St0);
+        CE && !EmptiedByLambda.empty())
+      if (const auto *MD =
+              dyn_cast_or_null<CXXMethodDecl>(CE->getDirectCallee());
+          !MD || !(MD->isConst() && !stdRecordName(MD->getParent()).empty()))
+        for (unsigned I = 0; I < Vars.size(); ++I)
+          if (const VarDecl *VD = variable(Vars[I]);
+              VD && EmptiedByLambda.contains(VD)) {
+            St.resize(Vars.size());
+            St.set(I);
           }
+    if (const auto *CE = dyn_cast<CallExpr>(St0);
+        CE && CE->getNumArgs() == 2 && CE->getDirectCallee() &&
+        isInStd(CE->getDirectCallee()) &&
+        calledName(CE->getDirectCallee()) == "exchange")
+      assign(St, CE->getArg(0), classify(CE->getArg(1), St));
+    if (const auto *CE = dyn_cast<CallExpr>(St0);
+        CE && CE->getNumArgs() == 2 && CE->getDirectCallee() &&
+        isInStd(CE->getDirectCallee()) &&
+        calledName(CE->getDirectCallee()) == "swap" &&
+        mayLackValue(CE->getArg(0)->getType()))
+      swapStates(CE->getArg(0), CE->getArg(1), St);
+    if (auto OC = lifetimes::getSafeCXXCall(St0); OC && OC->getNumArgs() > 0) {
+      if (OC->getOperator() == OO_Equal && OC->getNumArgs() == 2) {
+        assign(St, OC->getArg(0), classify(OC->getArg(1), St));
+      } else if (auto I = var(OC->getArg(0))) {
+        if (*I >= St.size())
+          St.resize(Vars.size());
+        if ((OC->getOperator() == OO_Star || OC->getOperator() == OO_Arrow) &&
+            St[*I] && Report && Reported.insert(*I).second) {
+          bool Exp = isExpectedType(typeOf(*I));
+          std::string N =
+              variable(Vars[*I])
+                  ? variable(Vars[*I])->getName().str()
+                  : Lexer::getSourceText(
+                        CharSourceRange::getTokenRange(
+                            OC->getArg(0)->IgnoreImplicit()->getSourceRange()),
+                        S.getSourceManager(), S.getLangOpts())
+                        .str();
+          std::string Hint =
+              Exp ? "check it first (if (" + N + ")), or use " + N +
+                        ".value(), which throws on an error"
+                  : "check it first (if (" + N + ")), or give it a value";
+          ban(S, Rule::MayBeNull, OC->getBeginLoc(),
+              ("dereferencing '" + N +
+               (Exp ? "', which may hold an error here"
+                    : "', which may be null here"))
+                  .c_str(),
+              Hint.c_str());
+        }
+      } else if (Report &&
+                 (OC->getOperator() == OO_Star ||
+                  OC->getOperator() == OO_Arrow) &&
+                 isUnnamedValue(OC->getArg(0)) &&
+                 mayBeMissing(OC->getArg(0), St)) {
+        // Nothing here checked it.
+        bool Exp = isExpectedType(OC->getArg(0)->getType());
+        ban(S, Rule::MayBeNull, OC->getBeginLoc(),
+            Exp ? "dereferencing a result that may hold an error"
+                : "dereferencing an optional that may be empty",
+            "give it a name and check that first (auto &&o = ...; if (o)), or "
+            "use .value(), which throws");
       }
-      // p.operator=(q) is p = q.
-      if (const auto *MC = dyn_cast<CXXMemberCallExpr>(St0))
-        if (auto A = lifetimes::getAssignmentOperands(MC);
-            A && !A->ThroughPointer)
-          if (auto I = var(A->Obj)) {
-            if (*I >= St.size())
-              St.resize(Vars.size());
-            set(St, *I, classify(A->Src, St));
-          }
-      if (const auto *MC = dyn_cast<CXXMemberCallExpr>(St0))
-        // A library may declare reset() in a base class of std::optional.
-        if (const Expr *Obj =
-                MC->getImplicitObjectArgument()->IgnoreParenImpCasts();
-            isUnnamedValue(Obj)) {
-          const CXXMethodDecl *MD = MC->getMethodDecl();
-          StringRef N = MD && MD->getIdentifier() ? MD->getName() : StringRef();
-          if (N == "swap" && MC->getNumArgs() == 1)
-            swapStates(Obj, MC->getArg(0), St);
-          else if (N == "reset")
-            changeUnnamed(St, Obj->getType());
-        } else if (auto I = var(Obj))
-          if (const CXXMethodDecl *MD = MC->getMethodDecl();
-              MD && MD->getIdentifier()) {
-            if (*I >= St.size())
-              St.resize(Vars.size());
-            StringRef N = MD->getName();
-            if (N == "release" ||
-                (N == "reset" && (MC->getNumArgs() == 0 ||
-                                  classify(MC->getArg(0), St) ==
-                                      std::variant<bool, unsigned>(true))))
-              change(St, *I, true);
-            else if (N == "reset" || N == "emplace")
-              change(St, *I, false);
-            else if (N == "swap" && MC->getNumArgs() == 1 &&
-                     mayLackValue(typeOf(*I)))
-              swapStates(MC->getImplicitObjectArgument(), MC->getArg(0), St);
-            else if (N == "swap")
-              change(St, *I, false);
-          }
+    }
+    // A callee taking std::unique_ptr<T> _Nullable & may empty it, and so
+    // may one nobody can see here.
+    if (isa<CallExpr, CXXConstructExpr>(St0)) {
+      auto Args = isa<CallExpr>(St0) ? cast<CallExpr>(St0)->arguments()
+                                     : cast<CXXConstructExpr>(St0)->arguments();
+      for (const Expr *A : Args)
+        if (smartRefParamKind(paramForArg(St0, A)) == SmartField::Nullable ||
+            mayTakeValue(St0, A) || emptiedOutOfSight(cast<Expr>(St0), A))
+          changeObject(St, A, /*Missing=*/true);
+    }
+    // p.operator=(q) is p = q.
+    if (const auto *MC = dyn_cast<CXXMemberCallExpr>(St0))
+      if (auto A = lifetimes::getAssignmentOperands(MC);
+          A && !A->ThroughPointer)
+        assign(St, A->Obj, classify(A->Src, St));
+    if (const auto *MC = dyn_cast<CXXMemberCallExpr>(St0)) {
+      // A library may declare reset() in a base class of std::optional.
+      if (const Expr *Obj =
+              MC->getImplicitObjectArgument()->IgnoreParenImpCasts();
+          mayLackValue(objectType(Obj)) ||
+          isSmartPtrValueType(objectType(Obj).getUnqualifiedType())) {
+        const CXXMethodDecl *MD = MC->getMethodDecl();
+        StringRef N = MD && MD->getIdentifier() ? MD->getName() : StringRef();
+        if (N == "swap" && MC->getNumArgs() == 1 &&
+            mayLackValue(objectType(Obj)))
+          swapStates(Obj, MC->getArg(0), St);
+        else if (N == "swap")
+          changeObject(St, Obj, false);
+        else if (N == "release" ||
+                 (N == "reset" && (MC->getNumArgs() == 0 ||
+                                   classify(MC->getArg(0), St) ==
+                                       std::variant<bool, unsigned>(true))))
+          changeObject(St, Obj, true);
+        else if (N == "reset" || N == "emplace")
+          changeObject(St, Obj, false);
+      }
     }
   }
   // The variable a branch condition tests, and whether its true branch means
@@ -8349,33 +8546,147 @@ class NullChecker {
       }
     return false;
   }
-  // What taking the Value edge of block B, which branches on C, says about
-  // the tracked variables: (variable, non-null) pairs. On the edge where
+  // Puts in St what taking the Value edge of block B, which branches on C, says
+  // about the tracked variables. On the edge where
   // every operand of || (false) or && (true) agrees, each operand's facts
   // hold, however the CFG splits the evaluation (a temporary in the
   // condition puts its destructor branch between the operands and the if).
   // On the other edge only the block that computed the right operand knows
   // it decided.
-  void edgeFacts(const Expr *C, bool Value, const CFGBlock &B,
-                 SmallVectorImpl<std::pair<unsigned, bool>> &Facts) {
+  void edgeFacts(const Expr *C, bool Value, const CFGBlock &B, State &St) {
     if (!C)
       return;
     C = C->IgnoreParenImpCasts();
     if (const auto *U = dyn_cast<UnaryOperator>(C);
         U && U->getOpcode() == UO_LNot)
-      return edgeFacts(U->getSubExpr(), !Value, B, Facts);
+      return edgeFacts(U->getSubExpr(), !Value, B, St);
     if (const auto *BO = dyn_cast<BinaryOperator>(C); BO && BO->isLogicalOp()) {
       if (Value == (BO->getOpcode() == BO_LAnd)) {
-        edgeFacts(BO->getLHS(), Value, B, Facts);
-        edgeFacts(BO->getRHS(), Value, B, Facts);
+        edgeFacts(BO->getLHS(), Value, B, St);
+        // if (o && take(o)): the right operand ran after the left one's check.
+        emptyAgain(BO->getRHS(), St);
+        edgeFacts(BO->getRHS(), Value, B, St);
       } else if (evaluatesLast(B, BO->getRHS())) {
-        edgeFacts(BO->getRHS(), Value, B, Facts);
+        edgeFacts(BO->getRHS(), Value, B, St);
       }
       return;
     }
-    if (auto T = test(C))
-      Facts.push_back({T->first, Value ? T->second : !T->second});
+    if (auto T = test(C); T && T->first < St.size())
+      St[T->first] = Value != T->second;
   }
+
+  // Whether E, a use of a local whose value may be missing, leaves something
+  // behind that can change it later: a reference, a pointer, a view.
+  static bool givesAlias(const ParentMap &PM, const Expr *E) {
+    for (;;) {
+      if (E->getType().isConstQualified())
+        return false;
+      const Stmt *Up = PM.getParent(E);
+      if (!Up)
+        return false;
+      if (const auto *DS = dyn_cast<DeclStmt>(Up))
+        return llvm::any_of(DS->decls(), [&](const Decl *D) {
+          const auto *VD = dyn_cast<VarDecl>(D);
+          return VD && VD->getInit() == E && VD->getType()->isReferenceType() &&
+                 !VD->getType()->getPointeeType().isConstQualified();
+        });
+      if (const auto *UO = dyn_cast<UnaryOperator>(Up))
+        return UO->getOpcode() == UO_AddrOf;
+      if (const auto *IL = dyn_cast<InitListExpr>(Up)) {
+        // A reference member of an aggregate.
+        return E->isGLValue() && IL->getType()->isRecordType();
+      }
+      if (isa<CXXParenListInitExpr>(Up))
+        return E->isGLValue();
+      if (isa<CallExpr, CXXConstructExpr>(Up)) {
+        const auto *Call = cast<Expr>(Up);
+        const auto *CE = dyn_cast<CallExpr>(Up);
+        const FunctionDecl *FD =
+            CE ? CE->getDirectCallee()
+               : cast<CXXConstructExpr>(Up)->getConstructor();
+        const ParmVarDecl *P = paramForArg(Call, E);
+        if (isa<CXXOperatorCallExpr>(Up) && CE->getArg(0) == E && !P)
+          return false; // its own operator
+        if (P && (!P->getType()->isReferenceType() ||
+                  P->getType()->getPointeeType().isConstQualified() ||
+                  smartRefParamKind(P) == SmartField::Nonnull))
+          return false;
+        if (FD && isInStd(FD)) {
+          StringRef N = calledName(FD);
+          if (N == "swap" || N == "exchange" ||
+              (!CE && (mayLackValue(Call->getType()) ||
+                       isSmartPtrValueType(Call->getType()))))
+            return false; // the library takes only what it holds
+        }
+        // v.emplace_back(o) builds an element that may keep a reference to o.
+        if (const auto *MC = dyn_cast<CXXMemberCallExpr>(Up);
+            MC && FD && isInStd(FD) &&
+            mayChangeThroughConst(objectType(MC->getImplicitObjectArgument())))
+          return true;
+        // Only a class with a reference or pointer in it keeps more than a
+        // copy.
+        if (!CE)
+          return mayChangeThroughConst(Call->getType());
+        // A function may keep a parameter only in its result, or where the
+        // parameter says so.
+        QualType R = CE->getType();
+        if (!FD ||
+            !(CE->isGLValue() || R->isPointerType() || R->isRecordType()))
+          return !FD || !P || P->hasAttr<LifetimeCaptureByAttr>();
+        if (!CE->isGLValue())
+          return mayChangeThroughConst(R) ||
+                 (P && P->hasAttr<LifetimeCaptureByAttr>());
+        // What std::move returns is the object.
+        E = CE;
+        continue;
+      }
+      if (const auto *CO = dyn_cast<AbstractConditionalOperator>(Up)) {
+        if (CO->getCond() == E)
+          return false;
+      } else if (const auto *BO = dyn_cast<BinaryOperator>(Up)) {
+        if (BO->getOpcode() != BO_Comma || BO->getLHS() == E)
+          return false;
+      } else if (!isa<ParenExpr, MaterializeTemporaryExpr>(Up) &&
+                 !(isa<CastExpr>(Up) && cast<Expr>(Up)->isGLValue())) {
+        return false;
+      }
+      E = cast<Expr>(Up);
+    }
+  }
+  struct FindAliased : RecursiveASTVisitor<FindAliased> {
+    NullChecker &C;
+    const llvm::SmallPtrSetImpl<const Stmt *> &InCFG;
+    FindAliased(NullChecker &C,
+                const llvm::SmallPtrSetImpl<const Stmt *> &InCFG)
+        : C(C), InCFG(InCFG) {}
+    bool TraverseLambdaExpr(LambdaExpr *LE) {
+      for (Expr *Init : LE->capture_inits())
+        TraverseStmt(Init);
+      return true;
+    }
+    bool VisitDeclRefExpr(DeclRefExpr *DRE) {
+      const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+      if (VD && !VD->getType()->isLValueReferenceType() &&
+          (C.trackedLocal(VD) || C.trackedParam(VD)) &&
+          givesAlias(C.AC.getParentMap(), DRE)) {
+        const Stmt *At = DRE;
+        while (At && !InCFG.contains(At))
+          At = C.AC.getParentMap().getParent(At);
+        if (VD->isStaticLocal() || !At || inOwnInit(VD, DRE))
+          C.AlwaysAliased.insert(VD);
+        else
+          C.AliasedAt[At].push_back(VD);
+      }
+      return true;
+    }
+    // Its declaration, which runs after E, makes a new object.
+    bool inOwnInit(const VarDecl *VD, const Stmt *E) const {
+      for (; E; E = C.AC.getParentMap().getParent(E))
+        if (const auto *DS = dyn_cast<DeclStmt>(E))
+          return llvm::is_contained(DS->decls(), VD);
+      return false;
+    }
+  };
 
 public:
   NullChecker(Sema &S, AnalysisDeclContext &AC) : S(S), AC(AC) {}
@@ -8383,10 +8694,11 @@ public:
   struct CaptureEmptied : RecursiveASTVisitor<CaptureEmptied> {
     NullChecker &C;
     const DeclContext *Closure;
+    ParentMap Parents;
     SmallVectorImpl<const VarDecl *> &Out;
-    CaptureEmptied(NullChecker &C, const DeclContext *Closure,
-           SmallVectorImpl<const VarDecl *> &Out)
-        : C(C), Closure(Closure), Out(Out) {}
+    CaptureEmptied(NullChecker &C, const DeclContext *Closure, Stmt *Body,
+                   SmallVectorImpl<const VarDecl *> &Out)
+        : C(C), Closure(Closure), Parents(Body), Out(Out) {}
     // An instance of a generic lambda names the captures of its pattern.
     bool isOurs(const VarDecl *VD) const {
       const auto *Of = dyn_cast<CXXMethodDecl>(VD->getDeclContext());
@@ -8400,6 +8712,17 @@ public:
     // The closure class has no captures yet when its body is checked, so a
     // capture is known by how the body names it.
     void empties(const Expr *E) {
+      for (const Expr *O : namedObjects(E))
+        emptiesOne(O);
+    }
+    // Through another name for it, unless nothing writes that name.
+    bool VisitDeclRefExpr(DeclRefExpr *DRE) {
+      if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+          VD && isNullableType(VD->getType()) && givesAlias(Parents, DRE))
+        emptiesOne(DRE);
+      return true;
+    }
+    void emptiesOne(const Expr *E) {
       const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
       const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
       if (!VD || VD->getType()->isReferenceType() ||
@@ -8451,8 +8774,8 @@ public:
     if (!MD || !MD->getParent()->isLambda() ||
         MD->getOverloadedOperator() != OO_Call)
       return Out;
-    CaptureEmptied(*this, MD, Out)
-        .TraverseStmt(const_cast<Stmt *>(AC.getBody()));
+    Stmt *Body = const_cast<Stmt *>(AC.getBody());
+    CaptureEmptied(*this, MD, Body, Out).TraverseStmt(Body);
     return Out;
   }
 
@@ -8464,7 +8787,8 @@ public:
       explicit Lambdas(NullChecker &C) : C(C) {}
       bool VisitLambdaExpr(LambdaExpr *LE) {
         SmallVector<const VarDecl *, 2> Out;
-        CaptureEmptied(C, LE->getCallOperator(), Out).TraverseStmt(LE->getBody());
+        CaptureEmptied(C, LE->getCallOperator(), LE->getBody(), Out)
+            .TraverseStmt(LE->getBody());
         for (const LambdaCapture &Cap : LE->captures())
           if (Cap.capturesVariable() && Cap.getCaptureKind() == LCK_ByRef &&
               llvm::is_contained(Out, Cap.getCapturedVar()))
@@ -8480,10 +8804,12 @@ public:
     if (!Cfg)
       return;
     // Collect the tracked locals first so every state has their size.
+    llvm::SmallPtrSet<const Stmt *, 16> InCFG;
     bool Unnamed = false; // an optional with no name is dereferenced
     for (const CFGBlock *B : *Cfg)
       for (const CFGElement &E : *B)
         if (auto CS = E.getAs<CFGStmt>()) {
+          InCFG.insert(CS->getStmt());
           if (auto OC = lifetimes::getSafeCXXCall(CS->getStmt());
               OC && (OC->getOperator() == OO_Star ||
                      OC->getOperator() == OO_Arrow))
@@ -8505,6 +8831,7 @@ public:
       for (const ParmVarDecl *P : FD->parameters())
         if (trackedParam(P))
           indexOf(PlaceKey{P});
+    FindAliased(*this, InCFG).TraverseStmt(const_cast<Stmt *>(AC.getBody()));
     findEmptiedByLambda();
     SmallVector<const VarDecl *, 2> Emptied = emptiedCaptures();
     for (const VarDecl *VD : Emptied)
@@ -8512,24 +8839,24 @@ public:
     if (Vars.empty() && !Unnamed)
       return;
     unsigned N = Vars.size();
-    llvm::BitVector Start(N);
+    State Start(N);
     for (const VarDecl *VD : Emptied)
       Start.set(Index[PlaceKey{VD}]);
     for (unsigned I = 0; I < N; ++I)
       if (mayLackValue(typeOf(I)))
         Start.set(I);
-    std::vector<llvm::BitVector> Out(Cfg->getNumBlockIDs(), llvm::BitVector(N));
+    std::vector<State> Out(Cfg->getNumBlockIDs(), State(N));
     std::vector<bool> Seen(Cfg->getNumBlockIDs(), false);
     auto In = [&](const CFGBlock &B) {
       if (&B == &Cfg->getEntry())
         return Start;
-      llvm::BitVector St(N);
+      State St(N);
       for (CFGBlock::const_pred_iterator P = B.pred_begin(); P != B.pred_end();
            ++P) {
         const CFGBlock *PB = *P;
         if (!PB || !Seen[PB->getBlockID()])
           continue;
-        llvm::BitVector From = Out[PB->getBlockID()];
+        State From = Out[PB->getBlockID()];
         // A tested variable is non-null on the branch that says so. A branch
         // on whether a temporary in the condition needs destroying names the
         // same condition but tests nothing about its value.
@@ -8537,13 +8864,14 @@ public:
             !PB->getTerminator().isTemporaryDtorsBranch()) {
           bool TrueEdge = *PB->succ_begin() == &B;
           bool FalseEdge = *(PB->succ_begin() + 1) == &B;
-          SmallVector<std::pair<unsigned, bool>, 2> Facts;
-          if (TrueEdge != FalseEdge)
-            edgeFacts(dyn_cast_or_null<Expr>(PB->getTerminatorCondition()),
-                      TrueEdge, *PB, Facts);
-          for (auto [I, NonNull] : Facts)
-            if (I < N)
-              From[I] = !NonNull;
+          if (const auto *C =
+                  dyn_cast_or_null<Expr>(PB->getTerminatorCondition());
+              C && TrueEdge != FalseEdge) {
+            edgeFacts(C, TrueEdge, *PB, From);
+            if (!isa_and_nonnull<BinaryOperator>(PB->getTerminatorStmt()))
+              destroyTemporaries(C, From);
+            From.resize(N);
+          }
         }
         St |= From;
       }
@@ -8553,7 +8881,7 @@ public:
     for (const CFGBlock *B : *Cfg)
       WL.enqueueBlock(B);
     while (const CFGBlock *B = WL.dequeue()) {
-      llvm::BitVector St = In(*B);
+      State St = In(*B);
       transfer(*B, St, /*Report=*/false);
       St.resize(N);
       if (!Seen[B->getBlockID()] || St != Out[B->getBlockID()]) {
@@ -8563,7 +8891,7 @@ public:
       }
     }
     for (const CFGBlock *B : *Cfg) {
-      llvm::BitVector St = In(*B);
+      State St = In(*B);
       transfer(*B, St, /*Report=*/true);
     }
   }
@@ -9246,9 +9574,18 @@ static bool isNonnullSmartValue(
 // accessor to find; use after move only stops the moved expression's own
 // variable. std::move, std::forward and std::as_const return their argument.
 static bool isElementPlace(const Expr *E) {
-  E = E->IgnoreParenImpCasts();
+  SmallVector<const Expr *, 2> Objects = namedObjects(E);
+  if (Objects.size() > 1)
+    return llvm::any_of(Objects, isElementPlace);
+  E = Objects.front();
+  // it->reset(), (*q).reset().
+  if (E->getType()->isPointerType() && !isa<CallExpr>(E))
+    return !isa<CXXThisExpr>(E);
+  if (const auto *U = dyn_cast<UnaryOperator>(E);
+      U && U->getOpcode() == UO_Deref)
+    return isElementPlace(U->getSubExpr());
   if (const auto *CE = dyn_cast<CallExpr>(E)) {
-    if (!CE->isGLValue())
+    if (!CE->isGLValue() && !CE->getType()->isPointerType())
       return false;
     const FunctionDecl *FD = CE->getDirectCallee();
     if (FD && isInStd(FD) && FD->getIdentifier() && CE->getNumArgs() == 1 &&
@@ -9264,10 +9601,13 @@ static bool isElementPlace(const Expr *E) {
       return !stdRecordName(dyn_cast<CXXRecordDecl>(F->getParent())).empty();
   // A local reference names an object something else still reaches: the
   // element a range-for visits, or v[i] bound to a name.
-  if (const auto *DRE = dyn_cast<DeclRefExpr>(E))
+  if (const auto *DRE = dyn_cast<DeclRefExpr>(E)) {
+    if (const auto *BD = dyn_cast<BindingDecl>(DRE->getDecl()))
+      return BD->getBinding() && isElementPlace(BD->getBinding());
     if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl()))
       return VD->getType()->isLValueReferenceType() && !isa<ParmVarDecl>(VD) &&
              !isDeclaredNullable(VD->getType().getNonReferenceType());
+  }
   return false;
 }
 
@@ -9289,7 +9629,7 @@ class SmartMemberChecker {
   // A place is a variable, or a chain of fields from a variable or from this
   // (nullptr). Each tracked place has one bit: known non-null right now, or
   // for MovedParam, not moved from yet.
-  using Key = SmallVector<const Decl *, 3>;
+  using Key = PlaceKey;
   enum Kind {
     NullableField, // a _Nullable member, reached from a variable or this
     Local,         // a smart pointer local or by-value parameter
@@ -9313,34 +9653,8 @@ class SmartMemberChecker {
       ban(S, Rule::MayBeNull, Loc, What.str(), Fix);
   }
 
-  static bool isThis(const Expr *E) {
-    E = E->IgnoreParenImpCasts();
-    if (const auto *U = dyn_cast<UnaryOperator>(E);
-        U && U->getOpcode() == UO_Deref)
-      E = U->getSubExpr()->IgnoreParenImpCasts();
-    return isa<CXXThisExpr>(E);
-  }
-
   std::optional<Key> keyOf(const Expr *E) const {
-    E = E->IgnoreParenImpCasts();
-    if (const auto *DRE = dyn_cast<DeclRefExpr>(E)) {
-      if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl()))
-        return Key{VD};
-      return std::nullopt;
-    }
-    const auto *ME = dyn_cast<MemberExpr>(E);
-    const auto *F = ME ? dyn_cast<FieldDecl>(ME->getMemberDecl()) : nullptr;
-    if (!F)
-      return std::nullopt;
-    Key K;
-    if (isThis(ME->getBase()))
-      K.push_back(nullptr);
-    else if (auto BK = keyOf(ME->getBase()))
-      K = *BK;
-    else
-      return std::nullopt;
-    K.push_back(F);
-    return K;
+    return placeKey(E, /*ThroughOwners=*/false);
   }
 
   std::optional<Kind> kindOf(const Key &K) const {
@@ -9454,6 +9768,11 @@ class SmartMemberChecker {
       return "non-null reference parameter '" + P->getName().str() + "'";
     if (const FieldDecl *F = namedField(E))
       return "non-null member '" + F->getName().str() + "'";
+    const Expr *O = namedObjects(E).front();
+    const auto *U = dyn_cast<UnaryOperator>(O);
+    if (!isa<CallExpr>(O) &&
+        (O->getType()->isPointerType() || (U && U->getOpcode() == UO_Deref)))
+      return "a smart pointer through a pointer to it";
     return isElementPlace(E) ? "an element" : "a non-null member";
   }
   static std::string refillFix(const Expr *E) {
@@ -9465,6 +9784,14 @@ class SmartMemberChecker {
   // may only take a non-null value, except where this function may empty it.
   void store(const Expr *Place, bool Value, llvm::BitVector &St,
              SourceLocation Loc, const Twine &What, StringRef Fix) {
+    // Either object of c ? a : b may be the one that changes.
+    if (SmallVector<const Expr *, 2> Objects = namedObjects(Place);
+        Objects.size() > 1) {
+      if (!Value)
+        for (const Expr *O : Objects)
+          store(O, Value, St, Loc, What, Fix);
+      return;
+    }
     if (std::optional<unsigned> I = slot(Place)) {
       Kind K = Kinds[*I];
       if (K == NullableField)
@@ -9473,6 +9800,10 @@ class SmartMemberChecker {
         St[*I] = Value;
       return;
     }
+    // (c ? a : b).p: no check is on this name, but one may be on a.p.
+    if (const FieldDecl *F = namedField(Place);
+        smartFieldKind(F) == SmartField::Nullable)
+      killField(St, F);
     if (!Value && (nonnullPlace(Place) || isElementPlace(Place)))
       error(Loc, What, Fix);
   }
@@ -9638,22 +9969,28 @@ class SmartMemberChecker {
       }
     return false;
   }
-  // What the Value edge of block B, which branches on C, says: (slot,
-  // non-null) facts.
+  // Puts in St what the Value edge of block B, which branches on C, says.
   void edgeFacts(const Expr *C, bool Value, const CFGBlock &B,
-                 SmallVectorImpl<std::pair<unsigned, bool>> &Facts) {
+                 llvm::BitVector &St) {
     if (!C)
       return;
     C = C->IgnoreParenImpCasts();
+    auto Learn = [&](std::optional<unsigned> I, bool NonNull) {
+      if (I && Kinds[*I] != MovedParam)
+        St[*I] = NonNull;
+    };
     if (const auto *U = dyn_cast<UnaryOperator>(C);
         U && U->getOpcode() == UO_LNot)
-      return edgeFacts(U->getSubExpr(), !Value, B, Facts);
+      return edgeFacts(U->getSubExpr(), !Value, B, St);
     if (const auto *BO = dyn_cast<BinaryOperator>(C); BO && BO->isLogicalOp()) {
       if (Value == (BO->getOpcode() == BO_LAnd)) {
-        edgeFacts(BO->getLHS(), Value, B, Facts);
-        edgeFacts(BO->getRHS(), Value, B, Facts);
+        edgeFacts(BO->getLHS(), Value, B, St);
+        // if (s.p && take(s)): the right operand ran after the left one's
+        // check.
+        emptyAgain(BO->getRHS(), St);
+        edgeFacts(BO->getRHS(), Value, B, St);
       } else if (evaluatesLast(B, BO->getRHS())) {
-        edgeFacts(BO->getRHS(), Value, B, Facts);
+        edgeFacts(BO->getRHS(), Value, B, St);
       }
       return;
     }
@@ -9687,12 +10024,27 @@ class SmartMemberChecker {
       if (IsNull(L))
         std::swap(L, R);
       if (IsNull(R))
-        if (auto I = tested(L))
-          Facts.push_back({*I, Value != (Op == BO_EQ)});
+        Learn(tested(L), Value != (Op == BO_EQ));
       return;
     }
-    if (auto I = tested(C))
-      Facts.push_back({*I, Value});
+    Learn(tested(C), Value);
+  }
+  // What St would be if E, which has run, had only emptied things.
+  void emptyAgain(const Expr *E, llvm::BitVector &St) {
+    llvm::SaveAndRestore Quiet(Report, false);
+    forEachEvaluated(E, [&](const Stmt *Sub) {
+      llvm::BitVector After = St;
+      transferStmt(Sub, After);
+      St &= After;
+    });
+  }
+  // The temporaries of a condition are destroyed before its branch.
+  void destroyTemporaries(const Expr *C, llvm::BitVector &St) {
+    forEachEvaluated(C, [&](const Stmt *Sub) {
+      if (const auto *BT = dyn_cast<CXXBindTemporaryExpr>(Sub);
+          BT && runsUserDestructor(BT->getType()))
+        killNullableFields(St);
+    });
   }
 
   // Obj, the smart pointer of a * or ->, may be empty?
@@ -9942,7 +10294,8 @@ class SmartMemberChecker {
     } else if (const auto *MC = dyn_cast<CXXMemberCallExpr>(E)) {
       const Expr *Obj = MC->getImplicitObjectArgument();
       const CXXMethodDecl *MD = MC->getMethodDecl();
-      if (MD && MD->getIdentifier() && isSmartPtrValueType(Obj->getType())) {
+      if (MD && MD->getIdentifier() &&
+          isSmartPtrValueType(objectType(Obj).getUnqualifiedType())) {
         StringRef N = MD->getName();
         if (N == "reset") {
           bool V = MC->getNumArgs() > 0 && nonnull(MC->getArg(0), St);
@@ -10116,6 +10469,9 @@ class SmartMemberChecker {
                   "_Nullable"
             : "";
       if (!I) {
+        if (const FieldDecl *NF = namedField(X);
+            smartFieldKind(NF) == SmartField::Nullable)
+          killField(St, NF);
         if (F) {
           error(CE->getExprLoc(), "moving out of " + memberName(X), MoveFix);
           MoveValue[CE] = true;
@@ -10201,12 +10557,20 @@ class SmartMemberChecker {
     if (First >= CE->getNumArgs())
       return;
     QualType V = valueTypeOf(CE->getArg(First)->getType());
-    if (!V.isNull() && holdsNonnullMember(V))
+    if (V.isNull())
+      return;
+    bool Smart = isSmartPtrValueType(V.getUnqualifiedType());
+    if (Smart || holdsNonnullMember(V))
       error(CE->getExprLoc(),
             "std::" + N +
-                " on elements that hold a non-null smart pointer member",
-            "it leaves moved-from elements in the range; use std::erase_if, "
-            "or erase the tail in the same statement");
+                (Smart ? " on smart pointer elements"
+                       : " on elements that hold a non-null smart pointer "
+                         "member"),
+            N.starts_with("move")
+                ? "it leaves moved-from elements in the range; move or swap "
+                  "the whole container"
+                : "it leaves moved-from elements in the range; use "
+                  "std::erase_if");
   }
 
   void transferInit(const CXXCtorInitializer *I, llvm::BitVector &St) {
@@ -10416,13 +10780,13 @@ public:
             !PB->getTerminator().isTemporaryDtorsBranch()) {
           bool TrueEdge = *PB->succ_begin() == &B;
           bool FalseEdge = *(PB->succ_begin() + 1) == &B;
-          SmallVector<std::pair<unsigned, bool>, 2> Facts;
-          if (TrueEdge != FalseEdge)
-            edgeFacts(dyn_cast_or_null<Expr>(PB->getTerminatorCondition()),
-                      TrueEdge, *PB, Facts);
-          for (auto [I, NonNull] : Facts)
-            if (Kinds[I] != MovedParam)
-              From[I] = NonNull;
+          if (const auto *C =
+                  dyn_cast_or_null<Expr>(PB->getTerminatorCondition());
+              C && TrueEdge != FalseEdge) {
+            edgeFacts(C, TrueEdge, *PB, From);
+            if (!isa_and_nonnull<BinaryOperator>(PB->getTerminatorStmt()))
+              destroyTemporaries(C, From);
+          }
         }
         St &= From;
         Any = true;
