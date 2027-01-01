@@ -12,6 +12,10 @@ Record by_value(int value) { return Record(value); }
 
 #if !defined(CASE)
 std::unique_ptr<Record> make_owned(int value) {
+  return std::make_unique<Record>(value);
+}
+#elif CASE == 7
+std::unique_ptr<Record> make_owned(int value) {
   return std::unique_ptr<Record>(new Record(by_value(value)));
 }
 

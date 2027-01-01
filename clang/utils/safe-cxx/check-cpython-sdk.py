@@ -119,7 +119,7 @@ def main():
     if args.record_construction:
         matrix.append((fixture.with_name("native-allocation-owner-probe.cpp"), (
             (None, None),
-            *((f"CASE={case}", "SCX0048") for case in range(1, 7)),
+            *((f"CASE={case}", "SCX0048") for case in range(1, 8)),
         )))
         matrix.append((fixture.with_name("allocated-record-reference.cpp"), ((None, None),)))
         for suffix, diagnostic in (

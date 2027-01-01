@@ -3744,65 +3744,8 @@ public:
           "change or free; take the object as a parameter instead");
   }
 
-  bool isLibraryOwnerTemplate(const ClassTemplateSpecializationDecl *RD,
-                              StringRef Name) const {
-    return RD && stdRecordName(RD) == Name &&
-           RD->getSpecializationKind() != TSK_ExplicitSpecialization &&
-           S.getSourceManager().isInSystemHeader(
-               RD->getSpecializedTemplate()->getLocation());
-  }
-
-  const CXXNewExpr *immediateUniqueAllocation(const CXXConstructExpr &E) const {
-    if (E.getNumArgs() != 1)
-      return nullptr;
-    const auto *New = dyn_cast<CXXNewExpr>(E.getArg(0)->IgnoreParenImpCasts());
-    if (!New || New->isArray() || New->getNumPlacementArgs() != 0)
-      return nullptr;
-
-    const auto *Allocate = New->getOperatorNew();
-    if (!Allocate || !Allocate->getDeclContext()->getRedeclContext()->isTranslationUnit() ||
-        Allocate->getType()->castAs<FunctionProtoType>()->isNothrow())
-      return nullptr;
-
-    const auto *Owner = dyn_cast<ClassTemplateSpecializationDecl>(
-        E.getConstructor()->getParent());
-    if (!isLibraryOwnerTemplate(Owner, "unique_ptr"))
-      return nullptr;
-    const auto &Args = Owner->getTemplateArgs();
-    if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type ||
-        Args[1].getKind() != TemplateArgument::Type)
-      return nullptr;
-
-    QualType Allocated = New->getAllocatedType();
-    ASTContext &Context = S.getASTContext();
-    if (!Context.hasSameType(Allocated, Args[0].getAsType()))
-      return nullptr;
-
-    const auto *Delete = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
-        Args[1].getAsType()->getAsCXXRecordDecl());
-    if (!isLibraryOwnerTemplate(Delete, "default_delete"))
-      return nullptr;
-    const auto &DeleteArgs = Delete->getTemplateArgs();
-    if (DeleteArgs.size() != 1 || DeleteArgs[0].getKind() != TemplateArgument::Type ||
-        !Context.hasSameType(Allocated, DeleteArgs[0].getAsType()))
-      return nullptr;
-
-    // The standard noexcept constructor immediately adopts this single object.
-    // The allocation never becomes a separately accessible raw pointer.
-    const auto *CtorType = E.getConstructor()->getType()->castAs<FunctionProtoType>();
-    return CtorType->isNothrow() ? New : nullptr;
-  }
-
-  bool isImmediateOwnerArgument(const Expr *Arg) const {
-    const auto *Ctor = dyn_cast_or_null<CXXConstructExpr>(CurCall);
-    const auto *New = dyn_cast<CXXNewExpr>(Arg->IgnoreParenImpCasts());
-    return Ctor && New && Ctor->getNumArgs() == 1 && Ctor->getArg(0) == Arg &&
-           ImmediatelyOwnedAllocations.contains(New);
-  }
-
   bool VisitCXXNewExpr(CXXNewExpr *E) {
-    if (!ImmediatelyOwnedAllocations.contains(E) &&
-        !ClosedCPythonReferenceOperations.contains(E))
+    if (!ClosedCPythonReferenceOperations.contains(E))
       refuse(S, E->getBeginLoc(), Rule::New);
     return true;
   }
@@ -5475,7 +5418,6 @@ public:
   const Expr *CurCall = nullptr;
   const FunctionDecl *Fn = nullptr;
   llvm::SmallPtrSet<const Expr *, 8> ClosedCPythonReferenceOperations;
-  llvm::SmallPtrSet<const CXXNewExpr *, 8> ImmediatelyOwnedAllocations;
 
   // A container of views gains borrows only through its own variable (or a
   // temporary): the checker adds what goes in to that variable, and could
@@ -6267,8 +6209,6 @@ public:
       if (!CString)
         for (unsigned I = Shift; I < Args.size(); ++I) {
           QualType T = Args[I]->getType();
-          if (isImmediateOwnerArgument(Args[I]))
-            continue;
           if (isLiteralForStringElement(FD, Args, I, Shift))
             continue;
           // p.reset() passes the library's default, a null pointer().
@@ -7326,7 +7266,7 @@ public:
       const Expr *Arg = Args[I];
       QualType T = Arg->getType();
       if (LiteralOp || I < Shift || !T->isPointerType() ||
-          T->isFunctionPointerType() || isImmediateOwnerArgument(Arg))
+          T->isFunctionPointerType())
         continue;
       if (isa<CXXDefaultArgExpr>(Arg))
         continue;
@@ -7702,8 +7642,6 @@ public:
   }
   bool VisitCXXConstructExpr(CXXConstructExpr *CE) {
     checkNullElement(CE, CE->getBeginLoc());
-    if (const auto *New = immediateUniqueAllocation(*CE))
-      ImmediatelyOwnedAllocations.insert(New);
     checkAliasUnsafeType(CE->getType(), CE->getBeginLoc(),
                          CE->getType().getAsString());
     // An inherited constructor is checked as the one it forwards to.
