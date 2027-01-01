@@ -3892,8 +3892,11 @@ private:
 
 /// Seed the analysis's entry state: narrow parameters that are provably
 /// non-null on entry (declared _Nonnull, __attribute__((nonnull)), or a
-/// lambda's pointer params, which default to nonnull).
-static NullState seedEntryState(const Decl *D) {
+/// lambda's pointer params, which default to nonnull). Where an unannotated
+/// parameter means nonnull, one the body tests against null is the exception:
+/// callers may pass null (calleeNullTestsParam), so it starts nullable.
+static NullState seedEntryState(const Decl *D,
+                                const NullabilitySafetyOptions &Options) {
   NullState InitState;
   const auto *FD = dyn_cast_or_null<FunctionDecl>(D);
   if (!FD)
@@ -3929,6 +3932,9 @@ static NullState seedEntryState(const Decl *D) {
     if (isNonnullType(Param->getType()) || AttrNonnull.contains(Param) ||
         (IsLambda && !isExplicitlyNullableType(Param->getType())))
       InitState.markNarrowed(Param);
+    else if (Options.DefaultNullability == NullabilityKind::NonNull &&
+             functionNullTestsParam(FD, Param->getFunctionScopeIndex()))
+      InitState.markNullable(Param);
   }
   return InitState;
 }
@@ -4216,18 +4222,32 @@ static bool bodyReferencesNullability(const Decl *D) {
 namespace {
 /// Finds a null test of one parameter: the parameter used as a condition
 /// (if (p), p && q, p ? a : b, !p, a C++ bool conversion) or compared with a
-/// null constant.
+/// null constant. A test that an assignment to the parameter comes before is
+/// about the new value (p = p->next; if (!p)), not about what callers pass.
 class ParamNullTestFinder : public ConstDynamicRecursiveASTVisitor {
   const ParmVarDecl *Param;
   ASTContext &Ctx;
 
-  bool isParam(const Expr *E) const {
+  bool Assigned = false;
+
+  bool namesParam(const Expr *E) const {
     const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
     return DRE && DRE->getDecl() == Param;
   }
+  bool isParam(const Expr *E) const { return !Assigned && namesParam(E); }
 
 public:
   bool Found = false;
+  // In source order; an assignment counts once its operands have been seen.
+  bool TraverseStmt(const Stmt *S) override {
+    if (!ConstDynamicRecursiveASTVisitor::TraverseStmt(S))
+      return false;
+    if (const auto *BO = dyn_cast_or_null<BinaryOperator>(S))
+      Assigned |= BO->isAssignmentOp() && namesParam(BO->getLHS());
+    else if (const auto *UO = dyn_cast_or_null<UnaryOperator>(S))
+      Assigned |= UO->isIncrementDecrementOp() && namesParam(UO->getSubExpr());
+    return true;
+  }
   ParamNullTestFinder(const ParmVarDecl *Param, ASTContext &Ctx)
       : Param(Param), Ctx(Ctx) {}
 
@@ -4325,6 +4345,7 @@ class TUDriverHandler final : public NullabilitySafetyHandler,
                               public NullabilitySafetySummaries {
   NullabilitySafetyHandler &Inner;
   llvm::DenseSet<const FunctionDecl *> AllReturnsNonnull;
+  llvm::DenseSet<const FunctionDecl *> NeverReturns;
   // Every caller of a function asks about the same parameters.
   mutable llvm::DenseMap<std::pair<const FunctionDecl *, unsigned>, bool>
       NullTestedParams;
@@ -4395,6 +4416,14 @@ public:
   }
   void startFunction(const Decl *Def) override { Inner.startFunction(Def); }
   void finishFunction(const Decl *Def) override { Inner.finishFunction(Def); }
+
+  void handleNeverReturns(const FunctionDecl *Func) override {
+    if (!InRecursiveSCC)
+      NeverReturns.insert(Func->getCanonicalDecl());
+  }
+  bool isKnownNeverReturns(const FunctionDecl *Func) const override {
+    return Func && NeverReturns.contains(Func->getCanonicalDecl());
+  }
 
   bool isKnownAllReturnsNonnull(const FunctionDecl *Func) const override {
     return Func && AllReturnsNonnull.contains(Func->getCanonicalDecl());
@@ -4554,6 +4583,34 @@ static void reportNonnullMembersNullAtExit(
     Handler.handleNullableMemberAtExit(MD->getBody()->getEndLoc(), FD);
 }
 
+/// Visits the statements of Block. Returns false when one is a call to a
+/// function whose body shows that it never returns (die() calling exit()):
+/// nothing after the call runs.
+static bool visitStatements(const CFGBlock &Block, TransferFunctions &TF,
+                            const NullabilitySafetySummaries *Summaries) {
+  for (const CFGElement &Elem : Block)
+    if (std::optional<CFGStmt> CS = Elem.getAs<CFGStmt>())
+      if (const Stmt *S = CS->getStmt()) {
+        TF.Visit(S);
+        if (const auto *CE = dyn_cast<CallExpr>(S);
+            CE && Summaries &&
+            Summaries->isKnownNeverReturns(CE->getDirectCallee()))
+          return false;
+      }
+  return true;
+}
+
+/// Whether no path that was reached leaves D by returning. Another definition
+/// may replace that of a weak or virtual function.
+static bool neverReturns(const FunctionDecl *FD, const CFGBlock &Exit,
+                         llvm::function_ref<bool(const CFGBlock &)> Returns) {
+  if (const auto *MD = dyn_cast<CXXMethodDecl>(FD); MD && MD->isVirtual())
+    return false;
+  return !FD->isWeak() && llvm::none_of(Exit.preds(), [&](const CFGBlock *P) {
+    return P && !P->hasNoReturnElement() && Returns(*P);
+  });
+}
+
 void clang::runNullabilitySafetyAnalysis(
     AnalysisDeclContext &AC, NullabilitySafetyHandler &Handler,
     const NullabilitySafetyOptions &Options,
@@ -4582,7 +4639,7 @@ void clang::runNullabilitySafetyAnalysis(
 
   const CFGBlock &Entry = Cfg->getEntry();
   const auto *EnclosingFunc = dyn_cast_or_null<FunctionDecl>(AC.getDecl());
-  NullState InitState = seedEntryState(AC.getDecl());
+  NullState InitState = seedEntryState(AC.getDecl(), Options);
 
   BlockEntryStates[Entry.getBlockID()] = InitState;
   Worklist.enqueueBlock(&Entry);
@@ -4645,11 +4702,8 @@ void clang::runNullabilitySafetyAnalysis(
     TransferFunctions TF(State, Handler, Returns, Ctx, Options, Summaries,
                          EnclosingFunc, &PM,
                          /*Reporting=*/false);
-    for (const auto &Elem : *Block) {
-      if (std::optional<CFGStmt> CS = Elem.getAs<CFGStmt>())
-        if (const Stmt *S = CS->getStmt())
-          TF.Visit(S);
-    }
+    if (!visitStatements(*Block, TF, Summaries))
+      continue;
 
     NullState TrueState = State;
     NullState FalseState = State;
@@ -4694,14 +4748,17 @@ void clang::runNullabilitySafetyAnalysis(
     TransferFunctions TF(State, Handler, Returns, Ctx, Options, Summaries,
                          EnclosingFunc, &PM,
                          /*Reporting=*/true);
-    for (const auto &Elem : *Block)
-      if (std::optional<CFGStmt> CS = Elem.getAs<CFGStmt>())
-        if (const Stmt *S = CS->getStmt())
-          TF.Visit(S);
+    visitStatements(*Block, TF, Summaries);
   }
 
   if (!Options.SafeCXX)
     reportNonnullMembersNullAtExit(AC.getDecl(), *Cfg, BlockEntryStates,
                                    Handler);
   emitAllReturnsNonnullSummary(AC.getDecl(), HitVisitCap, Returns, Handler);
+  const CFGBlock &Exit = Cfg->getExit();
+  if (EnclosingFunc && !HitVisitCap &&
+      neverReturns(EnclosingFunc, Exit, [&](const CFGBlock &From) {
+        return EdgeStates.contains({From.getBlockID(), Exit.getBlockID()});
+      }))
+    Handler.handleNeverReturns(EnclosingFunc);
 }
