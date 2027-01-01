@@ -1,4 +1,4 @@
-// Reading the value of an expected that holds an error stops at run time. A member is not checked when compiling.
+// expect: which may hold an error here
 #include <expected>
 #include <string>
 struct Parsed {

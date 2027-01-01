@@ -37,7 +37,7 @@ int main() {
   d["k"][1].emplace_back().push_back(
       std::make_pair(std::string("v"), std::vector<std::string>{"w"}));
   Node root{"root", {Node{"leaf", {}}}};
-  return count_groups(idx, "a") == 1 && d["k"][1][0][0]->second[0] == "w" &&
+  return count_groups(idx, "a") == 1 && d["k"][1][0][0].value().second[0] == "w" &&
                  root.kids.size() == 1
              ? 0
              : 1;

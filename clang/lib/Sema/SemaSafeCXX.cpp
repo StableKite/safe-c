@@ -7641,14 +7641,183 @@ enum class SmartField { None, Nonnull, Nullable };
 static SmartField smartRefParamKind(const Decl *D);
 static bool isNullableParam(const ParmVarDecl *P, unsigned Depth = 0);
 static const ParmVarDecl *paramForArg(const Stmt *Call, const Expr *Arg);
+static SmallVector<QualType, 4> typeArgs(QualType T);
 static bool emptiedOutOfSight(const Expr *Call, const Expr *Arg);
+
+// A variable, or a chain of members from a variable or from this (nullptr).
+using PlaceKey = SmallVector<const Decl *, 3>;
+
+// The place E names. ThroughOwners: also a member of what a smart pointer that
+// is a place itself owns (p->m), with the operator's declaration in the chain.
+static std::optional<PlaceKey> placeKey(const Expr *E, bool ThroughOwners) {
+  E = E->IgnoreParenImpCasts();
+  if (const auto *DRE = dyn_cast<DeclRefExpr>(E)) {
+    if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl()))
+      return PlaceKey{VD};
+    if (const auto *BD = dyn_cast<BindingDecl>(DRE->getDecl());
+        BD && ThroughOwners && BD->getBinding())
+      return placeKey(BD->getBinding(), ThroughOwners);
+    return std::nullopt;
+  }
+  if (const auto *CE = dyn_cast<CXXOperatorCallExpr>(E);
+      CE && ThroughOwners && isSmartPtrValueType(CE->getArg(0)->getType()) &&
+      (CE->getOperator() == OO_Arrow || CE->getOperator() == OO_Star)) {
+    auto K = placeKey(CE->getArg(0), ThroughOwners);
+    if (K)
+      K->push_back(CE->getDirectCallee());
+    return K;
+  }
+  const auto *ME = dyn_cast<MemberExpr>(E);
+  const auto *F = ME ? dyn_cast<FieldDecl>(ME->getMemberDecl()) : nullptr;
+  if (!F)
+    return std::nullopt;
+  const Expr *Base = ME->getBase()->IgnoreParenImpCasts();
+  if (const auto *U = dyn_cast<UnaryOperator>(Base);
+      U && U->getOpcode() == UO_Deref)
+    Base = U->getSubExpr()->IgnoreParenImpCasts();
+  std::optional<PlaceKey> K =
+      isa<CXXThisExpr>(Base) ? PlaceKey{nullptr} : placeKey(Base, ThroughOwners);
+  if (K)
+    K->push_back(F);
+  return K;
+}
+
+// Whether a T may hold a member that code could empty, or lead to one. A class
+// of ours may; a std class may if one of its type arguments may.
+static bool mayReachMember(QualType T, unsigned Depth = 0) {
+  if (T.isNull() || Depth > 8)
+    return true;
+  T = T.getNonReferenceType().getCanonicalType();
+  if (T->isPointerType() || T->isArrayType())
+    return mayReachMember(T->isPointerType()
+                              ? T->getPointeeType()
+                              : QualType(T->getPointeeOrArrayElementType(), 0),
+                          Depth + 1);
+  if (T->isFunctionType() || T->isMemberPointerType())
+    return true;
+  const auto *RD = T->getAsCXXRecordDecl();
+  if (!RD)
+    return false;
+  if (!isInStd(RD))
+    return true;
+  return llvm::any_of(typeArgs(T), [&](QualType A) {
+    return mayReachMember(A, Depth + 1);
+  });
+}
+
+static bool mayChangeObjects(const Stmt *St, bool Owners);
+
+// Whether E is a temporary, or what a chain of calls on one returns, that was
+// never given a way to change another object: Log(level).stream(). It can
+// change only itself.
+static bool isUnconnectedTemporary(const Expr *E) {
+  for (;;) {
+    E = E->IgnoreParenImpCasts();
+    if (const auto *M = dyn_cast<MaterializeTemporaryExpr>(E))
+      E = M->getSubExpr();
+    else if (const auto *B = dyn_cast<CXXBindTemporaryExpr>(E))
+      E = B->getSubExpr();
+    else if (const auto *F = dyn_cast<CXXFunctionalCastExpr>(E))
+      E = F->getSubExpr();
+    else
+      break;
+  }
+  if (isa<CXXConstructExpr>(E))
+    return !mayChangeObjects(E, /*Owners=*/true);
+  if (const auto *MC = dyn_cast<CXXMemberCallExpr>(E))
+    return isUnconnectedTemporary(MC->getImplicitObjectArgument()) &&
+           !mayChangeObjects(E, /*Owners=*/true);
+  return false;
+}
+
+// Whether running St may change an object that it was handed a way to reach. No
+// other call can change one that a check here has looked at: Safe C++ refuses a
+// mutable global, and an argument that overlaps another. Owners: also a library
+// function that makes a smart pointer own something else, which changes what
+// p->m names.
+static bool mayChangeObjects(const Stmt *St, bool Owners) {
+  if (const auto *DE = dyn_cast<CXXDeleteExpr>(St))
+    return runsUserDestructor(DE->getDestroyedType());
+  if (isa<CoroutineSuspendExpr>(St))
+    return true;
+  if (const auto *BO = dyn_cast<BinaryOperator>(St))
+    return BO->isAssignmentOp() &&
+           (BO->getType()->isPointerType() || BO->getType()->isRecordType());
+  if (const auto *UO = dyn_cast<UnaryOperator>(St))
+    return UO->isIncrementDecrementOp() && UO->getType()->isPointerType();
+  const auto *CE = dyn_cast<CallExpr>(St);
+  const auto *CC = dyn_cast<CXXConstructExpr>(St);
+  if (!CE && !CC)
+    return false;
+  const FunctionDecl *FD = CE ? CE->getDirectCallee() : CC->getConstructor();
+  auto MayRunCode = [](QualType T) {
+    T = T.getNonReferenceType();
+    if (T->isFunctionPointerType() || T->isFunctionType() ||
+        T->isMemberFunctionPointerType())
+      return true;
+    const auto *RD = T->getAsCXXRecordDecl();
+    return RD && RD->hasDefinition() && !(isInStd(RD) && RD->isEmpty()) &&
+           (RD->isLambda() ||
+            !RD->lookup(RD->getASTContext()
+                            .DeclarationNames.getCXXOperatorName(OO_Call))
+                 .empty());
+  };
+  // The object of a method.
+  const auto *MD = dyn_cast_or_null<CXXMethodDecl>(FD);
+  const Expr *Obj = nullptr;
+  if (const auto *MC = dyn_cast<CXXMemberCallExpr>(St))
+    Obj = MC->getImplicitObjectArgument();
+  else if (isa<CXXOperatorCallExpr>(St) && MD && MD->isInstance())
+    Obj = CE->getArg(0);
+  if (Obj && MD) {
+    if (MD->getOverloadedOperator() == OO_Call && MayRunCode(Obj->getType()))
+      return true;
+    const auto *Effect = MD->getAttr<SafeCXXEffectAttr>();
+    StringRef Of = stdRecordName(Obj->IgnoreParenImpCasts()->getType());
+    // NullChecker models what each method of these does.
+    bool Modeled =
+        (!Owners && isSmartPtrValueType(Obj->getType().getUnqualifiedType())) ||
+        Of == "optional" || Of == "expected";
+    if (!MD->isConst() && !Modeled &&
+        !(Effect && Effect->getEffect() == SafeCXXEffectAttr::Reads) &&
+        mayReachMember(Obj->getType()) && !isUnconnectedTemporary(Obj))
+      return true;
+  }
+  if (FD && isInStd(FD) && calledName(FD) == "as_const")
+    return false;
+  auto Args = CE ? CE->arguments() : CC->arguments();
+  for (const Expr *A : Args) {
+    if (A == Obj)
+      continue;
+    if (MayRunCode(A->getType()))
+      return true;
+    const ParmVarDecl *P = paramForArg(St, A);
+    QualType T = P ? P->getType() : A->getType();
+    if (!Owners && FD && isInStd(FD) &&
+        isSmartPtrValueType(A->getType().getUnqualifiedType()))
+      continue;
+    if (T->isReferenceType() ? T.getNonReferenceType().isConstQualified()
+                             : (P && T->isRecordType() &&
+                                !isInStd(T->getAsCXXRecordDecl())))
+      continue; // read, or a copy of one of our objects
+    if (!P && !A->isLValue() && !T->isPointerType())
+      continue;
+    if (T->isPointerType() && T->getPointeeType().isConstQualified())
+      continue;
+    if (mayReachMember(T))
+      return true;
+  }
+  return false;
+}
 
 class NullChecker {
   Sema &S;
   AnalysisDeclContext &AC;
-  llvm::DenseMap<const VarDecl *, unsigned> Index;
-  SmallVector<const VarDecl *, 8> Vars;
-  llvm::SmallPtrSet<const VarDecl *, 4> Reported;
+  // A place is a variable, or a chain of members from a variable or from this
+  // (nullptr) to something whose type may lack a value.
+  std::map<PlaceKey, unsigned> Index;
+  SmallVector<PlaceKey, 8> Vars;
+  llvm::SmallSet<unsigned, 4> Reported;
   llvm::SmallPtrSet<const VarDecl *, 2> EmptiedByLambda;
 
   static bool isNullableType(QualType T) {
@@ -7671,8 +7840,56 @@ class NullChecker {
     return N == "unexpected" || N == "unexpect_t" ||
            isSafeStdRecord(T, "failure");
   }
-  static bool isExpected(const VarDecl *VD) {
-    return isExpectedType(VD->getType());
+  static const VarDecl *variable(const PlaceKey &K) {
+    return K.size() == 1 ? cast<VarDecl>(K[0]) : nullptr;
+  }
+  QualType typeOf(unsigned I) const {
+    return cast<ValueDecl>(Vars[I].back())->getType().getNonReferenceType();
+  }
+  // Whether the place may have another name here: a member, which a reference
+  // to its object also reaches, or a local reference.
+  bool hasOtherNames(unsigned I) const {
+    const VarDecl *VD = variable(Vars[I]);
+    return !VD || (!isa<ParmVarDecl>(VD) && VD->getType()->isReferenceType());
+  }
+  bool mayBeSame(unsigned I, unsigned J) const {
+    if (!mayLackValue(typeOf(I)) ||
+        !S.Context.hasSameUnqualifiedType(typeOf(I), typeOf(J)))
+      return false;
+    if (Vars[I].size() > 1 && Vars[J].size() > 1)
+      return Vars[I].back() == Vars[J].back();
+    return hasOtherNames(I) || hasOtherNames(J);
+  }
+  unsigned indexOf(const PlaceKey &K) {
+    auto [It, New] = Index.try_emplace(K, Vars.size());
+    if (New)
+      Vars.push_back(K);
+    return It->second;
+  }
+  // Place I now has a value, or may lack one; then so may every other name of
+  // it.
+  void change(llvm::BitVector &St, unsigned I, bool Missing) {
+    St.resize(Vars.size());
+    if (Missing)
+      for (unsigned J = 0; J < Vars.size(); ++J)
+        if (J != I && mayBeSame(I, J))
+          St.set(J);
+    St[I] = Missing;
+  }
+  // An optional that no place names (v[i]) was changed.
+  void changeUnnamed(llvm::BitVector &St, QualType T) {
+    St.resize(Vars.size());
+    for (unsigned J = 0; J < Vars.size(); ++J)
+      if (hasOtherNames(J) && S.Context.hasSameUnqualifiedType(
+                                  typeOf(J), T.getNonReferenceType()))
+        St.set(J);
+  }
+  // Code that may change any object it was given a way to reach.
+  void forgetReachable(llvm::BitVector &St) {
+    St.resize(Vars.size());
+    for (unsigned J = 0; J < Vars.size(); ++J)
+      if (hasOtherNames(J) && mayLackValue(typeOf(J)))
+        St.set(J);
   }
   // Whether an expression of std::expected type may hold an error.
   std::variant<bool, unsigned> classifyExpected(const Expr *E,
@@ -7698,8 +7915,8 @@ class NullChecker {
         return classifyExpected(A, St);
       return false; // built from a value, or std::in_place
     }
-    if (const auto *DRE = dyn_cast<DeclRefExpr>(E))
-      if (auto I = var(DRE))
+    if (isa<DeclRefExpr, MemberExpr>(E))
+      if (auto I = var(E))
         return *I < St.size() ? std::variant<bool, unsigned>(*I)
                               : std::variant<bool, unsigned>(true);
     return true; // a call's result, or anything else: may hold an error
@@ -7708,8 +7925,8 @@ class NullChecker {
   // std::expected, an optional is how a function says it may have nothing to
   // give, so one that comes back from a call is empty until checked
   // (std::make_optional and a moved or copied local excepted). So is a
-  // parameter: its type tells the caller that it may pass nothing. Members stay
-  // trusted.
+  // parameter, whose type tells the caller that it may pass nothing, and a
+  // member or an element, which any code before this may have left empty.
   std::variant<bool, unsigned> classifyOptional(const Expr *E,
                                                 const llvm::BitVector &St) {
     for (;;) {
@@ -7735,7 +7952,12 @@ class NullChecker {
       if (auto I = var(DRE))
         return *I < St.size() ? std::variant<bool, unsigned>(*I)
                               : std::variant<bool, unsigned>(true);
-      return false;
+      return true;
+    }
+    if (isa<MemberExpr>(E)) {
+      if (auto I = var(E); I && *I < St.size())
+        return *I;
+      return true;
     }
     if (const auto *CE = dyn_cast<CallExpr>(E)) {
       const FunctionDecl *FD = CE->getDirectCallee();
@@ -7809,33 +8031,36 @@ class NullChecker {
                                        : isNullableType(T.getNonReferenceType()));
   }
   std::optional<unsigned> var(const Expr *E) {
-    const auto *DRE =
-        dyn_cast_or_null<DeclRefExpr>(E ? E->IgnoreParenImpCasts() : nullptr);
-    const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-    if (!VD || !(trackedLocal(VD) || trackedParam(VD)))
+    std::optional<PlaceKey> K =
+        E ? placeKey(E, /*ThroughOwners=*/true) : std::nullopt;
+    if (!K)
       return std::nullopt;
-    auto [It, New] = Index.try_emplace(VD, Vars.size());
-    if (New)
-      Vars.push_back(VD);
-    return It->second;
+    if (const VarDecl *VD = variable(*K)) {
+      if (!trackedLocal(VD) && !trackedParam(VD))
+        return std::nullopt;
+    } else if (const auto *F = dyn_cast<FieldDecl>(K->back());
+               !F || !mayLackValue(F->getType())) {
+      return std::nullopt;
+    }
+    return indexOf(*K);
   }
-  // A new value that a call returns, or one of two: no check can name it. An
-  // element (v[i], v.front()) is trusted, as members are.
-  static bool isUnnamedValue(const Expr *E) {
-    if (!mayLackValue(E->getType()))
-      return false;
-    E = E->IgnoreParenImpCasts();
-    return !E->isLValue() || isa<MaterializeTemporaryExpr>(E) ||
-           isa<AbstractConditionalOperator>(E);
+  // Something no check can name: what a call returns, one of two, or an
+  // element (v[i], v.front()).
+  bool isUnnamedValue(const Expr *E) {
+    return mayLackValue(E->getType()) && !var(E);
   }
   void swapStates(const Expr *A, const Expr *B, llvm::BitVector &St) {
     auto IA = var(A), IB = var(B);
     St.resize(Vars.size());
     bool SA = mayBeMissing(A, St), SB = mayBeMissing(B, St);
     if (IA)
-      St[*IA] = SB;
+      change(St, *IA, SB);
+    else
+      changeUnnamed(St, A->getType());
     if (IB)
-      St[*IB] = SA;
+      change(St, *IB, SA);
+    else
+      changeUnnamed(St, B->getType());
   }
   bool mayBeMissing(const Expr *E, const llvm::BitVector &St) {
     auto V = classify(E, St);
@@ -7897,27 +8122,55 @@ class NullChecker {
     // Classifying V may have been the first look at a variable.
     if (St.size() < Vars.size())
       St.resize(Vars.size());
-    if (const bool *B = std::get_if<bool>(&V))
-      St[I] = *B;
-    else
-      St[I] = St[std::get<unsigned>(V)];
+    const bool *B = std::get_if<bool>(&V);
+    change(St, I, B ? *B : St[std::get<unsigned>(V)]);
   }
   void transfer(const CFGBlock &B, llvm::BitVector &St, bool Report) {
     for (const CFGElement &E : B) {
+      if (auto CI = E.getAs<CFGInitializer>()) {
+        const FieldDecl *F = CI->getInitializer()->getMember();
+        if (F && mayLackValue(F->getType()))
+          set(St, indexOf(PlaceKey{nullptr, F}),
+              classify(CI->getInitializer()->getInit(), St));
+        continue;
+      }
+      if (auto D = E.getAs<CFGImplicitDtor>()) {
+        const CXXDestructorDecl *DD = D->getDestructorDecl(S.Context);
+        auto Temp = E.getAs<CFGTemporaryDtor>();
+        if (DD &&
+            runsUserDestructor(
+                S.Context.getCanonicalTagType(DD->getParent())) &&
+            !(Temp && isUnconnectedTemporary(Temp->getBindTemporaryExpr())))
+          forgetReachable(St);
+        continue;
+      }
       auto CS = E.getAs<CFGStmt>();
       if (!CS)
         continue;
+      if (mayChangeObjects(CS->getStmt(), /*Owners=*/true))
+        forgetReachable(St);
       const Stmt *St0 = CS->getStmt();
       if (const auto *DS = dyn_cast<DeclStmt>(St0)) {
         for (const Decl *D : DS->decls())
-          if (const auto *VD = dyn_cast<VarDecl>(D);
-              VD && trackedLocal(VD)) {
-            auto [It, New] = Index.try_emplace(VD, Vars.size());
-            if (New) {
-              Vars.push_back(VD);
+          if (const auto *VD = dyn_cast<VarDecl>(D)) {
+            St.resize(Vars.size());
+            // A declaration in a loop is a new object each time.
+            for (unsigned I = 0; I < Vars.size(); ++I)
+              if (Vars[I].size() > 1 && Vars[I][0] == VD)
+                St.set(I);
+            if (!trackedLocal(VD))
+              continue;
+            unsigned I = indexOf(PlaceKey{VD});
+            // A static one keeps what an earlier call left in it.
+            if (VD->isStaticLocal() && mayLackValue(typeOf(I)))
+              change(St, I, true);
+            else if (VD->getType()->isReferenceType()) {
+              // Another name for the same object, which changes nothing.
+              bool Missing = !VD->getInit() || mayBeMissing(VD->getInit(), St);
               St.resize(Vars.size());
-            }
-            set(St, It->second, classify(VD->getInit(), St));
+              St[I] = Missing;
+            } else
+              set(St, I, classify(VD->getInit(), St));
           }
         continue;
       }
@@ -7926,7 +8179,8 @@ class NullChecker {
         if (const auto *MD = dyn_cast_or_null<CXXMethodDecl>(CE->getDirectCallee());
             !MD || !(MD->isConst() && !stdRecordName(MD->getParent()).empty()))
           for (unsigned I = 0; I < Vars.size(); ++I)
-            if (EmptiedByLambda.contains(Vars[I])) {
+            if (const VarDecl *VD = variable(Vars[I]);
+                VD && EmptiedByLambda.contains(VD)) {
               St.resize(Vars.size());
               St.set(I);
             }
@@ -7937,7 +8191,8 @@ class NullChecker {
         if (auto I = var(CE->getArg(0))) {
           St.resize(Vars.size());
           set(St, *I, classify(CE->getArg(1), St));
-        }
+        } else if (mayLackValue(CE->getArg(0)->getType()))
+          changeUnnamed(St, CE->getArg(0)->getType());
       if (const auto *CE = dyn_cast<CallExpr>(St0);
           CE && CE->getNumArgs() == 2 && CE->getDirectCallee() &&
           isInStd(CE->getDirectCallee()) &&
@@ -7952,20 +8207,31 @@ class NullChecker {
             set(St, *I, classify(OC->getArg(1), St));
           else if ((OC->getOperator() == OO_Star ||
                     OC->getOperator() == OO_Arrow) &&
-                   St[*I] && Report && Reported.insert(Vars[*I]).second) {
-            std::string N = Vars[*I]->getName().str();
+                   St[*I] && Report && Reported.insert(*I).second) {
+            bool Exp = isExpectedType(typeOf(*I));
+            std::string N =
+                variable(Vars[*I])
+                    ? variable(Vars[*I])->getName().str()
+                    : Lexer::getSourceText(
+                          CharSourceRange::getTokenRange(
+                              OC->getArg(0)->IgnoreImplicit()->getSourceRange()),
+                          S.getSourceManager(), S.getLangOpts())
+                          .str();
             std::string Hint =
-                isExpected(Vars[*I])
+                Exp
                     ? "check it first (if (" + N + ")), or use " + N +
                           ".value(), which throws on an error"
                     : "check it first (if (" + N + ")), or give it a value";
             ban(S, Rule::MayBeNull, OC->getBeginLoc(),
                 ("dereferencing '" + N +
-                 (isExpected(Vars[*I]) ? "', which may hold an error here"
-                                       : "', which may be null here"))
+                 (Exp ? "', which may hold an error here"
+                      : "', which may be null here"))
                     .c_str(),
                 Hint.c_str());
           }
+        } else if (OC->getOperator() == OO_Equal &&
+                   mayLackValue(OC->getArg(0)->getType())) {
+          changeUnnamed(St, OC->getArg(0)->getType());
         } else if (Report &&
                    (OC->getOperator() == OO_Star ||
                     OC->getOperator() == OO_Arrow) &&
@@ -7976,8 +8242,8 @@ class NullChecker {
           ban(S, Rule::MayBeNull, OC->getBeginLoc(),
               Exp ? "dereferencing a result that may hold an error"
                   : "dereferencing an optional that may be empty",
-              "store it in a local and check it first (if (o)), or use "
-              ".value(), which throws");
+              "give it a name and check that first (auto &&o = ...; if (o)), or "
+              "use .value(), which throws");
         }
       // A callee taking std::unique_ptr<T> _Nullable & may empty it, and so
       // may one nobody can see here.
@@ -7986,14 +8252,12 @@ class NullChecker {
                         ? cast<CallExpr>(St0)->arguments()
                         : cast<CXXConstructExpr>(St0)->arguments();
         for (const Expr *A : Args)
-          if (auto I = var(A);
-              I && (smartRefParamKind(paramForArg(St0, A)) ==
-                        SmartField::Nullable ||
-                    mayTakeValue(St0, A) ||
-                    emptiedOutOfSight(cast<Expr>(St0), A))) {
-            if (*I >= St.size())
-              St.resize(Vars.size());
-            St[*I] = true;
+          if (smartRefParamKind(paramForArg(St0, A)) == SmartField::Nullable ||
+              mayTakeValue(St0, A) || emptiedOutOfSight(cast<Expr>(St0), A)) {
+            if (auto I = var(A))
+              change(St, *I, true);
+            else if (mayLackValue(A->getType()))
+              changeUnnamed(St, A->getType());
           }
       }
       // p.operator=(q) is p = q.
@@ -8006,7 +8270,17 @@ class NullChecker {
             set(St, *I, classify(A->Src, St));
           }
       if (const auto *MC = dyn_cast<CXXMemberCallExpr>(St0))
-        if (auto I = var(MC->getImplicitObjectArgument()))
+        // A library may declare reset() in a base class of std::optional.
+        if (const Expr *Obj =
+                MC->getImplicitObjectArgument()->IgnoreParenImpCasts();
+            isUnnamedValue(Obj)) {
+          const CXXMethodDecl *MD = MC->getMethodDecl();
+          StringRef N = MD && MD->getIdentifier() ? MD->getName() : StringRef();
+          if (N == "swap" && MC->getNumArgs() == 1)
+            swapStates(Obj, MC->getArg(0), St);
+          else if (N == "reset")
+            changeUnnamed(St, Obj->getType());
+        } else if (auto I = var(Obj))
           if (const CXXMethodDecl *MD = MC->getMethodDecl();
               MD && MD->getIdentifier()) {
             if (*I >= St.size())
@@ -8016,14 +8290,14 @@ class NullChecker {
                 (N == "reset" && (MC->getNumArgs() == 0 ||
                                   classify(MC->getArg(0), St) ==
                                       std::variant<bool, unsigned>(true))))
-              St[*I] = true;
+              change(St, *I, true);
             else if (N == "reset" || N == "emplace")
-              St[*I] = false;
+              change(St, *I, false);
             else if (N == "swap" && MC->getNumArgs() == 1 &&
-                     mayLackValue(Vars[*I]->getType().getNonReferenceType()))
+                     mayLackValue(typeOf(*I)))
               swapStates(MC->getImplicitObjectArgument(), MC->getArg(0), St);
             else if (N == "swap")
-              St[*I] = false;
+              change(St, *I, false);
           }
     }
   }
@@ -8218,28 +8492,32 @@ public:
             for (const Decl *D : DS->decls())
               if (const auto *VD = dyn_cast<VarDecl>(D);
                   VD && trackedLocal(VD))
-                Index.try_emplace(VD, Vars.size()).second ? Vars.push_back(VD)
-                                                          : void();
+                indexOf(PlaceKey{VD});
+          if (const auto *E = dyn_cast<Expr>(CS->getStmt());
+              E && isa<MemberExpr, DeclRefExpr>(E))
+            var(E);
+        } else if (auto CI = E.getAs<CFGInitializer>()) {
+          if (const FieldDecl *F = CI->getInitializer()->getMember();
+              F && mayLackValue(F->getType()))
+            indexOf(PlaceKey{nullptr, F});
         }
     if (const auto *FD = dyn_cast_or_null<FunctionDecl>(AC.getDecl()))
       for (const ParmVarDecl *P : FD->parameters())
-        if (trackedParam(P) && Index.try_emplace(P, Vars.size()).second)
-          Vars.push_back(P);
+        if (trackedParam(P))
+          indexOf(PlaceKey{P});
     findEmptiedByLambda();
     SmallVector<const VarDecl *, 2> Emptied = emptiedCaptures();
     for (const VarDecl *VD : Emptied)
-      if (Index.try_emplace(VD, Vars.size()).second)
-        Vars.push_back(VD);
+      indexOf(PlaceKey{VD});
     if (Vars.empty() && !Unnamed)
       return;
     unsigned N = Vars.size();
     llvm::BitVector Start(N);
     for (const VarDecl *VD : Emptied)
-      Start.set(Index[VD]);
-    for (const VarDecl *VD : Vars)
-      if (isa<ParmVarDecl>(VD) &&
-          mayLackValue(VD->getType().getNonReferenceType()))
-        Start.set(Index[VD]);
+      Start.set(Index[PlaceKey{VD}]);
+    for (unsigned I = 0; I < N; ++I)
+      if (mayLackValue(typeOf(I)))
+        Start.set(I);
     std::vector<llvm::BitVector> Out(Cfg->getNumBlockIDs(), llvm::BitVector(N));
     std::vector<bool> Seen(Cfg->getNumBlockIDs(), false);
     auto In = [&](const CFGBlock &B) {
@@ -9735,7 +10013,7 @@ class SmartMemberChecker {
     if (const auto *UO = dyn_cast<UnaryOperator>(E);
         UO && UO->isIncrementDecrementOp() && UO->getType()->isPointerType())
       killNullableFields(St);
-    if (mayChangeMembers(E))
+    if (mayChangeMembers(E) || mayChangeObjects(E, /*Owners=*/false))
       killNullableFields(St);
   }
 
