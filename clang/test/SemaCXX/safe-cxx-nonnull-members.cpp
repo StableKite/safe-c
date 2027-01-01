@@ -134,7 +134,7 @@ int useMovedRvalueRef(Moves &&r) {
   return r.size(); // expected-error {{'r' is used after it was moved from is not allowed in Safe C++; assign it a new value first}}
 }
 void removeIf(std::vector<Moves> &v) {
-  std::remove_if(v.begin(), v.end(), [](const Moves &) { return true; }); // expected-error {{std::remove_if on elements that hold a non-null smart pointer member is not allowed in Safe C++; it leaves moved-from elements in the range; use std::erase_if, or erase the tail in the same statement}}
+  std::remove_if(v.begin(), v.end(), [](const Moves &) { return true; }); // expected-error {{std::remove_if on elements that hold a non-null smart pointer member is not allowed in Safe C++; it leaves moved-from elements in the range; use std::erase_if}}
 }
 
 // A destructor and an assignment operator may run on a moved-from object.
