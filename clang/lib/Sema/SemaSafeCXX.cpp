@@ -10635,24 +10635,22 @@ class SmartMemberChecker {
       C.track(*K, *Kd);
       Relevant = true;
     }
+    // Every function that handles a smart pointer, or an object with a
+    // non-null one, is checked, however it came by it.
+    bool VisitExpr(Expr *E) {
+      Relevant = Relevant || isSmartPtrValueType(E->getType()) ||
+                 holdsNonnullMember(E->getType());
+      return true;
+    }
     bool VisitMemberExpr(MemberExpr *ME) {
-      if (const auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl());
-          F && (smartFieldKind(F) != SmartField::None ||
-                holdsNonnullMember(F->getType())))
-        Relevant = true;
       see(ME);
       return true;
     }
     bool VisitDeclRefExpr(DeclRefExpr *DRE) {
-      if (isa<BindingDecl>(DRE->getDecl()) && namedField(DRE))
-        Relevant = true;
       see(DRE);
       return true;
     }
     bool VisitCallExpr(CallExpr *CE) {
-      if (isSmartPtrValueType(CE->getType()) ||
-          (isMoveCall(CE) && holdsNonnullMember(CE->getArg(0)->getType())))
-        Relevant = true;
       for (const Expr *A : CE->arguments())
         if (C.checksArg(CE, A))
           Relevant = true;
@@ -10671,14 +10669,7 @@ class SmartMemberChecker {
       return true;
     }
     bool VisitInitListExpr(InitListExpr *IL) {
-      if (holdsNonnullMember(IL->getType()) ||
-          (IL->getType()->isArrayType() &&
-           defaultHoldsNull(IL->getType())))
-        Relevant = true;
-      return true;
-    }
-    bool VisitCXXParenListInitExpr(CXXParenListInitExpr *PL) {
-      if (holdsNonnullMember(PL->getType()))
+      if (IL->getType()->isArrayType() && defaultHoldsNull(IL->getType()))
         Relevant = true;
       return true;
     }
