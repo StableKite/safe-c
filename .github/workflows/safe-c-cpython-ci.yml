@@ -2,7 +2,7 @@ name: Safe C++ CPython qualification
 
 on:
   push:
-    branches: [codex/cpython-record-claims-0.5.32-linux]
+    branches: [codex/cpython-qualified-sdk]
   workflow_dispatch:
 
 permissions:
@@ -26,18 +26,21 @@ jobs:
           - runner: ubuntu-22.04-arm
             asset: safe-c-linux-arm64.tar.gz
             sha256: 5d537df858e47d33d1d92c83a092e59e0feed9a4b80e580bc47170a4227dce49
+          - runner: windows-2022
+            asset: safe-cxx-windows-x64.zip
+            sha256: 234ea494f396eb57774957958788608d286a5331640cb8fa0954f84413f520c7
     env:
       SDK_ASSET: ${{ matrix.asset }}
       SDK_SHA256: ${{ matrix.sha256 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python312
         with:
           python-version: '3.12'
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python315t
         with:
           python-version: '3.15t'
@@ -61,7 +64,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld ninja-build
           cmake -G Ninja -S llvm -B build -DCMAKE_BUILD_TYPE=Release \
-            -DCLANG_VENDOR='StableKite Safe C++ CPython 0.5.32' \
+            -DCLANG_VENDOR='StableKite Safe C++ CPython' \
             -DLLVM_ENABLE_PROJECTS=clang -DCLANG_ENABLE_CIR=ON \
             '-DLLVM_TARGETS_TO_BUILD=X86;AArch64' -DLLVM_USE_LINKER=lld \
             '-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc' \
@@ -77,7 +80,7 @@ jobs:
         shell: cmd
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
-          cmake -G Ninja -S llvm -B build -DCMAKE_BUILD_TYPE=Release -DCLANG_VENDOR="StableKite Safe C++ CPython 0.5.32" -DLLVM_ENABLE_PROJECTS=clang -DCLANG_ENABLE_CIR=OFF -DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_ZLIB=OFF || exit /b 1
+          cmake -G Ninja -S llvm -B build -DCMAKE_BUILD_TYPE=Release -DCLANG_VENDOR="StableKite Safe C++ CPython" -DLLVM_ENABLE_PROJECTS=clang -DCLANG_ENABLE_CIR=OFF -DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_ZLIB=OFF || exit /b 1
           cmake --build build --target clang --parallel 3 || exit /b 1
           if not exist sdk\bin\clang.exe exit /b 1
           copy /y build\bin\clang.exe sdk\bin\clang.exe || exit /b 1
@@ -87,22 +90,36 @@ jobs:
           CP312: ${{ steps.python312.outputs.python-path }}
           CP315T: ${{ steps.python315t.outputs.python-path }}
         run: |
-          "$CP312" -I -B clang/utils/safe-cxx/check-cpython-sdk.py sdk --publication --list-lifetime --record-construction --record-thread --float-bytearray --registered-base-module --owned-record-claims
-          "$CP315T" -I -B clang/utils/safe-cxx/check-cpython-sdk.py sdk --publication --list-lifetime --record-construction --record-thread --float-bytearray --registered-base-module --owned-record-claims --free-threaded
+          set -o pipefail
+          mkdir artifacts
+          args=(--publication --list-lifetime --record-construction --record-thread --float-bytearray --registered-base-module --owned-record-claims)
+          "$CP312" -I -B clang/utils/safe-cxx/check-cpython-sdk.py sdk "${args[@]}" | tee artifacts/cpython-312.log
+          "$CP315T" -I -B clang/utils/safe-cxx/check-cpython-sdk.py sdk "${args[@]}" --free-threaded | tee artifacts/cpython-315t.log
+          test "$(grep -c ' PASS$' artifacts/cpython-312.log)" = 126
+          test "$(grep -c ' PASS$' artifacts/cpython-315t.log)" = 120
       - name: Archive the tested compiler and its provenance
         shell: bash
         run: |
-          mkdir artifacts
           git rev-parse HEAD > sdk/source.commit
+          cmp sdk/source.commit <(printf '%s\n' "$GITHUB_SHA")
           sha256sum clang/lib/Analysis/CPythonReferences.cpp clang/lib/Sema/SemaSafeCXX.cpp clang/lib/Sema/SemaSafeCXX.h clang/lib/Sema/AnalysisBasedWarnings.cpp > sdk/cpython-model-sources.sha256
           printf '%s  %s\n' "$SDK_SHA256" "$SDK_ASSET" > sdk/upstream-sdk.sha256
-          package="artifacts/cpython-$SDK_ASSET"
+          cp sdk/source.commit artifacts/source.commit
+          package="artifacts/$SDK_ASSET"
           case "$SDK_ASSET" in
-            *.tar.gz) tar -C sdk -czf "$package" . ;;
-            *.zip) (cd sdk && python -m zipfile -c "../$package" *) ;;
+            *.tar.gz)
+              top=${SDK_ASSET%.tar.gz}
+              mv -- sdk "$top"
+              tar -czf "$package" "$top"
+              tar -xOzf "$package" "$top/source.commit" | cmp - artifacts/source.commit
+              ;;
+            *.zip)
+              (cd sdk && python -m zipfile -c "../$package" *)
+              python -c 'from pathlib import Path; import sys, zipfile; assert zipfile.ZipFile(sys.argv[1]).read("source.commit") == Path("artifacts/source.commit").read_bytes()' "$package"
+              ;;
           esac
-          (cd artifacts && sha256sum "cpython-$SDK_ASSET" > "cpython-$SDK_ASSET.sha256")
-      - uses: actions/upload-artifact@v4
+          (cd artifacts && sha256sum "$SDK_ASSET" > "$SDK_ASSET.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cpython-${{ matrix.asset }}
           path: artifacts/
