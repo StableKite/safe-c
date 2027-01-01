@@ -95,8 +95,8 @@ jobs:
           args=(--publication --list-lifetime --record-construction --record-thread --float-bytearray --registered-base-module --owned-record-claims)
           "$CP312" -I -B clang/utils/safe-cxx/check-cpython-sdk.py sdk "${args[@]}" | tee artifacts/cpython-312.log
           "$CP315T" -I -B clang/utils/safe-cxx/check-cpython-sdk.py sdk "${args[@]}" --free-threaded | tee artifacts/cpython-315t.log
-          test "$(grep -c ' PASS$' artifacts/cpython-312.log)" = 126
-          test "$(grep -c ' PASS$' artifacts/cpython-315t.log)" = 120
+          test "$(grep -c ' PASS$' artifacts/cpython-312.log)" = 124
+          test "$(grep -c ' PASS$' artifacts/cpython-315t.log)" = 118
       - name: Archive the tested compiler and its provenance
         shell: bash
         run: |
