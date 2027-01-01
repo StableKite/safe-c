@@ -16,6 +16,7 @@
 #include "clang/AST/OperationKinds.h"
 #include "clang/AST/ParentMap.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/CPythonReferences.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/Facts.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/FactsGenerator.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
@@ -4184,6 +4185,24 @@ void FactsGenerator::handleFunctionCall(const Expr *Call,
     return;
   if (!CallList)
     return;
+  // The checked acquisition or transfer yields a separate refcount claim.
+  // Its provenance is not the lifetime of the argument or receiver storage.
+  if (SafeCXX) {
+    const auto *CallExpression = dyn_cast<CallExpr>(Call);
+    const auto *Function = dyn_cast<FunctionDecl>(AC.getDecl());
+    if (CallExpression && Function) {
+      if (safe_cxx::cpython::provesIndependentClaimResult(*Function, *CallExpression))
+        return;
+      if (safe_cxx::cpython::provesUTF8BufferBorrow(*Function, *CallExpression) ||
+          safe_cxx::cpython::provesBufferElementBorrow(*Function, *CallExpression)) {
+        if (OriginList *Source = getOriginsList(*Args[0]))
+          CurrentBlockFacts.push_back(FactMgr.createFact<OriginFlowFact>(
+              CallList->getOuterOriginID(), Source->getOuterOriginID(),
+              /*KillDest=*/true, /*Interior=*/true, nullptr, /*AnyDepth=*/true));
+        return;
+      }
+    }
+  }
   if (isStdReferenceCast(FD)) {
     assert(Args.size() == 1 &&
            "std reference cast builtins take exactly one argument");

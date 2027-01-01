@@ -1,0 +1,109 @@
+name: Safe C++ CPython qualification
+
+on:
+  push:
+    branches: [codex/cpython-record-claims-0.5.32-linux]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpython-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualify:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            asset: safe-c-linux-x86_64.tar.gz
+            sha256: 84099e5d9c83bf6b674fc1f85389134b9a2193083616210cdbd33601dd8b69d7
+          - runner: ubuntu-22.04-arm
+            asset: safe-c-linux-arm64.tar.gz
+            sha256: 5d537df858e47d33d1d92c83a092e59e0feed9a4b80e580bc47170a4227dce49
+    env:
+      SDK_ASSET: ${{ matrix.asset }}
+      SDK_SHA256: ${{ matrix.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        id: python312
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-python@v6
+        id: python315t
+        with:
+          python-version: '3.15t'
+          allow-prereleases: true
+      - name: Fetch and verify the upstream SDK
+        shell: bash
+        run: |
+          curl --fail --show-error --silent --location --retry 3 \
+            "https://github.com/safe-c-project/safe-c/releases/download/safe-c-v0.5.32/$SDK_ASSET" \
+            --output "$SDK_ASSET"
+          printf '%s  %s\n' "$SDK_SHA256" "$SDK_ASSET" | sha256sum --check --strict
+          mkdir sdk
+          case "$SDK_ASSET" in
+            *.tar.gz) tar -xzf "$SDK_ASSET" --strip-components=1 -C sdk ;;
+            *.zip) python -m zipfile -e "$SDK_ASSET" sdk ;;
+          esac
+      - name: Build Linux clang from the fork
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld ninja-build
+          cmake -G Ninja -S llvm -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCLANG_VENDOR='StableKite Safe C++ CPython 0.5.32' \
+            -DLLVM_ENABLE_PROJECTS=clang -DCLANG_ENABLE_CIR=ON \
+            '-DLLVM_TARGETS_TO_BUILD=X86;AArch64' -DLLVM_USE_LINKER=lld \
+            '-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc' \
+            -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_ZSTD=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_OPTIMIZED_TABLEGEN=ON
+          cmake --build build --target clang --parallel 3
+          test -f sdk/bin/clang && test ! -L sdk/bin/clang
+          install -m 755 build/bin/clang sdk/bin/clang
+          bash clang/utils/safe-c/glibc-floor.sh 2.35 sdk/bin/clang
+      - name: Build Windows clang from the fork
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          cmake -G Ninja -S llvm -B build -DCMAKE_BUILD_TYPE=Release -DCLANG_VENDOR="StableKite Safe C++ CPython 0.5.32" -DLLVM_ENABLE_PROJECTS=clang -DCLANG_ENABLE_CIR=OFF -DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_ZLIB=OFF || exit /b 1
+          cmake --build build --target clang --parallel 3 || exit /b 1
+          if not exist sdk\bin\clang.exe exit /b 1
+          copy /y build\bin\clang.exe sdk\bin\clang.exe || exit /b 1
+      - name: Check packaged compiler with CPython 3.12 and 3.15t
+        shell: bash
+        env:
+          CP312: ${{ steps.python312.outputs.python-path }}
+          CP315T: ${{ steps.python315t.outputs.python-path }}
+        run: |
+          "$CP312" -I -B clang/utils/safe-cxx/check-cpython-sdk.py sdk --publication --list-lifetime --record-construction --record-thread --float-bytearray --registered-base-module --owned-record-claims
+          "$CP315T" -I -B clang/utils/safe-cxx/check-cpython-sdk.py sdk --publication --list-lifetime --record-construction --record-thread --float-bytearray --registered-base-module --owned-record-claims --free-threaded
+      - name: Archive the tested compiler and its provenance
+        shell: bash
+        run: |
+          mkdir artifacts
+          git rev-parse HEAD > sdk/source.commit
+          sha256sum clang/lib/Analysis/CPythonReferences.cpp clang/lib/Sema/SemaSafeCXX.cpp clang/lib/Sema/SemaSafeCXX.h clang/lib/Sema/AnalysisBasedWarnings.cpp > sdk/cpython-model-sources.sha256
+          printf '%s  %s\n' "$SDK_SHA256" "$SDK_ASSET" > sdk/upstream-sdk.sha256
+          package="artifacts/cpython-$SDK_ASSET"
+          case "$SDK_ASSET" in
+            *.tar.gz) tar -C sdk -czf "$package" . ;;
+            *.zip) (cd sdk && python -m zipfile -c "../$package" *) ;;
+          esac
+          (cd artifacts && sha256sum "cpython-$SDK_ASSET" > "cpython-$SDK_ASSET.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpython-${{ matrix.asset }}
+          path: artifacts/
+          if-no-files-found: error

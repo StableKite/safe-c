@@ -78,6 +78,8 @@ void SafeCXXCheckEffectNotes(Sema &S);
 /// Bans and the use-after-move check for one function body.
 /// Refuses an asm declaration outside a function in checked code.
 void SafeCXXCheckFileScopeAsm(Sema &S, SourceLocation Loc);
+/// Make selected CPython adapter definitions available for ownership and lifetime proofs.
+void SafeCXXPrepareCPythonDefinitions(Sema &S, const Decl *D);
 void SafeCXXCheckFunction(Sema &S, const Decl *D, AnalysisDeclContext &AC);
 void SafeCXXCheckUseAfterMove(Sema &S, AnalysisDeclContext &AC);
 /// Unions, raw pointer, reference, view and mutable fields.

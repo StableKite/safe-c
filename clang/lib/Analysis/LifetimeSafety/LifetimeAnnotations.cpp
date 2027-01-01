@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/CPythonReferences.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
@@ -3064,6 +3065,16 @@ containsSafeCXXBorrow(QualType T, unsigned Depth,
           containsSafeCXXBorrow(B.getType(), Depth + 1, Seen))
         return true;
   }
+  // A proved CPython owner stores its own counted claim. A loan obtained
+  // from that claim still needs the ordinary lifetime and ownership checks.
+  if (safe_cxx::cpython::hasProvenScopedReferenceOperations(*RD) ||
+      safe_cxx::cpython::hasProvenModuleReferenceOperations(*RD))
+    return false;
+  // The local guard owns a restoration obligation for a detached CPython
+  // thread or a critical section. Its storage is private to the checked scope.
+  if (safe_cxx::cpython::threadDetachStorage(*RD) || safe_cxx::cpython::objectLockStorage(*RD) ||
+      safe_cxx::cpython::hasProvenBufferExport(*RD))
+    return false;
   // A plain library class (TrustedInterface) holds no borrows through
   // its fields: they are the library's business, as for an owner.
   if (N.empty() && !isSafeCXXOwnerClass(RD) && !isSafeCXXLibraryClass(RD) &&

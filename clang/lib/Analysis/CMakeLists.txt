@@ -16,6 +16,7 @@ add_clang_library(clangAnalysis
   CloneDetection.cpp
   CocoaConventions.cpp
   ConstructionContext.cpp
+  CPythonReferences.cpp
   Consumed.cpp
   CodeInjector.cpp
   Dominators.cpp

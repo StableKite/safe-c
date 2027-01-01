@@ -27,16 +27,17 @@
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/ExprCXX.h"
-#include "clang/Analysis/Analyses/NullabilitySafety.h"
 #include "clang/AST/ParentMap.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/StmtCXX.h"
 #include "clang/Analysis/Analyses/ExprMutationAnalyzer.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/CPythonReferences.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Analysis/Analyses/PostOrderCFGView.h"
 #include "clang/Analysis/AnalysisDeclContext.h"
 #include "clang/Analysis/CFG.h"
 #include "clang/Analysis/FlowSensitive/DataflowWorklist.h"
+#include "clang/Basic/Builtins.h"
 #include "clang/Basic/CharInfo.h"
 #include "clang/Basic/DiagnosticLex.h"
 #include "clang/Basic/DiagnosticSema.h"
@@ -3293,24 +3294,6 @@ static bool isAllowedLibraryFunctionName(StringRef N) {
   return Names.contains(N);
 }
 
-// std::filesystem functions that only ask the file system and return a value.
-// Their names are too plain for the list above, which takes a name from any
-// library: 'space' or 'is_other' elsewhere may do anything. Of current_path,
-// only the overloads that return the path, not the ones that change it.
-static bool isFilesystemQuery(const FunctionDecl *FD) {
-  const auto *NS =
-      dyn_cast<NamespaceDecl>(FD->getDeclContext()->getRedeclContext());
-  if (!NS || !isInStd(FD) || !NS->getIdentifier() ||
-      NS->getName() != "filesystem" || !FD->getIdentifier())
-    return false;
-  if (FD->getName() == "current_path")
-    return !FD->getReturnType()->isVoidType();
-  return llvm::is_contained({"is_block_file", "is_character_file", "is_fifo",
-                             "is_socket", "is_other", "status_known",
-                             "hard_link_count", "space", "equivalent"},
-                            FD->getName());
-}
-
 // A listed C library function, whose pointer arguments and results have rules
 // of their own (getenv only as a condition, errno's __error only under *).
 static bool isListedCFunction(const FunctionDecl *FD) {
@@ -3642,7 +3625,9 @@ public:
   bool VisitCastExpr(CastExpr *E) {
     if (SigIgnCasts.contains(E))
       return true;
-    if (!isAllowedCast(E->getCastKind()))
+    const bool ProvenRecordIdentity = E->getCastKind() == CK_PointerToIntegral &&
+                                      ClosedCPythonReferenceOperations.contains(E);
+    if (!isAllowedCast(E->getCastKind()) && !ProvenRecordIdentity)
       ban(S, Rule::KindNotChecked, E->getBeginLoc(),
           ("the " + std::string(E->getCastKindName()) + " conversion").c_str(),
           "Safe C++ accepts only the conversions it can check");
@@ -3730,7 +3715,8 @@ public:
     // every thread with no lock, and a reference into it is tracked by
     // nothing (any function may resize it). Only constants; stdout and stderr
     // are FILE objects libc locks on every call.
-    if (const auto *VD = dyn_cast<VarDecl>(E->getDecl()))
+    if (const auto *VD = dyn_cast<VarDecl>(E->getDecl());
+        VD && !ClosedCPythonReferenceOperations.contains(E))
       checkLibraryVariable(VD, E->getBeginLoc(), E);
     return true;
   }
@@ -3758,8 +3744,66 @@ public:
           "change or free; take the object as a parameter instead");
   }
 
+  bool isLibraryOwnerTemplate(const ClassTemplateSpecializationDecl *RD,
+                              StringRef Name) const {
+    return RD && stdRecordName(RD) == Name &&
+           RD->getSpecializationKind() != TSK_ExplicitSpecialization &&
+           S.getSourceManager().isInSystemHeader(
+               RD->getSpecializedTemplate()->getLocation());
+  }
+
+  const CXXNewExpr *immediateUniqueAllocation(const CXXConstructExpr &E) const {
+    if (E.getNumArgs() != 1)
+      return nullptr;
+    const auto *New = dyn_cast<CXXNewExpr>(E.getArg(0)->IgnoreParenImpCasts());
+    if (!New || New->isArray() || New->getNumPlacementArgs() != 0)
+      return nullptr;
+
+    const auto *Allocate = New->getOperatorNew();
+    if (!Allocate || !Allocate->getDeclContext()->getRedeclContext()->isTranslationUnit() ||
+        Allocate->getType()->castAs<FunctionProtoType>()->isNothrow())
+      return nullptr;
+
+    const auto *Owner = dyn_cast<ClassTemplateSpecializationDecl>(
+        E.getConstructor()->getParent());
+    if (!isLibraryOwnerTemplate(Owner, "unique_ptr"))
+      return nullptr;
+    const auto &Args = Owner->getTemplateArgs();
+    if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type ||
+        Args[1].getKind() != TemplateArgument::Type)
+      return nullptr;
+
+    QualType Allocated = New->getAllocatedType();
+    ASTContext &Context = S.getASTContext();
+    if (!Context.hasSameType(Allocated, Args[0].getAsType()))
+      return nullptr;
+
+    const auto *Delete = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
+        Args[1].getAsType()->getAsCXXRecordDecl());
+    if (!isLibraryOwnerTemplate(Delete, "default_delete"))
+      return nullptr;
+    const auto &DeleteArgs = Delete->getTemplateArgs();
+    if (DeleteArgs.size() != 1 || DeleteArgs[0].getKind() != TemplateArgument::Type ||
+        !Context.hasSameType(Allocated, DeleteArgs[0].getAsType()))
+      return nullptr;
+
+    // The standard noexcept constructor immediately adopts this single object.
+    // The allocation never becomes a separately accessible raw pointer.
+    const auto *CtorType = E.getConstructor()->getType()->castAs<FunctionProtoType>();
+    return CtorType->isNothrow() ? New : nullptr;
+  }
+
+  bool isImmediateOwnerArgument(const Expr *Arg) const {
+    const auto *Ctor = dyn_cast_or_null<CXXConstructExpr>(CurCall);
+    const auto *New = dyn_cast<CXXNewExpr>(Arg->IgnoreParenImpCasts());
+    return Ctor && New && Ctor->getNumArgs() == 1 && Ctor->getArg(0) == Arg &&
+           ImmediatelyOwnedAllocations.contains(New);
+  }
+
   bool VisitCXXNewExpr(CXXNewExpr *E) {
-    refuse(S, E->getBeginLoc(), Rule::New);
+    if (!ImmediatelyOwnedAllocations.contains(E) &&
+        !ClosedCPythonReferenceOperations.contains(E))
+      refuse(S, E->getBeginLoc(), Rule::New);
     return true;
   }
   bool VisitCXXDeleteExpr(CXXDeleteExpr *E) {
@@ -3767,7 +3811,8 @@ public:
     return true;
   }
   bool VisitCXXReinterpretCastExpr(CXXReinterpretCastExpr *E) {
-    refuse(S, E->getBeginLoc(), Rule::ReinterpretCast);
+    if (!ClosedCPythonReferenceOperations.contains(E))
+      refuse(S, E->getBeginLoc(), Rule::ReinterpretCast);
     return true;
   }
   bool VisitCXXConstCastExpr(CXXConstCastExpr *E) {
@@ -3775,6 +3820,8 @@ public:
     return true;
   }
   bool VisitCXXStaticCastExpr(CXXStaticCastExpr *E) {
+    if (ClosedCPythonReferenceOperations.contains(E))
+      return true;
     switch (E->getCastKind()) {
     case CK_BaseToDerived:
     case CK_BaseToDerivedMemberPointer:
@@ -3789,7 +3836,7 @@ public:
     return true;
   }
   bool checkCStyleCast(ExplicitCastExpr *E) {
-    if (SigIgnCasts.contains(E))
+    if (SigIgnCasts.contains(E) || ClosedCPythonReferenceOperations.contains(E))
       return true;
     QualType T = E->getTypeAsWritten();
     if ((T->isPointerType() || T->isReferenceType() ||
@@ -3839,7 +3886,8 @@ public:
     // A raw pointer to an object has no length and no lifetime the library
     // can see; Safe C++ code borrows with references instead.
     if (E->getOpcode() == UO_AddrOf && E->getType()->isPointerType() &&
-        !PmrArenaAddrs.contains(E) && !ComparedAddrs.contains(E))
+        !PmrArenaAddrs.contains(E) && !ComparedAddrs.contains(E) && !ImmediateFunctionAddresses.contains(E) &&
+        !ClosedCPythonReferenceOperations.contains(E))
       refuse(S, E->getOperatorLoc(), Rule::TakingAddressObject);
     return true;
   }
@@ -3849,6 +3897,8 @@ public:
   // dangle while every later argv[i] is still trusted as a C string.
   llvm::SmallPtrSet<const Expr *, 4> ArgvBases;
   bool VisitArraySubscriptExpr(ArraySubscriptExpr *E) {
+    if (ClosedCPythonReferenceOperations.contains(E))
+      return true;
     if (isMainArgv(E->getBase())) {
       ArgvBases.insert(E->getBase()->IgnoreParenImpCasts());
       if (!ReadSubscripts.contains(E))
@@ -4244,6 +4294,7 @@ public:
   llvm::SmallPtrSet<const Expr *, 4> PmrArenaAddrs;
   // &x written as an operand of == or != (VisitBinaryOperator).
   llvm::SmallPtrSet<const Expr *, 4> ComparedAddrs;
+  llvm::SmallPtrSet<const UnaryOperator *, 4> ImmediateFunctionAddresses;
   static bool isMacroArg(const Expr *E, StringRef Macro, const Sema &S) {
     SourceLocation L = E->getBeginLoc();
     return L.isMacroID() &&
@@ -4373,6 +4424,12 @@ public:
         refuseOverrides(L);
     }
   }
+  bool TraverseVarDecl(VarDecl *D) {
+    if (safe_cxx::cpython::hasProvenCPythonStaticInitializer(*D))
+      return WalkUpFromVarDecl(D);
+    return RecursiveASTVisitor<BanVisitor>::TraverseVarDecl(D);
+  }
+
   bool VisitInitListExpr(InitListExpr *E) {
     checkNullElement(E, E->getBeginLoc());
     if (InitListExpr *Sem = E->isSemanticForm() ? E : E->getSemanticForm();
@@ -4395,7 +4452,7 @@ public:
     }
     // std::array<string_view, 2>{...}: the analysis does not carry the
     // elements' borrows into an aggregate built from a list.
-    else if (!StaticTableInit)
+    else if (!StaticTableInit && !hasProvenCPythonInitialization(E))
       checkBorrowTemporary(E);
     return true;
   }
@@ -4757,7 +4814,8 @@ public:
         ban(S, Rule::ReadBeforeSet, VD->getLocation(), "a variable named in its own initializer",
             "it is read before it is built");
     }
-    if (isa<ParmVarDecl>(VD) || !VD->isLocalVarDecl() || VD->isImplicit())
+    if (isa<ParmVarDecl>(VD) || !VD->isLocalVarDecl() || VD->isImplicit() ||
+        safe_cxx::cpython::hasProvenCPythonStaticInitializer(*VD))
       return true;
     if (const auto *DD = dyn_cast<DecompositionDecl>(VD);
         DD && (lifetimes::isSafeCXXViewClass(
@@ -4796,9 +4854,10 @@ public:
       refuse(S, VD->getLocation(), Rule::ContainerOfUnsafeDestructors,
              {"'" + nameOf(VD) + "'"});
     QualType Obj = T.getNonReferenceType();
-    if ((containsBorrow(T) && !isTrackedBorrow(T)) ||
-        (T->isReferenceType() && containsBorrow(Obj) &&
-         !isTrackedBorrow(Obj))) {
+    const Expr *Initializer = VD->getInit();
+    if (!hasProvenCPythonInitialization(Initializer) &&
+        ((containsBorrow(T) && !isTrackedBorrow(T)) ||
+         (T->isReferenceType() && containsBorrow(Obj) && !isTrackedBorrow(Obj)))) {
       std::string Hint = insertResultHint(S, VD->getInit());
       refuse(S, VD->getLocation(), Rule::BorrowInsideClassVariable,
              {nameOf(VD), Hint});
@@ -5398,8 +5457,25 @@ public:
     }
   }
 
+  bool hasProvenCPythonInitialization(const Expr *Init) const {
+    if (!Init)
+      return false;
+    Init = Init->IgnoreImplicit();
+    // A checked construction owns its claim. A checked empty aggregate is
+    // local critical-section state that cannot escape the matched Begin/End.
+    if (isa<CXXConstructExpr>(Init))
+      return ClosedCPythonReferenceOperations.contains(Init);
+    if (const auto *List = dyn_cast<InitListExpr>(Init)) {
+      const auto *Semantic = List->isSemanticForm() ? List : List->getSemanticForm();
+      return Semantic && ClosedCPythonReferenceOperations.contains(Semantic);
+    }
+    return false;
+  }
+
   const Expr *CurCall = nullptr;
   const FunctionDecl *Fn = nullptr;
+  llvm::SmallPtrSet<const Expr *, 8> ClosedCPythonReferenceOperations;
+  llvm::SmallPtrSet<const CXXNewExpr *, 8> ImmediatelyOwnedAllocations;
 
   // A container of views gains borrows only through its own variable (or a
   // temporary): the checker adds what goes in to that variable, and could
@@ -5870,26 +5946,6 @@ public:
           "it cannot be used safely; use another member");
   }
 
-  /// The fix for D, a class or function of a library other than the standard
-  /// one: API notes, which cannot list a std name. Empty for std, and for a
-  /// global function, which may be the C library's.
-  static std::string libraryNotesFix(const NamedDecl *D) {
-    if (const auto *MD = dyn_cast<CXXMethodDecl>(D))
-      D = MD->getParent();
-    const NamespaceDecl *Outer = nullptr;
-    for (const DeclContext *DC = D->getDeclContext(); DC; DC = DC->getParent())
-      if (const auto *NS = dyn_cast<NamespaceDecl>(DC))
-        Outer = NS;
-    // (__gnu_cxx is the standard library's too.)
-    if (isInStd(D) || (Outer ? !Outer->getIdentifier() ||
-                                   isReservedName(Outer->getName())
-                             : !isa<CXXRecordDecl>(D)))
-      return "";
-    return "describe '" + D->getQualifiedNameAsString() +
-           "' in an API notes file next to the library's headers, and compile "
-           "with -fapinotes";
-  }
-
   bool isAllowedLibraryCall(const FunctionDecl *FD) {
     if (!isVouchedLibraryDecl(FD) && !usingOwnerOfCall())
       return false;
@@ -5953,8 +6009,6 @@ public:
       return true;
     if (isInStd(FD) && calledName(FD) == "duration_cast")
       return isIntegerDurationCast(FD);
-    if (isFilesystemQuery(FD))
-      return true;
     return FD->getIdentifier() && isAllowedLibraryFunctionName(FD->getName());
   }
 
@@ -6213,6 +6267,8 @@ public:
       if (!CString)
         for (unsigned I = Shift; I < Args.size(); ++I) {
           QualType T = Args[I]->getType();
+          if (isImmediateOwnerArgument(Args[I]))
+            continue;
           if (isLiteralForStringElement(FD, Args, I, Shift))
             continue;
           // p.reset() passes the library's default, a null pointer().
@@ -6549,13 +6605,24 @@ public:
         }
     }
     if (isa<CXXDestructorDecl>(FD) &&
-        isa_and_nonnull<CXXMemberCallExpr>(CurCall))
+        isa_and_nonnull<CXXMemberCallExpr>(CurCall) &&
+        !ClosedCPythonReferenceOperations.contains(CurCall))
       refuse(S, Loc, Rule::CallingDestructorHand);
     // A builtin (__builtin_memcpy, __builtin_clz) is declared where it is
     // first called, so it looks like checked code; it is a library function,
     // and only the listed ones are allowed. Safe C++ compiles a false
     // __builtin_assume and a reached __builtin_unreachable to a trap.
     if (FD->getBuiltinID() && !isTrusted(S, FD->getLocation())) {
+      if (FD->getBuiltinID() == Builtin::BI__builtin_is_aligned &&
+          Args.size() == 2 && Args[0]->getType()->isObjectPointerType()) {
+        const auto Align = Args[1]->getIntegerConstantExpr(S.Context);
+        if (Align && !Align->isNegative() && Align->isPowerOf2()) {
+          // Testing an address neither accesses the pointee nor retains it.
+          if (bufferCallVar(Args[0], "data"))
+            SizedBufferData.insert(Args[0]->IgnoreParenImpCasts());
+          return;
+        }
+      }
       if (!FD->getIdentifier() ||
           !(isAllowedLibraryFunctionName(FD->getName()) ||
             FD->getName() == "__builtin_assume" ||
@@ -6644,8 +6711,7 @@ public:
           MD && MD->getOverloadedOperator() == OO_Call &&
           !calledName(MD).empty())
         Name = calledName(MD).str();
-      refuse(S, Loc, Rule::NotOnLibraryList,
-             {"'" + Name + "'", libraryNotesFix(Named)});
+      refuse(S, Loc, Rule::NotOnLibraryList, {"'" + Name + "'", ""});
       return;
     }
     if (isInStd(FD) && FD->getIdentifier() && FD->getName() == "bit_cast" &&
@@ -7260,7 +7326,7 @@ public:
       const Expr *Arg = Args[I];
       QualType T = Arg->getType();
       if (LiteralOp || I < Shift || !T->isPointerType() ||
-          T->isFunctionPointerType())
+          T->isFunctionPointerType() || isImmediateOwnerArgument(Arg))
         continue;
       if (isa<CXXDefaultArgExpr>(Arg))
         continue;
@@ -7486,7 +7552,21 @@ public:
         refuse(S, CE->getArg(0)->getBeginLoc(), Rule::CharacterOutOfRange,
                {nameOf(FD)});
     }
-    checkUnsafeBufferUsageCallee(CE->getDirectCallee(), CE->getBeginLoc());
+    const FunctionDecl *FD = CE->getDirectCallee();
+    // The address in (&f)(args) is used only as the callee. Require the same
+    // declaration the AST will use for the ordinary call and effect checks.
+    if (FD) {
+      const Expr *Callee = CE->getCallee()->IgnoreParenImpCasts();
+      if (const auto *Cast = dyn_cast<CXXStaticCastExpr>(Callee);
+          Cast && Cast->getCastKind() == CK_NoOp && Cast->getType()->isFunctionPointerType())
+        Callee = Cast->getSubExpr()->IgnoreParenImpCasts();
+      if (const auto *Address = dyn_cast<UnaryOperator>(Callee);
+          Address && Address->getOpcode() == UO_AddrOf && Address->getType()->isFunctionPointerType())
+        if (const auto *Ref = dyn_cast<DeclRefExpr>(Address->getSubExpr()->IgnoreParenImpCasts());
+            Ref && Ref->getDecl()->getCanonicalDecl() == FD->getCanonicalDecl())
+          ImmediateFunctionAddresses.insert(Address);
+    }
+    checkUnsafeBufferUsageCallee(FD, CE->getBeginLoc());
     checkRule6Call(CE);
     checkUnseenMultiBorrow(CE);
     noteStdinUse(CE);
@@ -7513,8 +7593,9 @@ public:
     else if (lifetimes::isSafeCXXOperatorCallThroughPointer(CE) &&
              isInStd(CE->getDirectCallee()))
       refuse(S, CE->getBeginLoc(), Rule::CallingLibraryOperatorNameThroughPointer);
-    const FunctionDecl *FD = CE->getDirectCallee();
     if (!FD) {
+      if (ClosedCPythonReferenceOperations.contains(CE))
+        return true;
       // A call through a function pointer or a member pointer is invisible
       // to the borrow checker: it cannot see what the result borrows or what
       // the call changes.
@@ -7596,7 +7677,24 @@ public:
     SmallVector<const Expr *, 4> Args(CE->arguments());
     CurCall = CE;
     checkTrustedTargets(CE, FD, Args);
-    checkArgs(FD, Args, Shift, CE->getBeginLoc());
+    if (!ClosedCPythonReferenceOperations.contains(CE)) {
+      const auto *Method = dyn_cast<CXXMethodDecl>(FD);
+      const bool CheckedOwnerCall = Method &&
+          ((Method->isCopyAssignmentOperator() &&
+            lifetimes::implicitObjectParamIsLifetimeBound(Method)) ||
+           (Method->getIdentifier() && Method->getName() == "get" &&
+            lifetimes::implicitObjectParamIsLifetimeBound(Method))) &&
+          safe_cxx::cpython::hasProvenScopedReferenceOperations(*Method->getParent()) &&
+          safe_cxx::cpython::isProvenReferenceMember(*Method);
+      if ((Method && safe_cxx::cpython::declaresReferenceOwner(*Method->getParent()) &&
+           !CheckedOwnerCall) ||
+          safe_cxx::cpython::declaresOwnedReturn(*FD) ||
+          safe_cxx::cpython::requiresCheckedCPythonAdapterCall(*FD))
+        ban(S, Rule::NotOnLibraryList, CE->getBeginLoc(),
+            "a CPython reference call without a proven ownership transition",
+            "bind the claim in a checked sequence or transfer it at the CPython ABI");
+      checkArgs(FD, Args, Shift, CE->getBeginLoc());
+    }
     if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(CE))
       checkViewContainerObject(FD, MCE->getImplicitObjectArgument());
     CurCall = nullptr;
@@ -7604,6 +7702,8 @@ public:
   }
   bool VisitCXXConstructExpr(CXXConstructExpr *CE) {
     checkNullElement(CE, CE->getBeginLoc());
+    if (const auto *New = immediateUniqueAllocation(*CE))
+      ImmediatelyOwnedAllocations.insert(New);
     checkAliasUnsafeType(CE->getType(), CE->getBeginLoc(),
                          CE->getType().getAsString());
     // An inherited constructor is checked as the one it forwards to.
@@ -7612,6 +7712,16 @@ public:
     checkUnsafeBufferUsageCallee(Ctor, CE->getBeginLoc());
     if (!SeenConstructs.insert(CE).second)
       return true;
+    if (ClosedCPythonReferenceOperations.contains(CE) ||
+        safe_cxx::cpython::isProvenEmptyOwnerInitialization(*CE))
+      return true;
+    const bool CheckedOwnerCopy = Ctor->isCopyOrMoveConstructor() &&
+        safe_cxx::cpython::hasProvenScopedReferenceOperations(*Ctor->getParent()) &&
+        safe_cxx::cpython::isProvenReferenceMember(*Ctor);
+    if (safe_cxx::cpython::declaresReferenceOwner(*Ctor->getParent()) && !CheckedOwnerCopy)
+      ban(S, Rule::NotOnLibraryList, CE->getBeginLoc(),
+          "construction of a CPython reference owner without a proven input claim",
+          "construct the owner from a verified strong reference or a null value");
     if (checkArgvRange(CE))
       return true;
     if (!Ctor->isCopyOrMoveConstructor())
@@ -11505,6 +11615,173 @@ void clang::SafeCXXCheckFileScopeAsm(Sema &S, SourceLocation Loc) {
             "before it"});
 }
 
+namespace {
+bool hasCPythonProofAnnotation(const FunctionDecl &Function, StringRef Name) {
+  for (const auto *Attr : Function.specific_attrs<AnnotateAttr>())
+    if (Attr->getAnnotation() == Name && Attr->args_size() == 0)
+      return true;
+  return false;
+}
+
+// These monitor results carry independently owned CPython references. The
+// proof is local to this return boundary; the result's Send status is unchanged.
+bool isOwnedCPythonMonitorResult(const Expr *Result, QualType Type,
+                                const ASTContext &Ctx) {
+  if (!Result || !Ctx.hasSameType(Result->getType(), Type) ||
+      Type.hasQualifiers() || !Type->isRecordType())
+    return false;
+  const auto *Record = Type->getAsCXXRecordDecl();
+  if (!Record || !Record->getDefinition() ||
+      !safe_cxx::cpython::hasProvenScopedReferenceOperations(*Record))
+    return false;
+
+  Result = Result->IgnoreImplicit();
+  if (const auto *Cast = dyn_cast<CXXFunctionalCastExpr>(Result);
+      Cast && Cast->getCastKind() == CK_ConstructorConversion)
+    Result = Cast->getSubExpr()->IgnoreImplicit();
+  if (const auto *Init = dyn_cast<CXXConstructExpr>(Result)) {
+    const auto *Ctor = Init->getConstructor();
+    return Ctor->getParent()->getCanonicalDecl() == Record->getCanonicalDecl() &&
+           (safe_cxx::cpython::isProvenEmptyOwnerInitialization(*Init) ||
+            (Ctor->isMoveConstructor() &&
+             safe_cxx::cpython::isProvenReferenceMember(*Ctor)));
+  }
+  const auto *Call = dyn_cast<CallExpr>(Result);
+  const auto *Callee = Call ? Call->getDirectCallee() : nullptr;
+  return Callee && Ctx.hasSameType(Callee->getReturnType(), Type) &&
+         (hasCPythonProofAnnotation(*Callee, "safe_cxx.cpython.weak_reference_target") ||
+          hasCPythonProofAnnotation(*Callee, "safe_cxx.cpython.replace_owned_reference")) &&
+         safe_cxx::cpython::hasProvenCPythonAdapter(*Callee);
+}
+
+bool isOwnedCPythonMonitorAggregate(const Expr *Result, QualType Type,
+                                   const ASTContext &Ctx) {
+  if (!Result || Type.hasQualifiers() || !Type->isRecordType() ||
+      !Ctx.hasSameType(Result->getType(), Type))
+    return false;
+  const auto *Record = Type->getAsCXXRecordDecl()->getDefinition();
+  const auto *List = dyn_cast<InitListExpr>(Result->IgnoreImplicit());
+  if (List && !List->isSemanticForm())
+    List = List->getSemanticForm();
+  if (!Record || !Record->isAggregate() || !Record->isStruct() ||
+      Record->getNumBases() || Record->hasUserDeclaredDestructor() || !List)
+    return false;
+
+  unsigned Index = 0;
+  bool HasOwner = false;
+  for (const FieldDecl *Field : Record->fields()) {
+    if (Index >= List->getNumInits())
+      return false;
+    const Expr *Init = List->getInit(Index++);
+    if (isOwnedCPythonMonitorResult(Init, Field->getType(), Ctx))
+      HasOwner = true;
+    else if (!Field->getType()->isIntegralOrEnumerationType() ||
+             !Init || !Ctx.hasSameType(Init->getType(), Field->getType()))
+      return false;
+  }
+  return HasOwner && Index == List->getNumInits();
+}
+
+bool provesOwnedCPythonMonitorResult(const CXXMethodDecl &Method) {
+  if (!hasCPythonProofAnnotation(Method, "safe_cxx.cpython.monitor_result") ||
+      !Method.doesThisDeclarationHaveABody() || !locksFirst(&Method) ||
+      isSuppressed(&Method))
+    return false;
+
+  const QualType Type = Method.getReturnType();
+  const ASTContext &Ctx = Method.getASTContext();
+  struct Returns : RecursiveASTVisitor<Returns> {
+    QualType Type;
+    const ASTContext &Ctx;
+    bool SawReturn = false;
+    Returns(QualType Type, const ASTContext &Ctx) : Type(Type), Ctx(Ctx) {}
+    bool TraverseLambdaExpr(LambdaExpr *) { return true; }
+    bool TraverseCXXRecordDecl(CXXRecordDecl *) { return true; }
+    bool VisitReturnStmt(ReturnStmt *Statement) {
+      SawReturn = true;
+      const Expr *Result = Statement->getRetValue();
+      return isOwnedCPythonMonitorResult(Result, Type, Ctx) ||
+             isOwnedCPythonMonitorAggregate(Result, Type, Ctx);
+    }
+  } Checked(Type, Ctx);
+  return Checked.TraverseStmt(Method.getBody()) && Checked.SawReturn;
+}
+
+bool declaresCPythonReferenceAdoption(const FunctionDecl &Function) {
+  const auto *Member = dyn_cast<CXXMethodDecl>(&Function);
+  return Member && Member->isStatic() &&
+         hasCPythonProofAnnotation(*Member, "safe_cxx.cpython.reference_adopt");
+}
+
+class CPythonAdoptionDefinitions
+    : public RecursiveASTVisitor<CPythonAdoptionDefinitions> {
+  Sema &S;
+  const FunctionDecl &Function;
+
+  bool needsRecordRegionBody(const FunctionDecl &Callee) const {
+    // All operations still need a structural proof. Make the actual
+    // accessor specialization available before checking its caller.
+    const auto *Constructor = Function.getPrimaryTemplate();
+    const auto *Accessor = Callee.getPrimaryTemplate();
+    return Constructor && Constructor->getIdentifier() &&
+           Constructor->getName() == "construct_record" && Accessor &&
+           Accessor->getIdentifier() && Accessor->getName() == "record_data" &&
+           Function.getDeclContext() == Callee.getDeclContext() &&
+           Callee.getNumParams() == 1 &&
+           Callee.getParamDecl(0)->hasAttr<LifetimeBoundAttr>() &&
+           Callee.getReturnType()->isPointerType();
+  }
+
+  void instantiate(FunctionDecl &Callee, SourceLocation UseLoc) {
+    if (&Callee == &Function || Callee.isInvalidDecl() || Callee.hasBody() ||
+        Callee.isDependentContext() ||
+        Callee.getTemplateSpecializationKindForInstantiation() !=
+            TSK_ImplicitInstantiation)
+      return;
+    if (const auto *Pattern = Callee.getTemplateInstantiationPattern();
+        Pattern && Pattern->hasBody())
+      S.InstantiateFunctionDefinition(UseLoc, &Callee);
+  }
+
+public:
+  CPythonAdoptionDefinitions(Sema &S, const FunctionDecl &Function)
+      : S(S), Function(Function) {}
+
+  bool VisitCallExpr(CallExpr *Call) {
+    if (auto *Callee = Call->getDirectCallee();
+        Callee && (declaresCPythonReferenceAdoption(*Callee) ||
+                   hasCPythonProofAnnotation(*Callee, "safe_cxx.cpython.bytes_view") ||
+                   hasCPythonProofAnnotation(*Callee, "safe_cxx.cpython.write_list") ||
+                   needsRecordRegionBody(*Callee)))
+      instantiate(*Callee, Call->getExprLoc());
+    return true;
+  }
+
+  bool VisitCXXMemberCallExpr(CXXMemberCallExpr *Call) {
+    if (auto *Getter = Call->getMethodDecl();
+        Getter && Getter->getIdentifier() && Getter->getName() == "get" &&
+        (hasCPythonProofAnnotation(Function, "safe_cxx.cpython.get_attribute") ||
+         hasCPythonProofAnnotation(Function, "safe_cxx.cpython.bytes_view")))
+      instantiate(*Getter, Call->getExprLoc());
+    return true;
+  }
+
+  bool VisitCXXConstructExpr(CXXConstructExpr *Construction) {
+    if (declaresCPythonReferenceAdoption(Function) &&
+        S.Context.hasSameType(Construction->getType(), Function.getReturnType()))
+      instantiate(*Construction->getConstructor(), Construction->getExprLoc());
+    return true;
+  }
+};
+} // namespace
+
+void clang::SafeCXXPrepareCPythonDefinitions(Sema &S, const Decl *D) {
+  const auto *Fn = dyn_cast<FunctionDecl>(D);
+  if (!Fn || !Fn->hasBody() || isTrusted(S, D->getLocation()) || isSuppressed(D))
+    return;
+  CPythonAdoptionDefinitions(S, *Fn).TraverseStmt(const_cast<Stmt *>(Fn->getBody()));
+}
+
 void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
                                  AnalysisDeclContext &AC) {
   // Each function explains a rule once (SafeCXXRefuse).
@@ -11563,7 +11840,8 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
       !isa<CXXConstructorDecl>(MD) && !isa<CXXDestructorDecl>(MD) &&
       isMonitorClass(MD->getParent())) {
     QualType R = MD->getReturnType();
-    if (!R->isVoidType() && !isSendType(R.getUnqualifiedType()))
+    if (!R->isVoidType() && !isSendType(R.getUnqualifiedType()) &&
+        !provesOwnedCPythonMonitorResult(*MD))
       refuse(S, MD->getLocation(), Rule::MonitorMethodReturnsBorrowSharedObject);
     // A method that names no field (it only calls methods, which lock
     // themselves, or computes from its parameters) needs no lock. Whether the
@@ -11571,6 +11849,15 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
     if (!Unsafe && !locksFirst(MD) && namesOwnField(MD))
       refuse(S, MD->getLocation(), Rule::MonitorMethodDoesNotLockFirst);
   }
+  const auto *ReferenceMethod = dyn_cast<CXXMethodDecl>(D);
+  const auto *ReferenceCtor = dyn_cast<CXXConstructorDecl>(D);
+  // The verified operation is checked while other inline bodies are still
+  // being parsed. Only this operation's own parameter and result can use
+  // its local proof. Callers must still prove the complete owner class.
+  const bool CheckedReferenceSpecialMember = ReferenceMethod &&
+      (ReferenceMethod->isCopyAssignmentOperator() ||
+       (ReferenceCtor && ReferenceCtor->isCopyOrMoveConstructor())) &&
+      safe_cxx::cpython::isProvenReferenceMember(*ReferenceMethod);
   if (const auto *FD = dyn_cast<FunctionDecl>(D)) {
     checkLifetimeBoundSignature(S, FD);
     // The caller destroys a by-value parameter after the callee's locals and
@@ -11588,6 +11875,7 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
     // rest of it.
     if (const auto *MD = dyn_cast<CXXMethodDecl>(FD);
         MD && MD->isUserProvided() &&
+        !CheckedReferenceSpecialMember &&
         !((lifetimes::isSafeCXXOwnerClass(MD->getParent()) ||
            isTrustedClass(MD->getParent())) &&
           isSuppressed(MD)) &&
@@ -11684,7 +11972,7 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
     // (the lifetime checker holds it to that), and callers take it to
     // borrow those arguments.
     for (const ParmVarDecl *P : FD->parameters())
-      if (isMutableBorrowRef(P->getType()) &&
+      if (!CheckedReferenceSpecialMember && isMutableBorrowRef(P->getType()) &&
           !isUnchangedForwardingRef(S, FD, P) &&
           !lifetimes::isSafeCXXOutParam(FD, P))
         refuse(S, P->getLocation(), Rule::ParamRepointsCallerView,
@@ -11706,14 +11994,15 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
       bool Callable = (PRD && PRD->isLambda()) ||
                       stdRecordName(PObj) == "function" ||
                       stdRecordName(PObj) == "move_only_function";
-      if (!Callable && ((containsBorrow(PT) && !isTrackedBorrow(PT)) ||
+      if (!CheckedReferenceSpecialMember && !Callable &&
+          ((containsBorrow(PT) && !isTrackedBorrow(PT)) ||
                         (PT->isReferenceType() && containsBorrow(PObj) &&
                          !isTrackedBorrow(PObj))))
         refuse(S, P->getLocation(), Rule::ParameterWhoseTypeHoldsBorrowInside,
                {PT.getNonReferenceType().getUnqualifiedType().getAsString(
                    S.getPrintingPolicy())});
     }
-    if (isMutableBorrowRef(FD->getReturnType()))
+    if (!CheckedReferenceSpecialMember && isMutableBorrowRef(FD->getReturnType()))
       refuse(S, FD->getLocation(), Rule::ReturningNonConstReferenceReferencePointer);
     for (const ParmVarDecl *P : FD->parameters())
       if (P->hasDefaultArg() && !P->hasUnparsedDefaultArg() &&
@@ -11771,8 +12060,33 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
       MD->getTemplateSpecializationKind() == TSK_ExplicitSpecialization)
     refuse(S, MD->getLocation(), Rule::OwnerMemberExplicitSpecialization,
            {nameOf(MD), nameOf(MD->getParent())});
+  if (const auto *Member = dyn_cast<CXXMethodDecl>(D);
+      Member && safe_cxx::cpython::declaresReferenceOwner(*Member->getParent()) &&
+      !safe_cxx::cpython::isProvenReferenceMember(*Member))
+    ban(S, Rule::NotOnLibraryList, Member->getLocation(),
+        "an unproven CPython reference owner operation",
+        "a reference owner must initialize, borrow, transfer, replace or destroy exactly its owned claim");
   BanVisitor V(S);
   V.Fn = dyn_cast<FunctionDecl>(D);
+  if (V.Fn) {
+    if (safe_cxx::cpython::declaresCPythonGCTraversal(*V.Fn) &&
+        !safe_cxx::cpython::hasProvenCPythonGCTraversal(*V.Fn))
+      ban(S, Rule::NotOnLibraryList, V.Fn->getLocation(),
+          "a CPython GC visitor or its context escapes the checked traversal",
+          "use Py_VISIT or pass the unchanged visitor and context to another traversal");
+    if (safe_cxx::cpython::declaresCPythonAdapter(*V.Fn) &&
+        !safe_cxx::cpython::hasProvenCPythonAdapter(*V.Fn))
+      ban(S, Rule::NotOnLibraryList, V.Fn->getLocation(),
+          "an unproven CPython call or slot adapter",
+          "prove the fixed argument range or use the exact CPython function-slot typedef");
+    if (safe_cxx::cpython::declaresOwnedReturn(*V.Fn) &&
+        !safe_cxx::cpython::hasProvenOwnedReturn(*V.Fn))
+      ban(S, Rule::NotOnLibraryList, V.Fn->getLocation(),
+          "an unproven CPython owned return",
+          "return a verified strong claim or a null result without outstanding claims");
+    safe_cxx::cpython::collectClosedReferenceOperations(
+        *V.Fn, V.ClosedCPythonReferenceOperations);
+  }
   V.TraverseStmt(const_cast<Stmt *>(D->getBody()));
   if (const auto *C = dyn_cast_or_null<CoroutineBodyStmt>(D->getBody()))
     if (const auto *FD = dyn_cast<FunctionDecl>(D))
@@ -11842,6 +12156,10 @@ void clang::SafeCXXCheckFieldInit(Sema &S, const FieldDecl *Field,
     return;
   BanVisitor V(S);
   V.FieldInitOf = dyn_cast<CXXRecordDecl>(Field->getParent());
+  if (const auto *Checked = safe_cxx::cpython::objectLockInitialization(*Field, *Init))
+    V.ClosedCPythonReferenceOperations.insert(Checked);
+  if (const auto *Checked = safe_cxx::cpython::bufferExportInitialization(*Field, *Init))
+    V.ClosedCPythonReferenceOperations.insert(Checked);
   V.TraverseStmt(const_cast<Expr *>(Init));
   checkInitUsesOnlyBuiltMembers(S, Field, Init);
   checkSafeCXXDefaultBounds(S, Init);
@@ -12102,7 +12420,8 @@ void clang::SafeCXXCheckRecord(Sema &S, const CXXRecordDecl *RD) {
              {nameOf(F)});
     // A heap object is not zeroed, and inherited, defaulted and out-of-line
     // constructors leave fields unset: every scalar field says its value.
-    if (isIndeterminateByDefault(T) && !F->hasInClassInitializer())
+    if (isIndeterminateByDefault(T) && !F->hasInClassInitializer() &&
+        !safe_cxx::cpython::isModuleReferenceStorage(*F))
       refuse(S, F->getLocation(), Rule::FieldWithoutDefault,
              {nameOf(F), fieldWithDefault(S, F)});
     if (F->isMutable())
@@ -12134,6 +12453,10 @@ void clang::SafeCXXCheckRecord(Sema &S, const CXXRecordDecl *RD) {
     llvm::SmallPtrSet<const CXXRecordDecl *, 8> Seen;
     if ((containsBorrow(T) || holdsLifetimeParamsClass(T, Seen)) &&
         !lifetimes::isSafeCXXViewClass(RD) && !isOwnerStorageField(F) &&
+        safe_cxx::cpython::referenceStorage(*RD) != F &&
+        safe_cxx::cpython::threadDetachStorage(*RD) != F &&
+        safe_cxx::cpython::objectLockStorage(*RD) != F &&
+        !safe_cxx::cpython::isBufferExportStorage(*F) &&
         !lifetimes::isSafeCXXPmrDefaultField(F))
       // A borrow stored in an object outlives anything the analysis can
       // follow. Owning types and indices can be stored.
@@ -12198,8 +12521,12 @@ void clang::SafeCXXCheckDefaulted(Sema &S, const FunctionDecl *FD,
 }
 
 void clang::SafeCXXCheckVar(Sema &S, const VarDecl *VD) {
+  // Validate these declarations and every mutable address use together once
+  // the complete SDK registration graph is available.
   if (!VD->isLocalVarDeclOrParm())
     banPosingAsLibrary(S, VD);
+  if (VD->hasGlobalStorage() && safe_cxx::cpython::declaresCPythonStaticRegistration(*VD))
+    return;
   // A static member of an __unsafe class: only its __unsafe members name it
   // unless it is a plain constant (BanVisitor).
   if (VD->isStaticDataMember() &&
@@ -12440,6 +12767,30 @@ void clang::SafeCXXCheckEffectNotes(Sema &S) {
 // Checked once the whole file is read: a narrower redeclaration after the
 // definition misleads the callers after it.
 void clang::SafeCXXCheckContractRedecls(Sema &S) {
+  SmallVector<const Decl *, 8> Unregistered;
+  safe_cxx::cpython::collectInvalidCPythonRegistrations(S.Context, Unregistered);
+  llvm::SmallPtrSet<const Decl *, 8> Seen;
+  for (const Decl *D : Unregistered)
+    if (Seen.insert(D).second) {
+      if (isa<VarDecl>(D))
+        ban(S, Rule::NotOnLibraryList, D->getLocation(),
+            "a CPython static table has an unproven initializer or escapes its registration",
+            "use an exact SDK table and pass it only into its CPython registration");
+      else if (const auto *Record = dyn_cast<CXXRecordDecl>(D)) {
+        if (safe_cxx::cpython::declaresBufferExport(*Record))
+          ban(S, Rule::NotOnLibraryList, D->getLocation(),
+              "a CPython buffer owner lacks verified export and release operations",
+              "acquire the SDK buffer once and release it in the matching destructor");
+        else
+          ban(S, Rule::NotOnLibraryList, D->getLocation(),
+              "a CPython synchronization guard lacks a verified synchronous scope",
+              "keep the guard local to the call and finish the SDK operation in the destructor");
+      }
+      else
+        ban(S, Rule::NotOnLibraryList, D->getLocation(),
+            "a CPython ABI entry lacks a verified module layout, deallocation slot or traversal slot",
+            "register the matching layout or use the callback in its matching slot");
+    }
   auto Names = [](auto Begin, auto End) {
     std::string Out;
     for (auto I = Begin; I != End; ++I)
@@ -12484,15 +12835,7 @@ void clang::SafeCXXCheckContractRedecls(Sema &S) {
       return true;
     }
   } Vis(S, Names);
-  TranslationUnitDecl *TU = S.getASTContext().getTranslationUnitDecl();
-  if (!isPrecompiledPartLibraryOnly(TU)) {
-    Vis.TraverseDecl(TU);
-    return;
-  }
-  // The visits above skip a function or class first declared in the library.
-  for (Decl *D : TU->noload_decls())
-    if (!D->isFromASTFile())
-      Vis.TraverseDecl(D);
+  Vis.TraverseDecl(S.getASTContext().getTranslationUnitDecl());
 }
 
 // The constructors and assignments of a holder like std::function that the
@@ -12614,22 +12957,8 @@ void clang::SafeCXXCheckErasedStores(Sema &S) {
   // that property, wherever the library declares it): what goes in must not
   // change itself when called through const.
   llvm::SmallPtrSet<const Decl *, 16> SeenDC;
-  if (isPrecompiledPartLibraryOnly(S.Context.getTranslationUnitDecl())) {
-    // A holder this file uses has its class type in the context's list, which
-    // is in creation order; by index, since a check can add types.
-    const auto &Types = S.Context.getRecordTypes();
-    for (size_t I = 0; I != Types.size(); ++I) {
-      const auto *RT = dyn_cast<RecordType>(Types[I]);
-      const auto *CS = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
-          RT ? RT->getAsCXXRecordDecl() : nullptr);
-      if (CS && SeenDC.insert(CS->getCanonicalDecl()).second &&
-          runsTargetThroughConst(CS))
-        checkConstCallTargets(S, CS->getDefinition());
-    }
-  } else {
-    for (const NamespaceDecl *N : Std->redecls())
-      checkConstCallHolders(S, N, SeenDC);
-  }
+  for (const NamespaceDecl *N : Std->redecls())
+    checkConstCallHolders(S, N, SeenDC);
   for (StringRef Name : {"any", "function", "shared_ptr"}) {
     LookupResult R(S, &S.Context.Idents.get(Name), SourceLocation(),
                    Sema::LookupOrdinaryName);
@@ -12647,6 +12976,8 @@ void clang::SafeCXXCheckErasedStores(Sema &S) {
 }
 
 void clang::SafeCXXCheckStaticTable(Sema &S, const VarDecl *VD) {
+  if (safe_cxx::cpython::hasProvenCPythonStaticInitializer(*VD))
+    return;
   if (!VD->hasGlobalStorage() || isa<ParmVarDecl>(VD) || !VD->getInit() ||
       isTrusted(S, VD->getLocation()) || isSuppressed(VD))
     return;
@@ -12677,6 +13008,8 @@ void clang::SafeCXXCheckStaticTable(Sema &S, const VarDecl *VD) {
 }
 
 void clang::SafeCXXCheckGlobalInit(Sema &S, const VarDecl *VD) {
+  if (safe_cxx::cpython::hasProvenCPythonStaticInitializer(*VD))
+    return;
   // A global built at run time can read another global before it is built
   // (or after it is destroyed), in an order nobody checks. Runs once clang has
   // decided whether the initializer is constant.

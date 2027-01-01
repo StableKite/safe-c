@@ -1,0 +1,7 @@
+#include "longobject.h"
+#include "boolobject.h"
+#include "floatobject.h"
+#include "pystate.h"
+#include "refcount.h"
+#include "modsupport.h"
+#include "dictobject.h"
