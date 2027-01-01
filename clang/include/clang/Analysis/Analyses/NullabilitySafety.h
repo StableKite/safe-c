@@ -102,6 +102,9 @@ public:
   /// callers can treat the result as implicitly _Nonnull.
   virtual void handleAllReturnsNonnull(const FunctionDecl *Func) {}
 
+  /// Func's body shows that it never returns.
+  virtual void handleNeverReturns(const FunctionDecl *Func) {}
+
   /// Called before and after the callbacks for each function that
   /// runNullabilitySafetyOnTU analyzes.
   virtual void startFunction(const Decl *Def) {}
@@ -115,6 +118,9 @@ public:
   /// Whether every return of \p Func is known to be non-null. Used to narrow
   /// the result of a call to \p Func.
   virtual bool isKnownAllReturnsNonnull(const FunctionDecl *Func) const = 0;
+
+  /// Whether Func, which was analyzed, never returns.
+  virtual bool isKnownNeverReturns(const FunctionDecl *Func) const = 0;
   /// Whether the body of \p Def (a definition) tests its parameter \p Index
   /// against null. The default computes it each time; a TU driver caches it.
   virtual bool definitionNullTestsParam(const FunctionDecl *Def,
